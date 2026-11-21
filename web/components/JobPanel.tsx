@@ -1,0 +1,201 @@
+"use client";
+
+import { useState } from "react";
+import {
+  type ApiConfig,
+  type JobRecord,
+  pauseJob,
+  resumeJob,
+  startJob,
+  stopJob,
+} from "@/lib/api";
+
+function statusLabel(status: JobRecord["status"]): string {
+  switch (status) {
+    case "running":
+      return "רץ";
+    case "paused":
+      return "מושהה";
+    case "stopping":
+      return "מפסיק";
+    case "stopped":
+      return "הופסק";
+    case "done":
+      return "הסתיים";
+    case "error":
+      return "שגיאה";
+  }
+}
+
+export default function JobPanel({
+  config,
+  job,
+  onJobChange,
+}: {
+  config: ApiConfig;
+  job: JobRecord | null;
+  onJobChange: (job: JobRecord | null) => void;
+}) {
+  const [sourceChat, setSourceChat] = useState("");
+  const [targetChannel, setTargetChannel] = useState("");
+  const [minId, setMinId] = useState("");
+  const [maxId, setMaxId] = useState("");
+  const [senderId, setSenderId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const hasActiveJob = job !== null && (job.status === "running" || job.status === "paused");
+
+  async function run(action: () => Promise<{ job: JobRecord | null }>) {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await action();
+      onJobChange(result.job);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleStart() {
+    run(() =>
+      startJob(config, {
+        source_chat: Number(sourceChat),
+        target_channel: Number(targetChannel),
+        min_id: Number(minId),
+        max_id: Number(maxId),
+        ...(senderId ? { sender_id: Number(senderId) } : {}),
+      }),
+    );
+  }
+
+  const progress = job && job.total_ranges > 0 ? job.done_ranges / job.total_ranges : 0;
+
+  return (
+    <section className="flex flex-col gap-5 border-b border-[var(--border)] bg-[var(--panel)] p-6">
+      <div className="flex items-center justify-between">
+        <h1 className="text-lg font-semibold text-[var(--text)]">ארכוב</h1>
+        {job && (
+          <span className="rounded-sm border border-[var(--border)] px-2 py-1 text-xs font-medium text-[var(--text-muted)]">
+            {statusLabel(job.status)}
+          </span>
+        )}
+      </div>
+
+      {!hasActiveJob && (
+        <div className="grid grid-cols-2 gap-3">
+          <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
+            צ׳אט מקור
+            <input
+              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              value={sourceChat}
+              onChange={(e) => setSourceChat(e.target.value)}
+              placeholder="-100123456789"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
+            ערוץ יעד
+            <input
+              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              value={targetChannel}
+              onChange={(e) => setTargetChannel(e.target.value)}
+              placeholder="-100987654321"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
+            ID מזערי
+            <input
+              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              value={minId}
+              onChange={(e) => setMinId(e.target.value)}
+              placeholder="0"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
+            ID מרבי
+            <input
+              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              value={maxId}
+              onChange={(e) => setMaxId(e.target.value)}
+              placeholder="999999999"
+            />
+          </label>
+          <label className="col-span-2 flex flex-col gap-1 text-xs text-[var(--text-muted)]">
+            שולח ספציפי (אופציונלי)
+            <input
+              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              value={senderId}
+              onChange={(e) => setSenderId(e.target.value)}
+              placeholder="ID משתמש"
+            />
+          </label>
+        </div>
+      )}
+
+      {job && job.total_ranges > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel-raised)]">
+            <div
+              className="h-full rounded-full bg-[var(--accent)] transition-[width]"
+              style={{ width: `${Math.round(progress * 100)}%` }}
+            />
+          </div>
+          <span className="text-xs text-[var(--text-muted)]">
+            {job.done_ranges} / {job.total_ranges} טווחים
+          </span>
+        </div>
+      )}
+
+      {job?.error && (
+        <p className="text-sm text-[var(--danger)]">{job.error}</p>
+      )}
+
+      <div className="flex gap-2">
+        {!hasActiveJob && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleStart}
+            className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            הפעל
+          </button>
+        )}
+        {job?.status === "running" && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => run(() => pauseJob(config))}
+            className="rounded-md border border-[var(--warn)] px-4 py-2 text-sm font-medium text-[var(--warn)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            השהה
+          </button>
+        )}
+        {job?.status === "paused" && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => run(() => resumeJob(config))}
+            className="rounded-md border border-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            המשך
+          </button>
+        )}
+        {hasActiveJob && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => run(() => stopJob(config))}
+            className="rounded-md border border-[var(--danger)] px-4 py-2 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-hover)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            עצור
+          </button>
+        )}
+      </div>
+
+      {error && <p className="text-sm text-[var(--danger)]">{error}</p>}
+    </section>
+  );
+}

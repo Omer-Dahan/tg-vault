@@ -1,0 +1,156 @@
+export type JobStatus =
+  | "running"
+  | "paused"
+  | "stopping"
+  | "stopped"
+  | "done"
+  | "error";
+
+export interface JobRecord {
+  id: string;
+  source_chat: number;
+  target_channel: number;
+  min_id: number;
+  max_id: number;
+  sender_id: number | null;
+  status: JobStatus;
+  done_ranges: number;
+  total_ranges: number;
+  error: string | null;
+}
+
+export interface StateResponse {
+  approve: boolean;
+  job: JobRecord | null;
+}
+
+export interface AccountInfo {
+  id: string;
+  daily_cap: number;
+  sent_today: number;
+  parked: boolean;
+  parked_reason: string | null;
+}
+
+export interface AccountsResponse {
+  accounts: AccountInfo[];
+}
+
+export interface DialogInfo {
+  id: number;
+  title: string;
+  is_mine?: boolean;
+  is_bot?: boolean;
+}
+
+export interface DialogsResponse {
+  dialogs: DialogInfo[];
+}
+
+export interface RangePreviewRequest {
+  source_chat: number;
+  min_id?: number;
+  max_id?: number;
+  sender_id?: number;
+}
+
+export interface RangePreviewBucket {
+  count: number;
+  bytes: number;
+}
+
+export interface RangePreviewResponse {
+  out_true: RangePreviewBucket;
+  out_false: RangePreviewBucket;
+}
+
+export interface JobStartRequest {
+  source_chat: number;
+  target_channel: number;
+  min_id: number;
+  max_id: number;
+  sender_id?: number;
+}
+
+export interface ApiConfig {
+  baseUrl: string;
+  token: string;
+}
+
+export function readApiConfig(): ApiConfig {
+  return {
+    baseUrl: process.env.NEXT_PUBLIC_API_BASE ?? "",
+    token: process.env.NEXT_PUBLIC_API_TOKEN ?? "",
+  };
+}
+
+async function request<T>(
+  config: ApiConfig,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
+  const res = await fetch(`${config.baseUrl}${path}`, {
+    ...init,
+    headers: {
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      Authorization: `Bearer ${config.token}`,
+      ...init?.headers,
+    },
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => res.statusText);
+    throw new Error(`${res.status} ${detail}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export function getState(config: ApiConfig): Promise<StateResponse> {
+  return request<StateResponse>(config, "/api/state");
+}
+
+export function getAccounts(config: ApiConfig): Promise<AccountsResponse> {
+  return request<AccountsResponse>(config, "/api/accounts");
+}
+
+export function getDialogs(config: ApiConfig): Promise<DialogsResponse> {
+  return request<DialogsResponse>(config, "/api/dialogs");
+}
+
+export function previewRange(
+  config: ApiConfig,
+  body: RangePreviewRequest,
+): Promise<RangePreviewResponse> {
+  return request<RangePreviewResponse>(config, "/api/range/preview", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function startJob(
+  config: ApiConfig,
+  body: JobStartRequest,
+): Promise<StateResponse> {
+  return request<StateResponse>(config, "/api/job/start", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function pauseJob(config: ApiConfig): Promise<StateResponse> {
+  return request<StateResponse>(config, "/api/job/pause", { method: "POST" });
+}
+
+export function resumeJob(config: ApiConfig): Promise<StateResponse> {
+  return request<StateResponse>(config, "/api/job/resume", {
+    method: "POST",
+  });
+}
+
+export function stopJob(config: ApiConfig): Promise<StateResponse> {
+  return request<StateResponse>(config, "/api/job/stop", { method: "POST" });
+}
+
+export function eventsUrl(config: ApiConfig): string {
+  const token = encodeURIComponent(config.token);
+  return `${config.baseUrl}/api/events?token=${token}`;
+}

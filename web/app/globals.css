@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #11161d;
+  --panel: #161d27;
+  --panel-raised: #1c2531;
+  --border: #263241;
+  --text: #e4ebf1;
+  --text-muted: #8294a6;
+  --accent: #3e9b6f;
+  --accent-hover: #4bb281;
+  --danger: #c1554b;
+  --danger-hover: #d1655b;
+  --warn: #b98b3a;
+}
+
+* {
+  border-color: var(--border);
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+body {
+  font-feature-settings: "tnum" 1;
+}
+
+::selection {
+  background: var(--accent);
+  color: #0b1310;
+}
+
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}

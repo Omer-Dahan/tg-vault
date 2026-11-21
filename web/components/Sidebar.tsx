@@ -1,0 +1,132 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import {
+  type AccountInfo,
+  type ApiConfig,
+  type DialogInfo,
+  getAccounts,
+  getDialogs,
+} from "@/lib/api";
+
+function AccountRow({ account }: { account: AccountInfo }) {
+  return (
+    <li className="flex items-center justify-between gap-3 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2">
+      <div className="flex flex-col">
+        <span className="text-sm font-medium text-[var(--text)]">
+          {account.id}
+        </span>
+        <span className="text-xs text-[var(--text-muted)]">
+          {account.sent_today} / {account.daily_cap} היום
+        </span>
+      </div>
+      <span
+        className={
+          "shrink-0 rounded-sm px-2 py-0.5 text-xs font-medium " +
+          (account.parked
+            ? "border border-[var(--warn)] text-[var(--warn)]"
+            : "border border-[var(--accent)] text-[var(--accent)]")
+        }
+        title={account.parked_reason ?? undefined}
+      >
+        {account.parked ? "מושבת" : "פעיל"}
+      </span>
+    </li>
+  );
+}
+
+function DialogBadge({ dialog }: { dialog: DialogInfo }) {
+  if (dialog.is_bot) {
+    return (
+      <span className="shrink-0 rounded-sm border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+        של הבוט
+      </span>
+    );
+  }
+  if (dialog.is_mine) {
+    return (
+      <span className="shrink-0 rounded-sm border border-[var(--accent)] bg-[var(--panel)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+        שלי
+      </span>
+    );
+  }
+  return null;
+}
+
+export default function Sidebar({ config }: { config: ApiConfig }) {
+  const [accounts, setAccounts] = useState<AccountInfo[]>([]);
+  const [dialogs, setDialogs] = useState<DialogInfo[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      try {
+        const [accRes, dlgRes] = await Promise.all([
+          getAccounts(config),
+          getDialogs(config),
+        ]);
+        if (cancelled) return;
+        setAccounts(accRes.accounts);
+        setDialogs(dlgRes.dialogs);
+        setError(null);
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    load();
+    const interval = setInterval(load, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [config]);
+
+  return (
+    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--panel)]">
+      <div className="flex-1 overflow-y-auto scrollbar-thin">
+        <section className="border-b border-[var(--border)] p-4">
+          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+            חשבונות
+          </h2>
+          <ul className="flex flex-col gap-2">
+            {accounts.map((account) => (
+              <AccountRow key={account.id} account={account} />
+            ))}
+            {accounts.length === 0 && !error && (
+              <li className="text-sm text-[var(--text-muted)]">אין חשבונות</li>
+            )}
+          </ul>
+        </section>
+
+        <section className="p-4">
+          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+            צ׳אטים למקור
+          </h2>
+          <ul className="flex flex-col gap-1">
+            {dialogs.map((dialog) => (
+              <li
+                key={dialog.id}
+                className="flex items-center justify-between gap-2 rounded-md px-2 py-2 transition-colors hover:bg-[var(--panel-raised)]"
+              >
+                <span className="truncate text-sm text-[var(--text)]">
+                  {dialog.title}
+                </span>
+                <DialogBadge dialog={dialog} />
+              </li>
+            ))}
+            {dialogs.length === 0 && !error && (
+              <li className="text-sm text-[var(--text-muted)]">אין צ׳אטים</li>
+            )}
+          </ul>
+        </section>
+      </div>
+
+      {error && (
+        <div className="border-t border-[var(--danger)] bg-[var(--panel-raised)] p-3 text-xs text-[var(--danger)]">
+          {error}
+        </div>
+      )}
+    </aside>
+  );
+}
