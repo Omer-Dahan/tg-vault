@@ -1,0 +1,23 @@
+[project]
+name = "tgvault"
+version = "0.1.0"
+description = "Archive Telegram media into encrypted, content-addressed chunks in another Telegram channel."
+requires-python = ">=3.11"
+dependencies = [
+    "telethon",
+    "cryptography",
+    "argon2-cffi",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tgvault"]
