@@ -1,0 +1,135 @@
+"""
+demo.py — 3-file demo run and verification gate.
+
+Before a new source chat's full archive job, `run_demo` archives at most
+3 out=True documents from that chat and immediately verifies each one by
+re-downloading its chunks and recomputing sha256 against the stored hash —
+the same check `restore.verify` does for a manifest, but against the fresh
+upload instead of a sample. Passing the demo flips a `meta` flag scoped to
+that source_chat; `start_full_run` refuses to run a full job for a chat
+whose demo hasn't passed yet.
+"""
+from __future__ import annotations
+
+import hashlib
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from . import archive as archive_mod
+from . import restore as restore_mod
+from . import store as store_mod
+
+DEMO_FILE_LIMIT = 3
+
+
+class DemoNotPassedError(Exception):
+    """Raised when a full run is attempted before its chat's demo run passed."""
+
+
+def _demo_meta_key(source_chat: int) -> str:
+    return f"demo_passed:{source_chat}"
+
+
+def is_demo_passed(conn, source_chat: int) -> bool:
+    return store_mod.meta_get(conn, _demo_meta_key(source_chat)) == "1"
+
+
+def _mark_demo_passed(conn, source_chat: int) -> None:
+    store_mod.meta_set(conn, _demo_meta_key(source_chat), "1")
+
+
+async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
+                    master_key: bytes, min_id: int, max_id: int,
+                    sender_id: int | None = None) -> dict[str, Any]:
+    """Archive up to `DEMO_FILE_LIMIT` out=True documents from [min_id, max_id],
+    verify each one's sha256 by re-downloading its own chunks, and report
+    per-file results (name, size, sha256 match, chunk count, elapsed time).
+
+    Marks the demo passed for `source_chat` only if exactly `DEMO_FILE_LIMIT`
+    files were archived and every one verified; a short or failed demo never
+    sets the flag, so a later `start_full_run` for the same chat still refuses.
+    """
+    archive_mod._ensure_schema(conn)
+    job_id = archive_mod.create_job(conn, source_chat=source_chat, target_channel=target_channel)
+
+    results: list[dict[str, Any]] = []
+    async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
+        if len(results) >= DEMO_FILE_LIMIT:
+            break
+        if not archive_mod._is_wanted(message, sender_id):
+            continue
+
+        started = time.monotonic()
+        data = await transport.download_media(message.id)
+        filename = getattr(message, "filename", None) or f"{message.id}.bin"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / filename
+            path.write_bytes(data)
+            row = await store_mod.store_file(
+                conn, transport, path, master_key, target_channel,
+                name=filename, source_chat=source_chat, source_msg_id=message.id,
+            )
+
+        conn.execute(
+            "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
+            "VALUES (?, ?, ?, ?)",
+            (job_id, message.id, row["id"], int(time.time())),
+        )
+        conn.commit()
+
+        chunks = conn.execute(
+            "SELECT idx, message_id, chunk_hash FROM chunks WHERE file_id = ? ORDER BY idx",
+            (row["id"],),
+        ).fetchall()
+
+        sha_match = True
+        try:
+            hasher = hashlib.sha256()
+            for chunk in chunks:
+                plaintext = await restore_mod._download_chunk_plaintext(
+                    transport, master_key,
+                    {"message_id": chunk["message_id"], "hash": chunk["chunk_hash"]},
+                )
+                hasher.update(plaintext)
+            sha_match = hasher.hexdigest() == row["sha256"]
+        except Exception:
+            sha_match = False
+
+        results.append({
+            "name": row["name"],
+            "size": row["size"],
+            "sha256_match": sha_match,
+            "chunks": len(chunks),
+            "elapsed_seconds": time.monotonic() - started,
+        })
+
+    conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job_id,))
+    conn.commit()
+
+    passed = len(results) == DEMO_FILE_LIMIT and all(r["sha256_match"] for r in results)
+    if passed:
+        _mark_demo_passed(conn, source_chat)
+
+    return {"job_id": job_id, "files": results, "passed": passed}
+
+
+async def start_full_run(conn, transport, *, source_chat: int, target_channel: int,
+                          master_key: bytes, min_id: int, max_id: int,
+                          sender_id: int | None = None, worker_id: str = "worker") -> str:
+    """Run a full archive job for `source_chat`.
+
+    Refuses with `DemoNotPassedError` until `run_demo` has passed for this
+    exact `source_chat` — the full run is the default-locked path; the demo
+    is what unlocks it.
+    """
+    if not is_demo_passed(conn, source_chat):
+        raise DemoNotPassedError(
+            f"demo has not passed for source_chat={source_chat}; run the 3-file demo first"
+        )
+    job_id = archive_mod.create_job(conn, source_chat=source_chat, target_channel=target_channel)
+    return await archive_mod.run_job(
+        conn, transport, job_id=job_id, source_chat=source_chat, target_channel=target_channel,
+        master_key=master_key, min_id=min_id, max_id=max_id, sender_id=sender_id, worker_id=worker_id,
+    )
