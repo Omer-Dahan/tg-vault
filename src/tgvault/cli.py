@@ -1,0 +1,237 @@
+"""
+cli.py — `python -m tgvault` entry point.
+
+Six subcommands: init, scan, archive, manifest, status. A passphrase is never
+accepted as a plain CLI argument (it would land in shell history and `ps`);
+it comes from `--passphrase-env <VAR>` or an interactive prompt.
+
+`build_transport` is the one seam between this module and a real Telegram
+connection. Tests monkeypatch it to hand back a fake transport so the CLI's
+argument parsing, config persistence and dispatch can be exercised without
+any network access.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import getpass
+import os
+import sys
+from typing import Any
+
+from . import archive as archive_mod
+from . import crypto, manifest as manifest_mod, store
+
+
+class CliError(Exception):
+    """Raised for user-facing CLI failures (bad config, missing vault, ...)."""
+
+
+def _resolve_passphrase(args: argparse.Namespace) -> str:
+    if args.passphrase_env:
+        value = os.environ.get(args.passphrase_env)
+        if not value:
+            raise CliError(f"environment variable {args.passphrase_env!r} is not set")
+        return value
+    return getpass.getpass("Passphrase: ")
+
+
+def build_transport(args: argparse.Namespace) -> Any:
+    """Build the real Telethon-backed transport. Overridden by tests."""
+    raise CliError(
+        "no transport available: this build has no Telethon session wiring yet"
+    )
+
+
+def _kdf_params(conn) -> tuple[bytes, int, int, int]:
+    salt_b64 = store.meta_get(conn, "kdf_salt")
+    if salt_b64 is None:
+        raise CliError("vault is not initialized; run `tgvault init` first")
+    salt = base64.b64decode(salt_b64)
+    t = int(store.meta_get(conn, "kdf_t"))
+    m = int(store.meta_get(conn, "kdf_m"))
+    p = int(store.meta_get(conn, "kdf_p"))
+    return salt, t, m, p
+
+
+def _master_key(conn, passphrase: str) -> bytes:
+    salt, t, m, p = _kdf_params(conn)
+    return crypto.derive_master_key(passphrase, salt, t, m, p)
+
+
+def _target_channel(conn) -> int:
+    value = store.meta_get(conn, "target_channel")
+    if value is None:
+        raise CliError("vault is not initialized; run `tgvault init` first")
+    return int(value)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    conn = store.connect(args.db)
+    passphrase = _resolve_passphrase(args)
+    salt = os.urandom(16)
+    t, m, p = 3, 65536, 4
+    crypto.derive_master_key(passphrase, salt, t, m, p)  # sanity-check it derives
+    store.meta_set(conn, "kdf_salt", base64.b64encode(salt).decode("ascii"))
+    store.meta_set(conn, "kdf_t", str(t))
+    store.meta_set(conn, "kdf_m", str(m))
+    store.meta_set(conn, "kdf_p", str(p))
+    store.meta_set(conn, "target_channel", str(args.target_channel))
+    store.meta_set(conn, "index_channel", str(args.index_channel))
+    print(f"initialized vault at {args.db}")
+    return 0
+
+
+async def _scan(transport, source_chat: int, *, sender_id: int | None,
+                 min_id: int | None, max_id: int | None) -> dict[bool, dict[str, int]]:
+    breakdown: dict[bool, dict[str, int]] = {
+        True: {"count": 0, "bytes": 0},
+        False: {"count": 0, "bytes": 0},
+    }
+    async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
+        if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
+            continue
+        out = bool(getattr(message, "out", False))
+        breakdown[out]["count"] += 1
+        breakdown[out]["bytes"] += int(getattr(message, "file_size", 0) or 0)
+    return breakdown
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    transport = build_transport(args)
+    breakdown = asyncio.run(_scan(
+        transport, args.source_chat, sender_id=args.sender_id,
+        min_id=args.min_id, max_id=args.max_id,
+    ))
+    print(f"out=True:  {breakdown[True]['count']} messages, {breakdown[True]['bytes']} bytes")
+    print(f"out=False: {breakdown[False]['count']} messages, {breakdown[False]['bytes']} bytes")
+    if args.expect_count is not None and breakdown[True]["count"] != args.expect_count:
+        print(
+            f"warning: expected {args.expect_count} out=True messages, "
+            f"found {breakdown[True]['count']}"
+        )
+    return 0
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    conn = store.connect(args.db)
+    passphrase = _resolve_passphrase(args)
+    master_key = _master_key(conn, passphrase)
+    target_channel = _target_channel(conn)
+    transport = build_transport(args)
+
+    job_id = args.job_id or archive_mod.create_job(
+        conn, source_chat=args.source_chat, target_channel=target_channel
+    )
+    asyncio.run(archive_mod.run_job(
+        conn, transport, job_id=job_id, source_chat=args.source_chat,
+        target_channel=target_channel, master_key=master_key,
+        min_id=args.min_id, max_id=args.max_id, sender_id=args.sender_id,
+    ))
+    print(f"job {job_id} done")
+    return 0
+
+
+def cmd_manifest(args: argparse.Namespace) -> int:
+    conn = store.connect(args.db)
+    salt, t, m, p = _kdf_params(conn)
+    target_channel = _target_channel(conn)
+    manifest = manifest_mod.build_manifest(
+        conn, kdf_salt=salt, kdf_t=t, kdf_m=m, kdf_p=p,
+        chunk_size=store.pinned_chunk_size(conn), frame_size=crypto.FRAME_SIZE,
+        target_channel=target_channel,
+    )
+    data = manifest_mod.serialize_manifest(manifest)
+    if args.out:
+        with open(args.out, "wb") as f:
+            f.write(data)
+        print(f"wrote manifest to {args.out}")
+    else:
+        print(data.decode("utf-8"))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    conn = store.connect(args.db)
+    query = "SELECT id, source_chat, target_channel, status, created_at FROM jobs"
+    params: tuple = ()
+    if args.job_id:
+        query += " WHERE id = ?"
+        params = (args.job_id,)
+    jobs = conn.execute(query, params).fetchall()
+    for job in jobs:
+        ranges = conn.execute(
+            "SELECT status, COUNT(*) AS c FROM job_ranges WHERE job_id = ? GROUP BY status",
+            (job["id"],),
+        ).fetchall()
+        range_summary = ", ".join(f"{r['status']}={r['c']}" for r in ranges) or "no ranges"
+        print(f"job {job['id']}: status={job['status']} ranges=[{range_summary}]")
+    if not jobs:
+        print("no jobs found")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tgvault")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_passphrase_arg(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--passphrase-env", default=None,
+            help="name of an environment variable holding the passphrase "
+                 "(if omitted, prompts interactively; the passphrase is never "
+                 "accepted as a plain CLI argument)",
+        )
+
+    p_init = sub.add_parser("init", help="initialize a new vault's index database")
+    p_init.add_argument("--db", default="tgvault.db")
+    p_init.add_argument("--target-channel", type=int, required=True)
+    p_init.add_argument("--index-channel", type=int, required=True)
+    add_passphrase_arg(p_init)
+    p_init.set_defaults(func=cmd_init)
+
+    p_scan = sub.add_parser("scan", help="scan a source chat and report an out=True/out=False breakdown")
+    p_scan.add_argument("--db", default="tgvault.db")
+    p_scan.add_argument("--source-chat", type=int, required=True)
+    p_scan.add_argument("--sender-id", type=int, default=None)
+    p_scan.add_argument("--expect-count", type=int, default=None)
+    p_scan.add_argument("--min-id", type=int, default=None)
+    p_scan.add_argument("--max-id", type=int, default=None)
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_archive = sub.add_parser("archive", help="archive out=True documents from a source chat")
+    p_archive.add_argument("--db", default="tgvault.db")
+    p_archive.add_argument("--source-chat", type=int, required=True)
+    p_archive.add_argument("--sender-id", type=int, default=None)
+    p_archive.add_argument("--min-id", type=int, required=True)
+    p_archive.add_argument("--max-id", type=int, required=True)
+    p_archive.add_argument("--job-id", default=None)
+    add_passphrase_arg(p_archive)
+    p_archive.set_defaults(func=cmd_archive)
+
+    p_manifest = sub.add_parser("manifest", help="build the manifest from the index database")
+    p_manifest.add_argument("--db", default="tgvault.db")
+    p_manifest.add_argument("--out", default=None, help="write to this path instead of stdout")
+    p_manifest.set_defaults(func=cmd_manifest)
+
+    p_status = sub.add_parser("status", help="show job and range status")
+    p_status.add_argument("--db", default="tgvault.db")
+    p_status.add_argument("--job-id", default=None)
+    p_status.set_defaults(func=cmd_status)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except CliError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
