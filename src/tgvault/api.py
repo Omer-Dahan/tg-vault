@@ -1,0 +1,299 @@
+"""
+api.py — local control API for tgvault: FastAPI app exposing vault/job/account
+state over HTTP, plus `/api/events` for live push via Server-Sent Events.
+
+This is a thin control surface over existing engine code (`archive.py`,
+`accounts.py`); no new archiving logic lives here. `JobManager` runs the same
+claim/process/complete loop as `archive.run_job`, but checks a pause event
+and a stop flag between ranges so the API can pause/resume/stop a job that
+`archive.run_job` itself cannot (it only runs to completion or crash).
+
+The server is read-only by default: `/api/job/start` and `/api/job/resume`
+(the two endpoints that start new work) are rejected with 403 unless the app
+was built with `approve=True`. Every endpoint requires the single local
+bearer token passed to `create_app`. Intended bind is `0.0.0.0`, which covers
+both `127.0.0.1` and the LAN interface — see `serve()`.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
+
+from . import accounts as accounts_mod
+from . import archive as archive_mod
+
+
+@dataclass
+class JobRecord:
+    id: str
+    source_chat: int
+    target_channel: int
+    min_id: int
+    max_id: int
+    sender_id: int | None = None
+    status: str = "running"  # running | paused | stopping | stopped | done | error
+    done_ranges: int = 0
+    total_ranges: int = 0
+    error: str | None = None
+
+
+class JobManager:
+    """Runs one archive job at a time as a background task.
+
+    Pause/resume/stop are cooperative: the background loop checks an
+    asyncio.Event (cleared while paused) and a stop flag between ranges, so a
+    range already in flight always finishes before the state changes.
+    """
+
+    def __init__(self, conn: sqlite3.Connection, *, transport_factory: Callable[[], Any] | None,
+                 master_key: bytes | None) -> None:
+        self._conn = conn
+        self._transport_factory = transport_factory
+        self._master_key = master_key
+        self._job: JobRecord | None = None
+        self._task: asyncio.Task | None = None
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()
+        self._stop_requested = False
+        self._subscribers: list[asyncio.Queue] = []
+
+    def snapshot(self) -> dict[str, Any]:
+        if self._job is None:
+            return {"job": None}
+        j = self._job
+        return {
+            "job": {
+                "id": j.id, "source_chat": j.source_chat, "target_channel": j.target_channel,
+                "min_id": j.min_id, "max_id": j.max_id, "sender_id": j.sender_id,
+                "status": j.status, "done_ranges": j.done_ranges, "total_ranges": j.total_ranges,
+                "error": j.error,
+            }
+        }
+
+    def subscribe(self) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(self.snapshot())
+        self._subscribers.append(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue) -> None:
+        if queue in self._subscribers:
+            self._subscribers.remove(queue)
+
+    def _publish(self) -> None:
+        snap = self.snapshot()
+        for queue in self._subscribers:
+            queue.put_nowait(snap)
+
+    def start(self, *, source_chat: int, target_channel: int, min_id: int, max_id: int,
+               sender_id: int | None = None) -> dict[str, Any]:
+        if self._job is not None and self._job.status in ("running", "paused"):
+            raise HTTPException(409, "a job is already active")
+        if self._transport_factory is None or self._master_key is None:
+            raise HTTPException(503, "job runner has no transport configured")
+        archive_mod._ensure_schema(self._conn)
+        job_id = archive_mod.create_job(self._conn, source_chat=source_chat, target_channel=target_channel)
+        archive_mod.ensure_ranges(self._conn, job_id, min_id=min_id, max_id=max_id)
+        total = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM job_ranges WHERE job_id = ?", (job_id,)
+        ).fetchone()["c"]
+        self._job = JobRecord(
+            id=job_id, source_chat=source_chat, target_channel=target_channel,
+            min_id=min_id, max_id=max_id, sender_id=sender_id, total_ranges=total,
+        )
+        self._stop_requested = False
+        self._pause_event.set()
+        self._task = asyncio.ensure_future(self._run())
+        self._publish()
+        return self.snapshot()
+
+    async def _run(self) -> None:
+        job = self._job
+        assert job is not None
+        archive_mod._requeue_stale_claims(self._conn, job.id)
+        transport = self._transport_factory()
+        try:
+            while True:
+                if self._stop_requested:
+                    job.status = "stopped"
+                    return
+                await self._pause_event.wait()
+                if self._stop_requested:
+                    job.status = "stopped"
+                    return
+                range_row = archive_mod.claim_range(self._conn, job.id, "api")
+                if range_row is None:
+                    break
+                await archive_mod._process_range(
+                    self._conn, transport, job.id, range_row,
+                    source_chat=job.source_chat, target_channel=job.target_channel,
+                    master_key=self._master_key, sender_id=job.sender_id,
+                )
+                archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
+                job.done_ranges += 1
+                self._publish()
+            job.status = "done"
+            self._conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job.id,))
+            self._conn.commit()
+        except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
+            job.status = "error"
+            job.error = str(exc)
+        finally:
+            self._publish()
+
+    def _require_job(self) -> JobRecord:
+        if self._job is None:
+            raise HTTPException(404, "no job has been started")
+        return self._job
+
+    def pause(self) -> dict[str, Any]:
+        job = self._require_job()
+        if job.status != "running":
+            raise HTTPException(409, f"cannot pause a job in status {job.status!r}")
+        job.status = "paused"
+        self._pause_event.clear()
+        self._publish()
+        return self.snapshot()
+
+    def resume(self) -> dict[str, Any]:
+        job = self._require_job()
+        if job.status != "paused":
+            raise HTTPException(409, f"cannot resume a job in status {job.status!r}")
+        job.status = "running"
+        self._pause_event.set()
+        self._publish()
+        return self.snapshot()
+
+    def stop(self) -> dict[str, Any]:
+        job = self._require_job()
+        if job.status not in ("running", "paused"):
+            raise HTTPException(409, f"cannot stop a job in status {job.status!r}")
+        self._stop_requested = True
+        job.status = "stopping"
+        self._pause_event.set()
+        self._publish()
+        return self.snapshot()
+
+
+def create_app(
+    *,
+    conn: sqlite3.Connection,
+    token: str,
+    accounts: list[accounts_mod.Account] | None = None,
+    dialogs_provider: Callable[[], list[dict[str, Any]]] | None = None,
+    transport_factory: Callable[[], Any] | None = None,
+    master_key: bytes | None = None,
+    approve: bool = False,
+) -> FastAPI:
+    """Build the control API app.
+
+    `approve` gates the two endpoints that can start new network work
+    (`/api/job/start`, `/api/job/resume`); everything else is read-only and
+    only needs the bearer `token`.
+    """
+    app = FastAPI(title="tgvault control API")
+    manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key)
+    app.state.manager = manager
+    app.state.accounts = accounts or []
+    app.state.dialogs_provider = dialogs_provider
+    app.state.approve = approve
+
+    def check_token(authorization: str | None = Header(default=None)) -> None:
+        if authorization != f"Bearer {token}":
+            raise HTTPException(401, "invalid or missing token")
+
+    def require_approve() -> None:
+        if not app.state.approve:
+            raise HTTPException(403, "server is read-only; restart with approve=True to allow writes")
+
+    @app.get("/api/state")
+    async def get_state(_: None = Depends(check_token)) -> dict[str, Any]:
+        return {"approve": app.state.approve, **manager.snapshot()}
+
+    @app.get("/api/accounts")
+    async def get_accounts(_: None = Depends(check_token)) -> dict[str, Any]:
+        now = time.monotonic()
+        return {
+            "accounts": [
+                {
+                    "id": a.id,
+                    "daily_cap": a.daily_cap,
+                    "sent_today": a.sent_today,
+                    "parked": a.is_parked(now=now),
+                    "parked_reason": a.parked_reason,
+                }
+                for a in app.state.accounts
+            ]
+        }
+
+    @app.get("/api/dialogs")
+    async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
+        provider = app.state.dialogs_provider
+        return {"dialogs": provider() if provider else []}
+
+    @app.post("/api/range/preview")
+    async def range_preview(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+        if transport_factory is None:
+            raise HTTPException(503, "no transport configured for preview")
+        transport = transport_factory()
+        breakdown = {True: {"count": 0, "bytes": 0}, False: {"count": 0, "bytes": 0}}
+        sender_id = body.get("sender_id")
+        async for message in transport.iter_messages(
+            body["source_chat"], min_id=body.get("min_id"), max_id=body.get("max_id"),
+        ):
+            if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
+                continue
+            out = bool(getattr(message, "out", False))
+            breakdown[out]["count"] += 1
+            breakdown[out]["bytes"] += int(getattr(message, "file_size", 0) or 0)
+        return {"out_true": breakdown[True], "out_false": breakdown[False]}
+
+    @app.post("/api/job/start")
+    async def job_start(body: dict[str, Any], _: None = Depends(check_token),
+                         __: None = Depends(require_approve)) -> dict[str, Any]:
+        return manager.start(
+            source_chat=body["source_chat"], target_channel=body["target_channel"],
+            min_id=body["min_id"], max_id=body["max_id"], sender_id=body.get("sender_id"),
+        )
+
+    @app.post("/api/job/pause")
+    async def job_pause(_: None = Depends(check_token)) -> dict[str, Any]:
+        return manager.pause()
+
+    @app.post("/api/job/resume")
+    async def job_resume(_: None = Depends(check_token), __: None = Depends(require_approve)) -> dict[str, Any]:
+        return manager.resume()
+
+    @app.post("/api/job/stop")
+    async def job_stop(_: None = Depends(check_token)) -> dict[str, Any]:
+        return manager.stop()
+
+    @app.get("/api/events")
+    async def events(_: None = Depends(check_token)):
+        queue = manager.subscribe()
+
+        async def gen() -> Any:
+            try:
+                while True:
+                    snap = await queue.get()
+                    yield f"data: {json.dumps(snap)}\n\n"
+            finally:
+                manager.unsubscribe(queue)
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    return app
+
+
+def serve(app: FastAPI, *, host: str = "0.0.0.0", port: int = 8765) -> None:
+    """Run the API with uvicorn. Default host covers both 127.0.0.1 and the LAN."""
+    import uvicorn
+
+    uvicorn.run(app, host=host, port=port)

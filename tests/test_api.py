@@ -1,0 +1,247 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from tgvault import chunker, store
+from tgvault.api import create_app
+
+TOKEN = "s3cr3t"
+MASTER_KEY = b"\x22" * 32
+SOURCE_CHAT = 200
+TARGET_CHANNEL = 2
+
+
+class FakeMessage:
+    def __init__(self, id, *, out=True, data=b"", document=True, sender_id=None, filename=None):
+        self.id = id
+        self.out = out
+        self.sender_id = sender_id
+        self.document = document
+        self.filename = filename or f"m{id}.bin"
+        self.data = data
+        self.file_size = len(data)
+
+
+class FakeTransport:
+    """No network, ever: the same in-memory transport shape used in test_archive.py."""
+
+    def __init__(self, messages):
+        self._messages = {m.id: m for m in messages}
+        self._next_upload_id = 5000
+        self.sent_payloads = []
+
+    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+        self._next_upload_id += 1
+        self.sent_payloads.append(data)
+        return self._next_upload_id
+
+    async def download_media(self, message_id: int) -> bytes:
+        await asyncio.sleep(0.05)
+        return self._messages[message_id].data
+
+    async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
+        for message in self._messages.values():
+            if min_id is not None and message.id < min_id:
+                continue
+            if max_id is not None and message.id > max_id:
+                continue
+            yield message
+
+
+@pytest.fixture()
+def conn(tmp_path, monkeypatch):
+    monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
+    return store.connect(tmp_path / "index.db")
+
+
+def auth_headers():
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+def make_app(conn, *, approve=False, transport=None):
+    return create_app(
+        conn=conn,
+        token=TOKEN,
+        accounts=[],
+        dialogs_provider=lambda: [{"id": 1, "title": "Saved Messages"}],
+        transport_factory=(lambda: transport) if transport is not None else None,
+        master_key=MASTER_KEY,
+        approve=approve,
+    )
+
+
+@pytest.fixture()
+def client_factory():
+    def _make(app):
+        transport = httpx.ASGITransport(app=app)
+        return httpx.AsyncClient(transport=transport, base_url="http://test")
+
+    return _make
+
+
+@pytest.mark.asyncio
+async def test_state_requires_token(conn, client_factory):
+    app = make_app(conn)
+    async with client_factory(app) as client:
+        resp = await client.get("/api/state")
+        assert resp.status_code == 401
+
+        resp = await client.get("/api/state", headers=auth_headers())
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body == {"approve": False, "job": None}
+
+
+@pytest.mark.asyncio
+async def test_accounts_and_dialogs_serialize(conn, client_factory):
+    app = make_app(conn)
+    async with client_factory(app) as client:
+        resp = await client.get("/api/accounts", headers=auth_headers())
+        assert resp.status_code == 200
+        assert resp.json() == {"accounts": []}
+
+        resp = await client.get("/api/dialogs", headers=auth_headers())
+        assert resp.status_code == 200
+        assert resp.json() == {"dialogs": [{"id": 1, "title": "Saved Messages"}]}
+
+
+@pytest.mark.asyncio
+async def test_range_preview_separates_out_true_false(conn, client_factory):
+    transport = FakeTransport([
+        FakeMessage(1, out=True, data=b"x" * 10),
+        FakeMessage(2, out=False, data=b"y" * 5),
+    ])
+    app = make_app(conn, transport=transport)
+    async with client_factory(app) as client:
+        resp = await client.post(
+            "/api/range/preview",
+            headers=auth_headers(),
+            json={"source_chat": SOURCE_CHAT, "min_id": 1, "max_id": 2},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["out_true"] == {"count": 1, "bytes": 10}
+        assert body["out_false"] == {"count": 1, "bytes": 5}
+
+
+@pytest.mark.asyncio
+async def test_job_start_rejected_without_approve(conn, client_factory):
+    transport = FakeTransport([FakeMessage(1, data=b"z" * 10)])
+    app = make_app(conn, approve=False, transport=transport)
+    async with client_factory(app) as client:
+        resp = await client.post(
+            "/api/job/start",
+            headers=auth_headers(),
+            json={
+                "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+                "min_id": 1, "max_id": 1,
+            },
+        )
+        assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_job_start_pause_resume_stop_without_network(conn, client_factory):
+    chunk_size = store.pinned_chunk_size(conn)
+    import os
+    transport = FakeTransport([
+        FakeMessage(1, data=os.urandom(chunk_size)),
+        FakeMessage(2, data=os.urandom(chunk_size)),
+    ])
+    app = make_app(conn, approve=True, transport=transport)
+    async with client_factory(app) as client:
+        resp = await client.post(
+            "/api/job/start",
+            headers=auth_headers(),
+            json={
+                "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+                "min_id": 1, "max_id": 2,
+            },
+        )
+        assert resp.status_code == 200
+        job = resp.json()["job"]
+        assert job["status"] == "running"
+        job_id = job["id"]
+
+        resp = await client.post("/api/job/pause", headers=auth_headers())
+        assert resp.status_code == 200
+        assert resp.json()["job"]["status"] == "paused"
+
+        resp = await client.post("/api/job/resume", headers=auth_headers())
+        assert resp.status_code == 200
+        assert resp.json()["job"]["status"] == "running"
+
+        resp = await client.post("/api/job/stop", headers=auth_headers())
+        assert resp.status_code == 200
+        assert resp.json()["job"]["status"] in ("stopping", "stopped")
+
+        # The job state machine never touched a real network: only our
+        # in-memory FakeTransport ever saw a send/download call.
+        row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        assert row["status"] in ("running", "done")
+
+
+@pytest.mark.asyncio
+async def test_events_sse_emits_at_least_two_frames(conn):
+    # httpx's in-process ASGITransport runs the whole ASGI call to
+    # completion before handing back a response, so it cannot observe a
+    # live, never-ending SSE stream. A real (loopback-only) socket is needed
+    # to see frames arrive progressively; this still never touches Telegram
+    # or any other real network, just 127.0.0.1.
+    import os
+
+    import uvicorn
+
+    chunk_size = store.pinned_chunk_size(conn)
+    transport = FakeTransport([
+        FakeMessage(1, data=os.urandom(chunk_size)),
+        FakeMessage(2, data=os.urandom(chunk_size)),
+    ])
+    app = make_app(conn, approve=True, transport=transport)
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    server = uvicorn.Server(config)
+    server_task = asyncio.ensure_future(server.serve())
+    try:
+        while not server.started:
+            await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            async with client.stream("GET", "/api/events", headers=auth_headers()) as stream:
+                assert stream.status_code == 200
+
+                frames: list[str] = []
+                buf = ""
+                text_iter = stream.aiter_text()
+
+                async def collect_one() -> None:
+                    nonlocal buf
+                    while "\n\n" not in buf:
+                        buf += await text_iter.__anext__()
+                    frame, buf = buf.split("\n\n", 1)
+                    frames.append(frame)
+
+                await asyncio.wait_for(collect_one(), timeout=5)
+                assert len(frames) == 1  # initial snapshot pushed on subscribe
+
+                start_resp = await client.post(
+                    "/api/job/start",
+                    headers=auth_headers(),
+                    json={
+                        "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+                        "min_id": 1, "max_id": 2,
+                    },
+                )
+                assert start_resp.status_code == 200
+
+                await asyncio.wait_for(collect_one(), timeout=5)
+                assert len(frames) == 2  # job state changed to "running"
+
+                for raw in frames:
+                    assert raw.startswith("data: ")
+                    json.loads(raw[len("data: "):])
+    finally:
+        server.should_exit = True
+        await server_task

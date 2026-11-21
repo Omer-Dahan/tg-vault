@@ -7,12 +7,15 @@ dependencies = [
     "telethon",
     "cryptography",
     "argon2-cffi",
+    "fastapi",
+    "uvicorn[standard]",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest",
     "pytest-asyncio",
+    "httpx",
 ]
 
 [tool.pytest.ini_options]
