@@ -1,0 +1,217 @@
+"""
+store.py — SQLite index and content-addressed chunk store.
+
+Schema and `pinned_chunk_size()` ported from InfiDrive's `db.py` pattern, scoped
+down to tgvault's single passphrase-keyed archive (no owner_id: one archive, one
+master key, chunks dedup across the whole channel instead of per user).
+
+Upload goes through a `Transport` so tests never touch the network: a fake
+implementation in tests stands in for a real Telethon-backed one.
+"""
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+from typing import AsyncIterator, Protocol
+
+from . import chunker, crypto
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    size            INTEGER NOT NULL,
+    sha256          TEXT NOT NULL,
+    n_chunks        INTEGER NOT NULL,
+    source_chat     INTEGER,
+    source_msg_id   INTEGER,
+    created_at      INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    file_id     TEXT NOT NULL,
+    idx         INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    chunk_hash  TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    channel_id  INTEGER NOT NULL,
+    PRIMARY KEY (file_id, idx)
+);
+
+CREATE TABLE IF NOT EXISTS chunk_store (
+    chunk_hash  TEXT NOT NULL,
+    channel_id  INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    size        INTEGER NOT NULL,
+    refcount    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chunk_hash, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id              TEXT PRIMARY KEY,
+    source_chat     INTEGER,
+    target_channel  INTEGER,
+    status          TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_ranges (
+    job_id      TEXT NOT NULL,
+    start_id    INTEGER NOT NULL,
+    end_id      INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    claimed_by  TEXT,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (job_id, start_id)
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    session_name    TEXT NOT NULL,
+    day             INTEGER NOT NULL,
+    bytes_uploaded  INTEGER NOT NULL DEFAULT 0,
+    messages_sent   INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'active',
+    parked_until    INTEGER,
+    PRIMARY KEY (session_name, day)
+);
+
+CREATE TABLE IF NOT EXISTS archive_ops (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key     TEXT PRIMARY KEY,
+    value   TEXT
+);
+"""
+
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def meta_get(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+    conn.commit()
+
+
+def pinned_chunk_size(conn: sqlite3.Connection) -> int:
+    """The chunk size to use for this store, pinned in `meta` on first use.
+
+    chunk_size is a permanent storage-format constant, not a tuning knob: the
+    dedup index is keyed by the sha256 of each fixed-size chunk, so re-chunking
+    the same bytes at a different boundary forks the dedup space. The first
+    call pins `chunker.CHUNK_SIZE`; every later call reuses that pinned value,
+    even if `chunker.CHUNK_SIZE` changes afterwards.
+    """
+    stored = meta_get(conn, "chunk_size")
+    if stored is None:
+        meta_set(conn, "chunk_size", str(chunker.CHUNK_SIZE))
+        return chunker.CHUNK_SIZE
+    return int(stored)
+
+
+class Transport(Protocol):
+    """What the store needs from Telegram. Tests implement a fake so no call
+    ever touches the network; a real implementation wraps a Telethon client."""
+
+    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+        """Upload `data` as a document; return its stable message_id."""
+        ...
+
+    async def download_media(self, message_id: int) -> bytes:
+        """Download a previously-sent document's bytes by message_id."""
+        ...
+
+    def iter_messages(self, chat: int, **kwargs) -> AsyncIterator:
+        """Iterate messages in `chat` (used by scan/archive, not by the store)."""
+        ...
+
+
+async def store_file(conn: sqlite3.Connection, transport: Transport, path: str | Path,
+                      master_key: bytes, channel_id: int, *, name: str | None = None,
+                      source_chat: int | None = None, source_msg_id: int | None = None) -> dict:
+    """Chunk, encrypt, dedup-upload and index one file. Returns the `files` row.
+
+    Each chunk is resolved against `chunk_store` (by its own transaction) before
+    the next one starts, so an already-uploaded chunk is never re-sent even if a
+    later chunk fails. The `files`/`chunks` rows and the refcount bump for every
+    chunk used are written together in ONE final transaction, so a crash or
+    cancellation partway through leaves no `files` row and no refcount bump —
+    only the (reusable, correctly deduped) chunk bytes already uploaded.
+    """
+    path = Path(path)
+    chunk_size = pinned_chunk_size(conn)
+    file_hash = chunker.file_sha256(path, chunk_size)
+
+    existing = conn.execute("SELECT * FROM files WHERE sha256 = ?", (file_hash,)).fetchone()
+    if existing is not None:
+        return dict(existing)
+
+    resolved: list[tuple[str, int, int]] = []  # (chunk_hash, message_id, size)
+    for plain_chunk in chunker.iter_chunks(path, chunk_size):
+        chunk_hash = hashlib.sha256(plain_chunk).hexdigest()
+        row = conn.execute(
+            "SELECT message_id FROM chunk_store WHERE chunk_hash = ? AND channel_id = ?",
+            (chunk_hash, channel_id),
+        ).fetchone()
+        if row is not None:
+            message_id = int(row["message_id"])
+        else:
+            payload = crypto.encrypt_chunk(plain_chunk, master_key)
+            message_id = await transport.send_file(payload, f"{chunk_hash}.bin", chunk_hash)
+            conn.execute(
+                "INSERT INTO chunk_store (chunk_hash, channel_id, message_id, size, refcount) "
+                "VALUES (?, ?, ?, ?, 0)",
+                (chunk_hash, channel_id, message_id, len(plain_chunk)),
+            )
+            conn.commit()
+        resolved.append((chunk_hash, message_id, len(plain_chunk)))
+
+    file_id = str(uuid.uuid4())
+    now = int(time.time())
+    try:
+        conn.execute(
+            "INSERT INTO files (id, name, size, sha256, n_chunks, source_chat, source_msg_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (file_id, name or path.name, path.stat().st_size, file_hash, len(resolved),
+             source_chat, source_msg_id, now),
+        )
+        for idx, (chunk_hash, message_id, size) in enumerate(resolved):
+            conn.execute(
+                "INSERT INTO chunks (file_id, idx, message_id, chunk_hash, size, channel_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (file_id, idx, message_id, chunk_hash, size, channel_id),
+            )
+            conn.execute(
+                "UPDATE chunk_store SET refcount = refcount + 1 "
+                "WHERE chunk_hash = ? AND channel_id = ?",
+                (chunk_hash, channel_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return dict(conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone())
