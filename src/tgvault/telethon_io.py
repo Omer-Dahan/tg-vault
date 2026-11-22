@@ -104,6 +104,7 @@ class TelethonTransport:
         self._client = client
         self._channel = channel
         self._chat = chat
+        self._entities_loaded = False
 
     @classmethod
     def from_session_string(cls, session_string: str, *, channel: int | str | None = None,
@@ -124,9 +125,27 @@ class TelethonTransport:
 
     async def connect(self) -> None:
         await self._client.connect()
+        await self._ensure_entities()
 
     async def disconnect(self) -> None:
         await self._client.disconnect()
+
+    async def _ensure_entities(self, force: bool = False) -> None:
+        """Warms the client's entity cache from the dialog list.
+
+        A `StringSession` carries the auth key but no entity cache, so a
+        fresh client can't resolve a bare chat/user id into an
+        `InputPeer` (Telethon raises `ValueError` on "Could not find the
+        input entity"). Walking the dialog list populates that cache.
+        """
+        if self._entities_loaded and not force:
+            return
+        await self._client.get_dialogs(limit=None)
+        self._entities_loaded = True
+
+    @staticmethod
+    def _is_entity_error(exc: ValueError) -> bool:
+        return "input entity" in str(exc).lower()
 
     async def send_file(self, data: bytes, filename: str, caption: str) -> int:
         await self.connect()
@@ -145,19 +164,34 @@ class TelethonTransport:
     async def download_media(self, message_id: int) -> bytes:
         await self.connect()
         target_chat = self._chat if self._chat is not None else self._require_channel()
-        message = await self._client.get_messages(target_chat, ids=message_id)
+        try:
+            message = await self._client.get_messages(target_chat, ids=message_id)
+        except ValueError as exc:
+            if not self._is_entity_error(exc):
+                raise
+            await self._ensure_entities(force=True)
+            message = await self._client.get_messages(target_chat, ids=message_id)
         data = await self._client.download_media(message, file=bytes)
         return data
 
     async def iter_messages(self, chat: int, min_id: int | None = None,
                              max_id: int | None = None, **kwargs: Any) -> AsyncIterator:
         await self.connect()
-        async for message in self._client.iter_messages(
-            chat,
+        call_kwargs = dict(
             min_id=(min_id - 1) if min_id is not None else 0,
             max_id=max_id if max_id is not None else 0,
             **kwargs,
-        ):
-            file = getattr(message, "file", None)
-            message.filename = getattr(file, "name", None) if file is not None else None
-            yield message
+        )
+        try:
+            async for message in self._client.iter_messages(chat, **call_kwargs):
+                file = getattr(message, "file", None)
+                message.filename = getattr(file, "name", None) if file is not None else None
+                yield message
+        except ValueError as exc:
+            if not self._is_entity_error(exc):
+                raise
+            await self._ensure_entities(force=True)
+            async for message in self._client.iter_messages(chat, **call_kwargs):
+                file = getattr(message, "file", None)
+                message.filename = getattr(file, "name", None) if file is not None else None
+                yield message
