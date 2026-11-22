@@ -77,11 +77,18 @@ export interface ApiConfig {
   token: string;
 }
 
+const TOKEN_STORAGE_KEY = "tgvault_token";
+
 export function readApiConfig(): ApiConfig {
-  return {
-    baseUrl: process.env.NEXT_PUBLIC_API_BASE ?? "",
-    token: process.env.NEXT_PUBLIC_API_TOKEN ?? "",
-  };
+  if (typeof window === "undefined") {
+    return { baseUrl: "", token: "" };
+  }
+  const fromUrl = new URL(window.location.href).searchParams.get("token");
+  if (fromUrl) {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, fromUrl);
+  }
+  const token = fromUrl ?? window.sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? "";
+  return { baseUrl: "", token };
 }
 
 async function request<T>(

@@ -17,7 +17,10 @@ import asyncio
 import base64
 import getpass
 import os
+import secrets
+import socket
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import archive as archive_mod
@@ -172,6 +175,36 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+WEB_OUT_DIR = Path(__file__).resolve().parents[2] / "web" / "out"
+
+
+def _lan_ip() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from . import api as api_mod
+
+    conn = store.connect(args.db)
+    token = args.token or secrets.token_urlsafe(24)
+    app = api_mod.create_app(
+        conn=conn,
+        token=token,
+        static_dir=WEB_OUT_DIR if WEB_OUT_DIR.is_dir() else None,
+        approve=args.approve,
+    )
+    print(f"http://{_lan_ip()}:{args.port}/?token={token}")
+    api_mod.serve(app, host=args.host, port=args.port)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tgvault")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -219,6 +252,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--db", default="tgvault.db")
     p_status.add_argument("--job-id", default=None)
     p_status.set_defaults(func=cmd_status)
+
+    p_serve = sub.add_parser("serve", help="serve the control API and the web UI on one port")
+    p_serve.add_argument("--db", default="tgvault.db")
+    p_serve.add_argument("--host", default="0.0.0.0")
+    p_serve.add_argument("--port", type=int, default=8200)
+    p_serve.add_argument("--token", default=None, help="fixed token (random if omitted)")
+    p_serve.add_argument("--approve", action="store_true", help="allow starting/resuming jobs")
+    p_serve.set_defaults(func=cmd_serve)
 
     return parser
 

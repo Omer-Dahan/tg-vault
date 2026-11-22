@@ -23,8 +23,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from . import accounts as accounts_mod
 from . import archive as archive_mod
@@ -191,12 +194,18 @@ def create_app(
     transport_factory: Callable[[], Any] | None = None,
     master_key: bytes | None = None,
     approve: bool = False,
+    static_dir: str | Path | None = None,
 ) -> FastAPI:
     """Build the control API app.
 
     `approve` gates the two endpoints that can start new network work
     (`/api/job/start`, `/api/job/resume`); everything else is read-only and
     only needs the bearer `token`.
+
+    `static_dir`, when given and existing, is mounted at `/` after every
+    `/api/*` route so the exported web UI and the control API share one
+    port; routes are registered first so the catch-all static mount never
+    shadows them.
     """
     app = FastAPI(title="tgvault control API")
     manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key)
@@ -205,9 +214,15 @@ def create_app(
     app.state.dialogs_provider = dialogs_provider
     app.state.approve = approve
 
-    def check_token(authorization: str | None = Header(default=None)) -> None:
-        if authorization != f"Bearer {token}":
-            raise HTTPException(401, "invalid or missing token")
+    def check_token(
+        authorization: str | None = Header(default=None),
+        token_qs: str | None = Query(default=None, alias="token"),
+    ) -> None:
+        # EventSource cannot set headers, so /api/events is reachable via ?token=
+        # in addition to the Authorization header every other endpoint uses.
+        if authorization == f"Bearer {token}" or token_qs == token:
+            return
+        raise HTTPException(401, "invalid or missing token")
 
     def require_approve() -> None:
         if not app.state.approve:
@@ -288,6 +303,9 @@ def create_app(
                 manager.unsubscribe(queue)
 
         return StreamingResponse(gen(), media_type="text/event-stream")
+
+    if static_dir is not None and Path(static_dir).is_dir():
+        app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="web")
 
     return app
 
