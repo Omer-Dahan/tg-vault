@@ -5,6 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+from telethon import errors
 
 import httpx
 import pytest
@@ -115,6 +119,8 @@ def served_vault(tmp_path, monkeypatch):
 
 
 SCAN = {"source_chat": 200, "target_channel": 2, "min_id": 1, "max_id": 3}
+ORIGINAL_TRANSPORT_FACTORY = telethon_io.TelethonTransport.from_session_file
+START_DIALOGS_CACHE = dialogs.DialogsCache.start
 
 
 async def assert_archive_flow(client, session_name):
@@ -181,3 +187,159 @@ async def test_serve_explains_missing_session_in_hebrew(served_vault, endpoint):
         assert "יש להתחבר לטלגרם" in response.json()["detail"]
         assert (await client.get("/api/state")).json()["job"] is None
     assert used_sessions == []
+
+
+@pytest.mark.parametrize("error_name", [
+    "AuthKeyUnregisteredError", "AuthKeyDuplicatedError", "UserDeactivatedError",
+    "SessionRevokedError",
+])
+async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch, error_name):
+    session = login.SESSIONS_DIR / "alice.session"
+    session.parent.mkdir()
+    session.write_text("dead-key")
+    real_transport = telethon_io.TelethonTransport
+    healthy_factory = real_transport.from_session_file
+
+    class DeadClient:
+        async def connect(self):
+            pass
+
+        async def get_dialogs(self, **kwargs):
+            if error_name == "AuthKeyUnregisteredError":
+                raise errors.AuthKeyUnregisteredError(None)
+
+        async def iter_messages(self, *args, **kwargs):
+            yield FakeMessage(1, data=b"partial")
+            raise getattr(errors, error_name)(None)
+
+        async def get_messages(self, chat, *, ids):
+            return FakeMessage(ids, data=b"partial")
+
+        async def download_media(self, message, *, file):
+            return b"partial"
+
+        async def send_file(self, *args, **kwargs):
+            return SimpleNamespace(id=100)
+
+        async def disconnect(self):
+            pass
+
+    client, _ = served_vault()
+    async with client:
+        assert (await client.post("/api/demo", json=SCAN)).status_code == 200
+        monkeypatch.setenv("TGVAULT_API_ID", "1")
+        monkeypatch.setenv("TGVAULT_API_HASH", "fake")
+        # A real transport with an in-memory Telegram client, no network or credentials.
+        monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args: DeadClient())
+        monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
+        monkeypatch.setattr(real_transport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
+        start = await client.post("/api/job/start", json=SCAN)
+        job_id = start.json()["job"]["id"]
+        async with asyncio.timeout(5):
+            while (job := (await client.get("/api/state")).json()["job"])["status"] == "running":
+                await asyncio.sleep(0.01)
+
+        assert job["status"] == "session_expired"
+        assert "להתחבר מחדש" in job["error"]
+        assert not session.exists()
+        assert (await client.get("/api/init/status")).json()["has_session"] is False
+        assert (await client.get("/api/accounts")).json()["accounts"] == []
+        assert (await client.post("/api/job/resume")).status_code == 409
+
+        started = await client.post("/api/login/start", json={"name": "alice", "phone": "+15551111"})
+        logged_in = await client.post(
+            "/api/login/code", json={"login_id": started.json()["login_id"], "code": "12345"},
+        )
+        assert logged_in.json()["status"] == "done"
+        monkeypatch.setattr(real_transport, "from_session_file", healthy_factory)
+        assert (await client.post("/api/job/resume")).json()["job"]["id"] == job_id
+        async with asyncio.timeout(5):
+            while (job := (await client.get("/api/state")).json()["job"])["status"] == "running":
+                await asyncio.sleep(0.01)
+        assert job["status"] == "done"
+        assert job["done_ranges"] == job["total_ranges"]
+
+
+@pytest.mark.parametrize("failure", ["revoked", "network", "replaced"])
+async def test_preview_handles_session_failure(served_vault, monkeypatch, failure):
+    session = login.SESSIONS_DIR / "alice.session"
+    session.parent.mkdir()
+    session.write_text("original")
+    monkeypatch.setenv("TGVAULT_API_ID", "1")
+    monkeypatch.setenv("TGVAULT_API_HASH", "fake")
+
+    class Client:
+        async def connect(self):
+            pass
+
+        async def get_dialogs(self, **kwargs):
+            pass
+
+        async def iter_messages(self, *args, **kwargs):
+            yield FakeMessage(1, data=b"partial")
+            if failure == "network":
+                raise OSError("network unavailable")
+            if failure == "replaced":
+                login._write_session(session, "new-key")
+            raise errors.SessionRevokedError(None)
+
+        async def disconnect(self):
+            pass
+
+    client, _ = served_vault()
+    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args: Client())
+    monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
+    monkeypatch.setattr(telethon_io.TelethonTransport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
+    async with client:
+        if failure == "network":
+            with pytest.raises(OSError, match="network unavailable"):
+                await client.post("/api/range/preview", json=SCAN)
+            assert session.read_text() == "original"
+        else:
+            response = await client.post("/api/range/preview", json=SCAN)
+            assert response.status_code == 409
+            assert response.json()["code"] == "session_expired"
+            assert "להתחבר מחדש" in response.json()["detail"]
+            if failure == "replaced":
+                assert session.read_text() == "new-key"
+            else:
+                assert not session.exists()
+        status = await client.get("/api/init/status")
+        assert status.json()["has_session"] is (failure != "revoked")
+
+
+async def test_dialogs_refresh_retires_unauthorized_session(served_vault, monkeypatch):
+    session = login.SESSIONS_DIR / "alice.session"
+    session.parent.mkdir()
+    session.write_text("dead-key")
+    monkeypatch.setenv("TGVAULT_API_ID", "1")
+    monkeypatch.setenv("TGVAULT_API_HASH", "fake")
+    monkeypatch.setattr(dialogs.DialogsCache, "start", START_DIALOGS_CACHE)
+    first_fetch_done = Event()
+
+    class Client:
+        async def connect(self):
+            pass
+
+        async def get_me(self):
+            # Telethon converts UnauthorizedError into None in get_me().
+            return None if first_fetch_done.is_set() else SimpleNamespace(id=1)
+
+        async def iter_dialogs(self):
+            for dialog in []:
+                yield dialog
+
+        async def disconnect(self):
+            first_fetch_done.set()
+
+    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args: Client())
+    monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
+    client, _ = served_vault()
+    async with client:
+        assert await asyncio.to_thread(first_fetch_done.wait, 2)
+        refresh = await client.post("/api/dialogs/refresh")
+        assert refresh.status_code == 409
+        assert refresh.json()["code"] == "session_expired"
+        assert "להתחבר מחדש" in refresh.json()["detail"]
+        assert (await client.get("/api/init/status")).json()["has_session"] is False
+        assert not session.exists()

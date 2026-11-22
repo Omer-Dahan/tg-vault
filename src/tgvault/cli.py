@@ -25,6 +25,7 @@ from typing import Any, Iterator
 
 from . import archive as archive_mod
 from . import crypto, limits as limits_mod, manifest as manifest_mod, restore as restore_mod, store
+from .login import SessionExpired
 
 
 class CliError(Exception):
@@ -358,7 +359,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return int(value) if value is not None else None
 
     def _dialogs_client_factory() -> Any:
-        return telethon_io.client_from_session_file(str(current_session()))
+        return telethon_io.SavedSessionClient(str(current_session()))
 
     dialogs_cache = dialogs_mod.DialogsCache(_dialogs_client_factory)
     dialogs_cache.start()
@@ -466,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (CliError, crypto.PassphraseError, store.VaultAlreadyInitialized,
-            manifest_mod.ManifestError, restore_mod.RestoreError) as exc:
+            manifest_mod.ManifestError, restore_mod.RestoreError, SessionExpired) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

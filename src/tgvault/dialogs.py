@@ -19,6 +19,8 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 
+from .login import SessionExpired
+
 DEFAULT_STORAGE_PATH = Path.home() / ".tgvault" / "dialogs.json"
 MIN_REFRESH_INTERVAL = 1800.0
 
@@ -114,14 +116,18 @@ class DialogsCache:
             await asyncio.sleep(self._refresh_interval)
             await self._refresh_coro()
 
-    async def _refresh_coro(self) -> None:
+    async def _refresh_coro(self, *, report_expired: bool = False) -> None:
         try:
             client = self._client_factory()
         except Exception:  # noqa: BLE001 - keep serving the last good snapshot
             return
         if client is None:
             return
-        await self._do_fetch(client)
+        try:
+            await self._do_fetch(client)
+        except SessionExpired:
+            if report_expired:
+                raise
 
     async def _do_fetch(self, client: DialogsClient) -> None:
         with self._lock:
@@ -133,6 +139,8 @@ class DialogsCache:
             with self._lock:
                 self._dialogs = dialogs
             self._save_snapshot(dialogs)
+        except SessionExpired:
+            raise
         except Exception:  # noqa: BLE001 - keep serving the last good snapshot
             pass
         finally:
@@ -148,7 +156,7 @@ class DialogsCache:
         still returns a resolvable future) when a fetch is already running."""
         if self._loop is None:
             return None
-        return asyncio.run_coroutine_threadsafe(self._refresh_coro(), self._loop)
+        return asyncio.run_coroutine_threadsafe(self._refresh_coro(report_expired=True), self._loop)
 
     def provider(self) -> list[dict[str, Any]]:
         with self._lock:

@@ -14,12 +14,35 @@ the pending login without ever touching the filesystem.
 """
 from __future__ import annotations
 
-import os
 import secrets
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import Any, Callable, Protocol
 
+_session_lock = Lock()
+
 SESSIONS_DIR = Path.home() / ".tgvault" / "sessions"
+
+
+SESSION_EXPIRED_MESSAGE = "חיבור הטלגרם אינו תקף עוד. יש להתחבר מחדש לטלגרם."
+
+
+class SessionExpired(Exception):
+    """Telegram rejected a saved account session."""
+
+    def __init__(self) -> None:
+        super().__init__(SESSION_EXPIRED_MESSAGE)
+
+
+def retire_session(path: Path, session_string: str) -> None:
+    with _session_lock:
+        try:
+            # A late failure from an old client must leave a fresh login alone.
+            if path.read_text() == session_string:
+                path.replace(path.with_suffix(".session.revoked"))
+        except FileNotFoundError:
+            pass
 
 
 class LoginError(Exception):
@@ -51,9 +74,15 @@ class LoginClient(Protocol):
 
 def _write_session(session_path: Path, data: str) -> None:
     session_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(session_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(data)
+    with NamedTemporaryFile(mode="w", dir=session_path.parent, delete=False) as f:
+        temp_path = Path(f.name)
+        try:
+            f.write(data)
+            f.close()
+            with _session_lock:
+                temp_path.replace(session_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
 
 class LoginManager:

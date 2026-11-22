@@ -58,6 +58,8 @@ function statusLabel(status: JobRecord["status"]): string {
       return "חריגה ממכסה";
     case "blocked":
       return "חסום";
+    case "session_expired":
+      return "נדרשת התחברות מחדש";
   }
 }
 
@@ -142,8 +144,9 @@ export default function JobPanel({
     };
   }, [config, sourceChat, minId, maxId, senderId, rangeError]);
 
+  const canResume = job?.status === "paused" || job?.status === "session_expired";
   const hasActiveJob =
-    job !== null && (job.status === "running" || job.status === "paused" || isBlockedStatus(job.status));
+    job !== null && (job.status === "running" || canResume || isBlockedStatus(job.status));
   const demoPassed = sourceChat !== "" && demoPassedChat === sourceChat;
   const missingLabel =
     sourceChat === "" && targetChannel === ""
@@ -339,7 +342,7 @@ export default function JobPanel({
             השהה
           </button>
         )}
-        {job?.status === "paused" && (
+        {canResume && (
           <button
             type="button"
             disabled={busy}

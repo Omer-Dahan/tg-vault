@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .login import SessionExpired
 from . import archive as archive_mod
 from . import limits as limits_mod
 from . import restore as restore_mod
@@ -115,6 +116,8 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
                     verify_transport, master_key,
                     {"message_id": chunk["message_id"], "hash": chunk["chunk_hash"]},
                 )
+            except SessionExpired:
+                raise
             except Exception as exc:
                 raise DemoVerifyError(row["name"], exc) from exc
             hasher.update(plaintext)

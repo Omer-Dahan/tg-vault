@@ -9,7 +9,13 @@ import {
   loginStart,
 } from "@/lib/api";
 
-export default function LoginPanel({ config }: { config: ApiConfig }) {
+export default function LoginPanel({
+  config,
+  onLoggedIn,
+}: {
+  config: ApiConfig;
+  onLoggedIn?: () => void;
+}) {
   const [step, setStep] = useState<"phone" | "code" | "password" | "done">("phone");
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -22,7 +28,10 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
   function applyStatus(status: LoginStatus) {
     if (status === "code_sent") setStep("code");
     else if (status === "password_needed") setStep("password");
-    else setStep("done");
+    else {
+      setStep("done");
+      onLoggedIn?.();
+    }
   }
 
   async function handleStart() {
@@ -80,7 +89,7 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
   return (
     <section className="border-b border-[var(--border)] p-4">
       <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-        הוספת חשבון
+        {onLoggedIn ? "התחברות לטלגרם" : "הוספת חשבון"}
       </h2>
 
       {step === "phone" && (

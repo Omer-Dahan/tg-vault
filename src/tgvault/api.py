@@ -27,7 +27,7 @@ from typing import Any, Callable
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import accounts as accounts_mod
@@ -66,7 +66,7 @@ class JobRecord:
     min_id: int
     max_id: int
     sender_id: int | None = None
-    status: str = "running"  # running | paused | stopping | stopped | done | error | waiting | quota | blocked
+    status: str = "running"  # running | paused | stopping | stopped | done | error | waiting | quota | blocked | session_expired
     done_ranges: int = 0
     total_ranges: int = 0
     error: str | None = None
@@ -125,7 +125,7 @@ class JobManager:
 
     def start(self, *, source_chat: int, target_channel: int, min_id: int, max_id: int,
                sender_id: int | None = None) -> dict[str, Any]:
-        if self._job is not None and self._job.status in ("running", "paused"):
+        if self._job is not None and self._job.status in ("running", "paused", "session_expired"):
             raise HTTPException(409, "a job is already active")
         if self._transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
@@ -191,6 +191,9 @@ class JobManager:
                 self._conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job.id,))
                 self._conn.commit()
             job.status, job.error = status, reason
+        except login_mod.SessionExpired as exc:
+            archive_mod._requeue_stale_claims(self._conn, job.id)
+            job.status, job.error = "session_expired", str(exc)
         except limits_mod.Blocked as exc:
             job.status = "blocked"
             job.error = str(exc)
@@ -221,7 +224,7 @@ class JobManager:
             self._pause_event.set()
             self._publish()
             return self.snapshot()
-        if job.status in ("waiting", "quota", "blocked"):
+        if job.status in ("waiting", "quota", "blocked", "session_expired"):
             transport = self._transport_factory(chat=job.source_chat)
             job.status = "running"
             job.error = None
@@ -234,7 +237,7 @@ class JobManager:
 
     def stop(self) -> dict[str, Any]:
         job = self._require_job()
-        if job.status in ("waiting", "quota", "blocked"):
+        if job.status in ("waiting", "quota", "blocked", "session_expired"):
             job.status = "stopped"
             self._publish()
             return self.snapshot()
@@ -274,6 +277,10 @@ def create_app(
     shadows them.
     """
     app = FastAPI(title="tgvault control API")
+    @app.exception_handler(login_mod.SessionExpired)
+    async def session_expired(_request, exc: login_mod.SessionExpired) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"code": "session_expired", "detail": str(exc)})
+
     manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key)
     app.state.manager = manager
     app.state.master_key = master_key

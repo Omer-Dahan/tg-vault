@@ -7,7 +7,8 @@ export type JobStatus =
   | "error"
   | "waiting"
   | "quota"
-  | "blocked";
+  | "blocked"
+  | "session_expired";
 
 export interface JobRecord {
   id: string;

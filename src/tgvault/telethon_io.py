@@ -11,16 +11,22 @@ never require a live connection — connecting happens lazily, on first use.
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager, nullcontext, suppress
 from io import BytesIO
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError, PeerFloodError
+from telethon.errors import (
+    AuthKeyDuplicatedError, AuthKeyInvalidError, AuthKeyUnregisteredError,
+    FloodWaitError, PeerFloodError, SessionExpiredError, SessionRevokedError,
+    UserDeactivatedBanError, UserDeactivatedError,
+)
 from telethon.errors import SessionPasswordNeededError as TelethonSessionPasswordNeededError
 from telethon.sessions import StringSession
 
 from . import accounts as accounts_mod
-from .login import SessionPasswordNeededError
+from .login import SessionExpired, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
 
 
@@ -75,15 +81,46 @@ class TelethonLoginClient:
         await self._client.disconnect()
 
 
-def client_from_session_file(session_path: str) -> TelegramClient:
-    """Builds a bare, not-yet-connected `TelegramClient` from a saved session
-    file. Shared by `TelethonTransport` and anything else (e.g. the dialogs
-    cache) that needs a client bound to the same account without the
-    transport's `channel`/`chat` bookkeeping."""
-    api_id, api_hash = _api_credentials()
-    with open(session_path, "r") as f:
-        session_string = f.read()
-    return TelegramClient(StringSession(session_string), api_id, api_hash)
+class SavedSessionClient:
+    def __init__(self, session_path: str) -> None:
+        api_id, api_hash = _api_credentials()
+        self._path = Path(session_path)
+        self._session_string = self._path.read_text()
+        self.client = TelegramClient(StringSession(self._session_string), api_id, api_hash)
+
+    @asynccontextmanager
+    async def guard(self) -> AsyncIterator[None]:
+        try:
+            yield
+        except (
+            AuthKeyDuplicatedError, AuthKeyInvalidError, AuthKeyUnregisteredError,
+            SessionExpiredError, SessionRevokedError, UserDeactivatedBanError, UserDeactivatedError,
+        ) as exc:
+            retire_session(self._path, self._session_string)
+            with suppress(Exception):
+                await self.client.disconnect()
+            raise SessionExpired() from exc
+
+    async def connect(self) -> None:
+        async with self.guard():
+            await self.client.connect()
+
+    async def disconnect(self) -> None:
+        await self.client.disconnect()
+
+    async def get_me(self) -> Any:
+        async with self.guard():
+            me = await self.client.get_me()
+            # Telethon returns None when get_me encounters an unauthorized key.
+            if me is None:
+                retire_session(self._path, self._session_string)
+                raise SessionExpired()
+            return me
+
+    async def iter_dialogs(self) -> AsyncIterator:
+        async with self.guard():
+            async for dialog in self.client.iter_dialogs():
+                yield dialog
 
 
 class TelethonTransport:
@@ -101,8 +138,9 @@ class TelethonTransport:
     """
 
     def __init__(self, client: TelegramClient, *, channel: int | str | None = None,
-                 chat: int | str | None = None) -> None:
+                 chat: int | str | None = None, saved_session: SavedSessionClient | None = None) -> None:
         self._client = client
+        self._session_guard = saved_session.guard if saved_session is not None else nullcontext
         self._channel = channel
         self._chat = chat
         self._entities_loaded = False
@@ -117,7 +155,8 @@ class TelethonTransport:
     @classmethod
     def from_session_file(cls, session_path: str, *, channel: int | str | None = None,
                            chat: int | str | None = None) -> "TelethonTransport":
-        return cls(client_from_session_file(session_path), channel=channel, chat=chat)
+        saved = SavedSessionClient(session_path)
+        return cls(saved.client, channel=channel, chat=chat, saved_session=saved)
 
     def _require_channel(self) -> int | str:
         if self._channel is None:
@@ -125,8 +164,9 @@ class TelethonTransport:
         return self._channel
 
     async def connect(self) -> None:
-        await self._client.connect()
-        await self._ensure_entities()
+        async with self._session_guard():
+            await self._client.connect()
+            await self._ensure_entities()
 
     async def disconnect(self) -> None:
         await self._client.disconnect()
@@ -151,52 +191,55 @@ class TelethonTransport:
     async def send_file(self, data: bytes, filename: str, caption: str, *,
                         channel: int | None = None) -> int:
         await self.connect()
-        buf = BytesIO(data)
-        buf.name = filename
-        try:
-            message = await self._client.send_file(
-                self._require_channel() if channel is None else channel,
-                buf, caption=caption, force_document=True,
-            )
-        except FloodWaitError as exc:
-            raise accounts_mod.FloodWait(exc.seconds) from exc
-        except PeerFloodError as exc:
-            raise accounts_mod.PeerFloodError(str(exc)) from exc
-        return message.id
+        async with self._session_guard():
+            buf = BytesIO(data)
+            buf.name = filename
+            try:
+                message = await self._client.send_file(
+                    self._require_channel() if channel is None else channel,
+                    buf, caption=caption, force_document=True,
+                )
+            except FloodWaitError as exc:
+                raise accounts_mod.FloodWait(exc.seconds) from exc
+            except PeerFloodError as exc:
+                raise accounts_mod.PeerFloodError(str(exc)) from exc
+            return message.id
 
     async def download_media(self, message_id: int) -> bytes:
         await self.connect()
-        target_chat = self._chat if self._chat is not None else self._require_channel()
-        try:
-            message = await self._client.get_messages(target_chat, ids=message_id)
-        except ValueError as exc:
-            if not self._is_entity_error(exc):
-                raise
-            await self._ensure_entities(force=True)
-            message = await self._client.get_messages(target_chat, ids=message_id)
-        data = await self._client.download_media(message, file=bytes)
-        return data
+        async with self._session_guard():
+            target_chat = self._chat if self._chat is not None else self._require_channel()
+            try:
+                message = await self._client.get_messages(target_chat, ids=message_id)
+            except ValueError as exc:
+                if not self._is_entity_error(exc):
+                    raise
+                await self._ensure_entities(force=True)
+                message = await self._client.get_messages(target_chat, ids=message_id)
+            data = await self._client.download_media(message, file=bytes)
+            return data
 
     async def iter_messages(self, chat: int, min_id: int | None = None,
                              max_id: int | None = None, **kwargs: Any) -> AsyncIterator:
         await self.connect()
-        # Telethon uses exclusive bounds. At the ID ceiling, omit the upper
-        # bound because its exclusive offset would overflow a signed int.
-        call_kwargs = dict(
-            min_id=max(0, min_id - 1) if min_id is not None else 0,
-            max_id=(max_id + 1) if max_id is not None and max_id != MAX_MESSAGE_ID else 0,
-            **kwargs,
-        )
-        try:
-            async for message in self._client.iter_messages(chat, **call_kwargs):
-                file = getattr(message, "file", None)
-                message.filename = getattr(file, "name", None) if file is not None else None
-                yield message
-        except ValueError as exc:
-            if not self._is_entity_error(exc):
-                raise
-            await self._ensure_entities(force=True)
-            async for message in self._client.iter_messages(chat, **call_kwargs):
-                file = getattr(message, "file", None)
-                message.filename = getattr(file, "name", None) if file is not None else None
-                yield message
+        async with self._session_guard():
+            # Telethon uses exclusive bounds. At the ID ceiling, omit the upper
+            # bound because its exclusive offset would overflow a signed int.
+            call_kwargs = dict(
+                min_id=max(0, min_id - 1) if min_id is not None else 0,
+                max_id=(max_id + 1) if max_id is not None and max_id != MAX_MESSAGE_ID else 0,
+                **kwargs,
+            )
+            try:
+                async for message in self._client.iter_messages(chat, **call_kwargs):
+                    file = getattr(message, "file", None)
+                    message.filename = getattr(file, "name", None) if file is not None else None
+                    yield message
+            except ValueError as exc:
+                if not self._is_entity_error(exc):
+                    raise
+                await self._ensure_entities(force=True)
+                async for message in self._client.iter_messages(chat, **call_kwargs):
+                    file = getattr(message, "file", None)
+                    message.filename = getattr(file, "name", None) if file is not None else None
+                    yield message
