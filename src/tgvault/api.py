@@ -177,6 +177,7 @@ class JobManager:
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._stop_requested = False
+        self._range_task: asyncio.Task | None = None
         self._subscribers: list[asyncio.Queue] = []
         self._beat: Callable[[float], None] | None = None
         self.runs = SourceRuns()
@@ -318,6 +319,26 @@ class JobManager:
             message += f' הקובץ שנתקע: "{file["name"]}".'
         return message + " אפשר להפעיל משימה חדשה והיא תמשיך מהנקודה שנשמרה."
 
+    async def _run_range(self, work: Any) -> bool:
+        """Run one range as its own task so `stop()` can cancel a transfer mid-flight.
+
+        Returns False when the range was cancelled by a stop. Cancelling the
+        whole run still propagates, and the range task is cancelled with it.
+        """
+        task = asyncio.ensure_future(self._watch(work))
+        self._range_task = task
+        try:
+            await asyncio.wait({task})
+        except BaseException:
+            task.cancel()
+            raise
+        finally:
+            self._range_task = None
+        if task.cancelled():
+            return False
+        task.result()
+        return True
+
     async def _run(self, transport: Any) -> None:
         job = self._job
         assert job is not None
@@ -343,7 +364,7 @@ class JobManager:
                 if range_row is None:
                     break
                 try:
-                    await self._watch(archive_mod._process_range(
+                    finished = await self._run_range(archive_mod._process_range(
                         self._conn, transport, job.id, range_row,
                         source_chat=job.source_chat, target_channel=job.target_channel,
                         master_key=self._master_key, sender_id=job.sender_id,
@@ -355,10 +376,13 @@ class JobManager:
                     with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
                         await self._watch(publisher.publish(final=True))
                     raise
+                if not finished:
+                    break  # stopped mid-range: the range is requeued below, nothing is counted
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
                 job.done_ranges += 1
                 self.progress.range_done()
-            await self._watch(publisher.publish(final=True))
+            if not self._stop_requested:
+                await self._watch(publisher.publish(final=True))
         except archive_mod.TrialLimitReached:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
@@ -463,6 +487,8 @@ class JobManager:
         self._stop_requested = True
         job.status = "stopping"
         self._pause_event.set()
+        if self._range_task is not None:
+            self._range_task.cancel()
         self._publish()
         return self.snapshot()
 
