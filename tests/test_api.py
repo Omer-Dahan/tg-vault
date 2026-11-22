@@ -5,7 +5,7 @@ import os
 import httpx
 import pytest
 
-from tgvault import archive, chunker, demo, limits, store
+from tgvault import archive, chunker, limits, store
 from tgvault.api import create_app
 
 TOKEN = "s3cr3t"
@@ -32,13 +32,17 @@ class FakeTransport:
         self._messages = {m.id: m for m in messages}
         self._next_upload_id = 5000
         self.sent_payloads = []
+        self.uploads = {}
 
     async def send_file(self, data: bytes, filename: str, caption: str) -> int:
         self._next_upload_id += 1
         self.sent_payloads.append(data)
+        self.uploads[self._next_upload_id] = data
         return self._next_upload_id
 
     async def download_media(self, message_id: int) -> bytes:
+        if message_id in self.uploads:
+            return self.uploads[message_id]
         await asyncio.sleep(0.05)
         return self._messages[message_id].data
 
@@ -151,7 +155,6 @@ async def test_job_start_pause_resume_stop_without_network(conn, client_factory)
         FakeMessage(1, data=os.urandom(chunk_size)),
         FakeMessage(2, data=os.urandom(chunk_size)),
     ])
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     limits.Settings(window_enabled=False).save(conn)
     app = make_app(conn, approve=True, transport=transport)
     async with client_factory(app) as client:
@@ -201,7 +204,6 @@ async def test_events_sse_emits_at_least_two_frames(conn):
         FakeMessage(1, data=os.urandom(chunk_size)),
         FakeMessage(2, data=os.urandom(chunk_size)),
     ])
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     limits.Settings(window_enabled=False).save(conn)
     app = make_app(conn, approve=True, transport=transport)
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
@@ -252,7 +254,7 @@ async def test_events_sse_emits_at_least_two_frames(conn):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ["/api/job/start", "/api/range/preview", "/api/demo"])
+@pytest.mark.parametrize("endpoint", ["/api/job/start", "/api/range/preview"])
 @pytest.mark.parametrize(("min_id", "max_id", "field"), [
     (2, 1, "ID מרבי"),
     (-1, 1, "ID מזערי"),
@@ -269,7 +271,6 @@ async def test_invalid_scan_range_is_rejected_before_planning_or_telegram(
         pytest.fail("Invalid range reached planning or transport creation")
 
     monkeypatch.setattr(archive, "ensure_ranges", unexpected_call)
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     limits.Settings(window_enabled=False).save(conn)
     app = create_app(
         conn=conn, token=TOKEN, approve=True, master_key=MASTER_KEY,
@@ -298,7 +299,6 @@ async def test_job_uses_same_chunk_quota_as_usage_endpoint(conn, client_factory)
         FakeMessage(2, data=first_file),
         FakeMessage(3, data=b"another file"),
     ])
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     limits.Settings(
         messages_per_day=2, window_enabled=False, delay_min_s=0, delay_max_s=0,
     ).save(conn)
@@ -421,11 +421,12 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
             if self.interrupt and message_id == 203:
                 in_flight.set()
                 await asyncio.Future()
+            if message_id in self.uploads:
+                return self.uploads[message_id]
             self.downloads.append(message_id)
             return self._messages[message_id].data
 
     transport = RestartTransport()
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
     db_path = conn.execute("PRAGMA database_list").fetchone()["file"]
     app = make_app(conn, approve=True, transport=transport)
@@ -509,7 +510,6 @@ async def test_restart_after_final_manifest_does_not_upload_it_again(conn, clien
     transport = ManifestTransport([FakeMessage(1, data=b"file")])
     store.meta_set(conn, "index_channel", "300")
     store.meta_set(conn, "kdf_salt", "c2FsdA==")
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
     app = make_app(conn, approve=True, transport=transport)
     async with app.router.lifespan_context(app), client_factory(app) as client:

@@ -22,6 +22,8 @@ export interface JobRecord {
   done_ranges: number;
   total_ranges: number;
   error: string | null;
+  trial?: boolean;
+  notice?: string | null;
 }
 
 export interface ActivityFile {
@@ -34,7 +36,7 @@ export interface ActivityFile {
 }
 
 export interface Activity {
-  kind: "job" | "demo";
+  kind: "job" | "trial";
   step: string;
   step_label: string;
   file: ActivityFile | null;
@@ -100,6 +102,7 @@ export interface JobStartRequest {
   min_id: number;
   max_id: number;
   sender_id?: number;
+  trial?: boolean;
 }
 
 export interface ApiConfig {
@@ -229,40 +232,6 @@ export function loginPassword(
 ): Promise<LoginResponse> {
   return request<LoginResponse>(config, "/api/login/password", {
     method: "POST",
-    body: JSON.stringify(body),
-  });
-}
-
-export interface DemoRequest {
-  source_chat: number;
-  target_channel: number;
-  min_id: number;
-  max_id: number;
-  sender_id?: number;
-}
-
-export interface DemoFileResult {
-  name: string;
-  size: number;
-  sha256_match: boolean;
-  chunks: number;
-  elapsed_seconds: number;
-}
-
-export interface DemoResponse {
-  job_id: string;
-  files: DemoFileResult[];
-  passed: boolean;
-}
-
-export function runDemo(
-  config: ApiConfig,
-  body: DemoRequest,
-  signal: AbortSignal,
-): Promise<DemoResponse> {
-  return request<DemoResponse>(config, "/api/demo", {
-    method: "POST",
-    signal,
     body: JSON.stringify(body),
   });
 }

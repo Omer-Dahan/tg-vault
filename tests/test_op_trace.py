@@ -6,7 +6,7 @@ import logging
 import httpx
 import pytest
 
-from tgvault import api, chunker, demo, limits, oplog, store, telethon_io
+from tgvault import api, chunker, limits, oplog, store, telethon_io
 from tgvault.api import create_app
 from tgvault.runs import SourceBusy, SourceRuns
 
@@ -34,11 +34,14 @@ class GatedTransport:
         self.gate = asyncio.Event()
         self.stall = stall
         self.started = asyncio.Event()
+        self.uploads = {}
 
     async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
         yield Message(1)
 
     async def download_media(self, message_id):
+        if message_id in self.uploads:
+            return self.uploads[message_id]
         self.started.set()
         if self.stall:
             await asyncio.Future()
@@ -46,6 +49,7 @@ class GatedTransport:
         return b"abc"
 
     async def send_file(self, data, filename, caption):
+        self.uploads[5001] = data
         return 5001
 
 
@@ -77,7 +81,6 @@ async def wait_until(predicate, seconds=2.0):
 async def test_stalled_job_fails_with_the_step_and_file_and_can_be_restarted(conn, monkeypatch, caplog):
     monkeypatch.setattr(api, "JOB_IDLE_TIMEOUT_SECONDS", 0.05)
     caplog.set_level(logging.INFO, logger="tgvault")
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     transport = GatedTransport(stall=True)
     app = make_app(conn, transport)
     async with client_for(app) as client:
@@ -95,7 +98,6 @@ async def test_stalled_job_fails_with_the_step_and_file_and_can_be_restarted(con
 @pytest.mark.asyncio
 async def test_progress_keeps_a_slow_but_alive_job_from_timing_out(conn, monkeypatch):
     monkeypatch.setattr(api, "JOB_IDLE_TIMEOUT_SECONDS", 0.1)
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
     transport = GatedTransport()
     app = make_app(conn, transport)
 
@@ -115,48 +117,31 @@ async def test_progress_keeps_a_slow_but_alive_job_from_timing_out(conn, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_second_demo_on_the_same_source_is_refused_while_one_runs(conn):
+async def test_second_run_on_the_same_source_is_refused_while_one_runs(conn):
     transport = GatedTransport()
     app = make_app(conn, transport)
     async with client_for(app) as client:
-        first = asyncio.create_task(client.post("/api/demo", headers=HEADERS, json=BODY))
+        first = await client.post("/api/job/start", headers=HEADERS, json=BODY)
         await transport.started.wait()
-        second = await client.post("/api/demo", headers=HEADERS, json=BODY)
-        demo._mark_demo_passed(conn, SOURCE_CHAT)
-        job = await client.post("/api/job/start", headers=HEADERS, json=BODY)
-        transport.gate.set()
-        await first
-
-    assert second.status_code == 409 and second.json()["code"] == "source_busy"
-    assert job.status_code == 409 and job.json()["code"] == "source_busy"
-    assert app.state.manager.runs._active == {}
-    assert app.state.manager.snapshot()["job"] is None
-
-
-@pytest.mark.asyncio
-async def test_demo_is_refused_while_a_job_runs_on_the_same_source(conn):
-    demo._mark_demo_passed(conn, SOURCE_CHAT)
-    transport = GatedTransport()
-    app = make_app(conn, transport)
-    async with client_for(app) as client:
-        assert (await client.post("/api/job/start", headers=HEADERS, json=BODY)).status_code == 200
-        await transport.started.wait()
-        refused = await client.post("/api/demo", headers=HEADERS, json=BODY)
+        second = await client.post("/api/job/start", headers=HEADERS, json={**BODY, "trial": True})
+        busy_during = dict(app.state.manager.runs._active)
         transport.gate.set()
         await wait_until(lambda: app.state.manager.snapshot()["job"]["status"] != "running")
 
-    assert refused.status_code == 409 and refused.json()["code"] == "source_busy"
-    assert "גיבוי" in refused.json()["detail"]
+    assert first.status_code == 200
+    assert second.status_code == 409
+    assert busy_during == {SOURCE_CHAT: "גיבוי"}
+    assert app.state.manager.runs._active == {}
 
 
 def test_source_runs_allow_different_sources_and_release():
     runs = SourceRuns()
     runs.claim(1, "גיבוי")
-    runs.claim(2, "הדגמה")
+    runs.claim(2, "ריצת ניסיון")
     with pytest.raises(SourceBusy):
-        runs.claim(1, "הדגמה")
+        runs.claim(1, "ריצת ניסיון")
     runs.release(1)
-    runs.claim(1, "הדגמה")
+    runs.claim(1, "ריצת ניסיון")
 
 
 def test_operation_logs_start_ok_and_the_failure_reason(caplog):

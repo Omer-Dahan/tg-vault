@@ -67,6 +67,10 @@ class ArchiveBody(ScanBody):
     target_channel: PeerId
 
 
+class JobStartBody(ArchiveBody):
+    trial: bool = False
+
+
 class SettingsBody(RequestBody):
     delay_min_s: Annotated[float, Field(ge=0.5, le=120)]
     delay_max_s: Annotated[float, Field(ge=0.5, le=120)]

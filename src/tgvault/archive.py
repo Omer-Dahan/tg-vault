@@ -22,6 +22,7 @@ import tempfile
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,8 +31,13 @@ from . import store as store_mod
 from .manifest import ManifestPublisher
 from .progress import ProgressTracker
 from .message_range import validate_scan_range
+from .verify import verify_stored_file
 
 RANGE_SIZE = 200
+# A first trial run stops after this many files; every run re-reads its first
+# files from the storage channel before trusting the rest.
+TRIAL_FILE_LIMIT = 3
+VERIFY_FIRST_FILES = 3
 
 ARCHIVE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS processed_messages (
@@ -42,6 +48,27 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     PRIMARY KEY (job_id, message_id)
 );
 """
+
+
+class TrialLimitReached(Exception):
+    """A trial run archived its allowed number of files and stops on purpose."""
+
+
+@dataclass
+class RunPlan:
+    """What one run promises: an optional file cap and how many files to verify."""
+    file_limit: int | None = None
+    verify_first: int = VERIFY_FIRST_FILES
+    files_done: int = 0
+    verified: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.file_limit is not None and self.files_done >= self.file_limit
+
+    @property
+    def needs_verify(self) -> bool:
+        return len(self.verified) < self.verify_first
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -193,7 +220,8 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           target_channel: int, master_key: bytes,
                           sender_id: int | None,
                           settings: limits_mod.Settings, publisher: ManifestPublisher,
-                          progress: ProgressTracker | None = None) -> None:
+                          progress: ProgressTracker | None = None,
+                          plan: RunPlan | None = None) -> None:
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     if progress is not None:
         progress.range_started(start_id, end_id)
@@ -210,6 +238,8 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         if already is not None:
             continue
 
+        if plan is not None and plan.exhausted:
+            raise TrialLimitReached()
         limits_mod.check_window(conn, settings)
 
         filename = (message.file.name if getattr(message, "file", None) else None) or f"{message.id}.bin"
@@ -231,12 +261,21 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
 
             if progress is not None:
                 progress.step("archive")
-            await _store_locked(
+            row = await _store_locked(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id,
                 settings=settings, on_stored=checkpoint,
                 on_progress=progress.chunk if progress is not None else None,
             )
+        if plan is not None:
+            plan.files_done += 1
+            if plan.needs_verify:
+                if progress is not None:
+                    progress.step("verify")
+                plan.verified.append(await verify_stored_file(
+                    conn, transport, master_key, row,
+                    on_chunk=progress.chunk if progress is not None else None,
+                ))
         if progress is not None:
             progress.file_done(size)
             progress.step("manifest")

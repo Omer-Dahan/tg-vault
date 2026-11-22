@@ -22,12 +22,16 @@ class FakeTransport:
     def __init__(self, messages):
         self._messages = {m.id: m for m in messages}
         self._next = 9000
+        self.uploads = {}
 
     async def send_file(self, data, filename, caption):
         self._next += 1
+        self.uploads[self._next] = data
         return self._next
 
     async def download_media(self, message_id):
+        if message_id in self.uploads:
+            return self.uploads[message_id]
         return self._messages[message_id].data
 
     async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):

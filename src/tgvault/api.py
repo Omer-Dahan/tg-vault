@@ -35,13 +35,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import archive as archive_mod
 from . import crypto as crypto_mod
-from . import demo as demo_mod
 from . import limits as limits_mod
 from . import login as login_mod
 from . import oplog as oplog_mod
 from . import store as store_mod
+from . import verify as verify_mod
 from .api_requests import (
-    ArchiveBody, InitBody, LoginCodeBody, LoginPasswordBody, LoginStartBody,
+    InitBody, JobStartBody, LoginCodeBody, LoginPasswordBody, LoginStartBody,
     ScanBody, SettingsBody, UnlockBody,
 )
 from .manifest import ManifestPublisher
@@ -50,21 +50,11 @@ from .progress import STEP_LABELS, ProgressTracker
 from .runs import SourceBusy, SourceRuns
 
 logger = logging.getLogger(__name__)
-DEMO_IDLE_TIMEOUT_SECONDS = 45
 JOB_IDLE_TIMEOUT_SECONDS = 60
 JOB_CLEANUP_TIMEOUT_SECONDS = 5
-DEMO_LOG_INTERVAL_SECONDS = 30
-DEMO_CLEANUP_TIMEOUT_SECONDS = 4
 JOB_KIND = "גיבוי"
-DEMO_KIND = "הדגמה"
-DEMO_STEPS = {
-    "setup": "הכנת החיבור לטלגרם",
-    "scan": "סריקת הודעות המקור",
-    "download": "הורדת הקובץ מצ׳אט המקור",
-    "archive": "שמירת הקובץ בערוץ האחסון",
-    "verify": "אימות הקובץ מערוץ האחסון",
-    "manifest": "פרסום המניפסט",
-}
+TRIAL_KIND = "ריצת ניסיון"
+TRIAL_DONE_NOTICE = "ריצת הניסיון הסתיימה: הקבצים הראשונים נשמרו ואומתו מערוץ האחסון. אפשר להפעיל גיבוי מלא."
 TELEGRAM_TIMEOUT_MESSAGE = "טלגרם לא השלימה את הפעולה בזמן. יש לנסות שוב."
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
 NO_SESSION_MESSAGE = "אין חיבור פעיל לטלגרם. יש להתחבר לטלגרם דרך אשף ההתחברות."
@@ -159,6 +149,8 @@ class JobRecord:
     total_ranges: int = 0
     error: str | None = None
     flood_wait_seconds: float = 0.0
+    trial: bool = False
+    notice: str | None = None
 
 
 class JobManager:
@@ -226,7 +218,7 @@ class JobManager:
                 "id": j.id, "source_chat": j.source_chat, "target_channel": j.target_channel,
                 "min_id": j.min_id, "max_id": j.max_id, "sender_id": j.sender_id,
                 "status": j.status, "done_ranges": j.done_ranges, "total_ranges": j.total_ranges,
-                "error": j.error,
+                "error": j.error, "trial": j.trial, "notice": j.notice,
                 "flood_wait_seconds": j.flood_wait_seconds + getattr(self._transport, "flood_wait_seconds", 0),
             }
         }
@@ -250,7 +242,7 @@ class JobManager:
             queue.put_nowait(snap)
 
     def start(self, *, source_chat: int, target_channel: int, min_id: int, max_id: int,
-               sender_id: int | None = None) -> dict[str, Any]:
+               sender_id: int | None = None, trial: bool = False) -> dict[str, Any]:
         if ((self._task is not None and not self._task.done())
                 or (self._job is not None and self._job.status in ("blocked", "session_expired", "interrupted"))):
             raise HTTPException(409, "כבר יש משימת גיבוי פעילה")
@@ -264,7 +256,7 @@ class JobManager:
         except limits_mod.OutsideWindow as exc:
             raise HTTPException(409, str(exc)) from exc
         transport = self._transport_factory(chat=source_chat)
-        self.runs.claim(source_chat, JOB_KIND)
+        self.runs.claim(source_chat, TRIAL_KIND if trial else JOB_KIND)
         try:
             archive_mod._ensure_schema(self._conn)
             job_id = archive_mod.create_job(
@@ -279,7 +271,7 @@ class JobManager:
             raise
         self._job = JobRecord(
             id=job_id, source_chat=source_chat, target_channel=target_channel,
-            min_id=min_id, max_id=max_id, sender_id=sender_id, total_ranges=total,
+            min_id=min_id, max_id=max_id, sender_id=sender_id, total_ranges=total, trial=trial,
         )
         self._stop_requested = False
         self._pause_event.set()
@@ -328,7 +320,12 @@ class JobManager:
         started = asyncio.get_running_loop().time()
         oplog_mod.ops_logger.info("job start job_id=%s source_chat=%s target_channel=%s ranges=%s",
                                   job.id, job.source_chat, job.target_channel, job.total_ranges)
-        self.progress.start("job", total_ranges=job.total_ranges, done_ranges=job.done_ranges)
+        plan = archive_mod.RunPlan(file_limit=archive_mod.TRIAL_FILE_LIMIT if job.trial else None)
+        if job.trial:
+            self.progress.start("trial", total_files=archive_mod.TRIAL_FILE_LIMIT)
+        else:
+            self.progress.start("job", total_ranges=job.total_ranges, done_ranges=job.done_ranges)
+        job.notice = None
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             settings = limits_mod.Settings.load(self._conn)
@@ -346,7 +343,7 @@ class JobManager:
                         source_chat=job.source_chat, target_channel=job.target_channel,
                         master_key=self._master_key, sender_id=job.sender_id,
                         settings=settings, publisher=publisher,
-                        progress=self.progress,
+                        progress=self.progress, plan=plan,
                     ))
                 except limits_mod.QuotaExceeded:
                     # A smaller manifest may still fit after a file hits the byte cap.
@@ -357,6 +354,14 @@ class JobManager:
                 job.done_ranges += 1
                 self.progress.range_done()
             await self._watch(publisher.publish(final=True))
+        except archive_mod.TrialLimitReached:
+            archive_mod._requeue_stale_claims(self._conn, job.id)
+            with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
+                await self._watch(publisher.publish(final=True))
+            job.notice = TRIAL_DONE_NOTICE
+        except verify_mod.FileVerifyError as exc:
+            logger.error("Job %s: %s", job.id, exc)
+            status, reason = "error", f'אימות הקובץ "{exc.filename}" מערוץ האחסון נכשל. הגיבוי נעצר.'
         except limits_mod.OutsideWindow as exc:
             status, reason = "waiting", str(exc)
         except limits_mod.QuotaExceeded as exc:
@@ -486,7 +491,7 @@ def create_app(
     """
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # Legacy demos have neither an API scan plan nor archive ranges.
+        # Runs that were not started through the API have neither a scan plan nor archive ranges.
         with conn:
             conn.execute(
                 "UPDATE jobs SET status = 'interrupted' WHERE status = 'running' "
@@ -811,122 +816,13 @@ def create_app(
         except login_mod.LoginError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-    @app.post("/api/demo")
-    async def run_demo(body: ArchiveBody, _: None = Depends(check_token),
-                        __: None = Depends(require_approve), ___: None = Depends(require_unlocked)) -> dict[str, Any]:
-        min_id, max_id = _scan_bounds(body)
-        if transport_factory is None:
-            raise HTTPException(409, NO_SESSION_MESSAGE)
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        phase, message_id = "setup", None
-        deadline = asyncio.timeout(None)
-        active = False
-
-        def progress(wait: float = 0) -> None:
-            if active and not deadline.expired():
-                deadline.reschedule(loop.time() + DEMO_IDLE_TIMEOUT_SECONDS + wait)
-
-        def step(name: str, source_message_id: int | None) -> None:
-            nonlocal phase, message_id
-            phase, message_id = name, source_message_id
-            progress()
-
-        def log_slow_demo() -> None:
-            nonlocal slow_log
-            logger.warning(
-                "Demo still running after %.1fs: step=%s source_chat=%s message_id=%s",
-                loop.time() - started, phase, body.source_chat, message_id,
-            )
-            slow_log = loop.call_later(DEMO_LOG_INTERVAL_SECONDS, log_slow_demo)
-
-        async def disconnect(transport) -> None:
-            try:
-                async with asyncio.timeout(DEMO_CLEANUP_TIMEOUT_SECONDS):
-                    await store_mod.disconnect_transport(transport)
-            except Exception:
-                logger.exception("Demo transport cleanup failed")
-
-        # A running job owns the live state; a demo launched beside it stays silent.
-        manager.runs.claim(body.source_chat, DEMO_KIND)
-        tracker = manager.progress if not manager.progress.active else ProgressTracker(lambda: None)
-        tracker.start("demo", total_files=demo_mod.DEMO_FILE_LIMIT)
-        slow_log = loop.call_later(DEMO_LOG_INTERVAL_SECONDS, log_slow_demo)
-        try:
-            async with AsyncExitStack() as cleanup:
-                transport = transport_factory(chat=body.source_chat)
-                cleanup.push_async_callback(disconnect, transport)
-                bind_channel = getattr(transport, "set_storage_channel", None)
-                if bind_channel is not None:
-                    bind_channel(body.target_channel)
-
-                def verification_transport():
-                    verifier = transport_factory()
-                    if verifier is not transport:
-                        cleanup.push_async_callback(disconnect, verifier)
-                        bind = getattr(verifier, "set_storage_channel", None)
-                        if bind is not None:
-                            bind(body.target_channel)
-                    return verifier
-
-                token = limits_mod.telegram_progress.set(progress)
-                try:
-                    async with deadline:
-                        active = True
-                        progress()
-                        with oplog_mod.operation("demo", source_chat=body.source_chat,
-                                                 target_channel=body.target_channel):
-                            return await demo_mod.run_demo(
-                                conn, transport, source_chat=body.source_chat,
-                                target_channel=body.target_channel,
-                                master_key=app.state.master_key, min_id=min_id, max_id=max_id,
-                                sender_id=body.sender_id, verify_transport_factory=verification_transport,
-                                on_step=step, progress=tracker,
-                            )
-                finally:
-                    active = False
-                    limits_mod.telegram_progress.reset(token)
-        except (Exception, asyncio.CancelledError) as exc:
-            logger.exception(
-                "Demo failed: step=%s source_chat=%s message_id=%s exception=%s",
-                phase, body.source_chat, message_id, type(exc).__name__,
-            )
-            label = DEMO_STEPS[phase]
-            if isinstance(exc, TimeoutError):
-                detail = f"ההדגמה נעצרה בשלב {label} עקב חריגה מזמן ההמתנה."
-                archived = conn.execute(
-                    "SELECT name FROM files WHERE source_chat = ? AND source_msg_id = ?",
-                    (body.source_chat, message_id),
-                ).fetchone() if message_id is not None else None
-                if archived is not None:
-                    detail += f' הקובץ "{archived["name"]}" כבר נשמר בערוץ האחסון.'
-                raise HTTPException(504, detail) from exc
-            if isinstance(exc, (limits_mod.OutsideWindow, limits_mod.QuotaExceeded)):
-                raise HTTPException(409, str(exc)) from exc
-            if isinstance(exc, demo_mod.DemoVerifyError):
-                raise HTTPException(400, f'אימות הקובץ "{exc.filename}" נכשל') from exc
-            if isinstance(exc, ValueError) and _is_entity_not_found(exc):
-                raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
-            if isinstance(exc, (HTTPException, login_mod.SessionBusy, login_mod.SessionExpired,
-                                limits_mod.Blocked, asyncio.CancelledError)):
-                raise
-            raise HTTPException(500, f"ההדגמה נכשלה בשלב {label}. פרטי התקלה נרשמו ביומן השרת.") from exc
-        finally:
-            slow_log.cancel()
-            manager.runs.release(body.source_chat)
-            tracker.finish()
-
     @app.post("/api/job/start")
-    async def job_start(body: ArchiveBody, _: None = Depends(check_token),
+    async def job_start(body: JobStartBody, _: None = Depends(check_token),
                          __: None = Depends(require_approve)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
-        if not demo_mod.is_demo_passed(conn, body.source_chat):
-            if session_provider is not None:
-                session_provider()
-            raise HTTPException(409, "יש להשלים את הדגמת שלושת הקבצים עבור הצ׳אט שנבחר (source_chat)")
         return manager.start(
             source_chat=body.source_chat, target_channel=body.target_channel,
-            min_id=min_id, max_id=max_id, sender_id=body.sender_id,
+            min_id=min_id, max_id=max_id, sender_id=body.sender_id, trial=body.trial,
         )
 
     @app.post("/api/job/pause")

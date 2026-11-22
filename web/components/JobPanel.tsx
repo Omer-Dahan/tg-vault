@@ -11,7 +11,6 @@ import {
   startJob,
   stopJob,
 } from "@/lib/api";
-import DemoPanel from "@/components/DemoPanel";
 
 const FORM_STORAGE_KEY = "tgvault_form";
 const MAX_MESSAGE_ID = 2_147_483_647;
@@ -91,7 +90,6 @@ export default function JobPanel({
   const [senderId, setSenderId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [demoPassedChat, setDemoPassedChat] = useState<string | null>(null);
   const [rangePreview, setRangePreview] = useState<{ mine: number; bot: number } | null>(null);
   const [restored, setRestored] = useState(false);
 
@@ -154,7 +152,6 @@ export default function JobPanel({
   const canResume = interrupted || job?.status === "paused" || job?.status === "session_expired";
   const hasActiveJob =
     job !== null && (job.status === "running" || job.status === "stopping" || canResume || isBlockedStatus(job.status));
-  const demoPassed = sourceChat !== "" && demoPassedChat === sourceChat;
   const missingLabel =
     sourceChat === "" && targetChannel === ""
       ? "חסר צ׳אט מקור וערוץ יעד"
@@ -177,9 +174,10 @@ export default function JobPanel({
     }
   }
 
-  function handleStart() {
+  function handleStart(trial: boolean) {
     run(() =>
       startJob(config, {
+        trial,
         source_chat: Number(sourceChat),
         target_channel: Number(targetChannel),
         min_id: Number(minId),
@@ -316,17 +314,8 @@ export default function JobPanel({
         </p>
       )}
 
-      {!hasActiveJob && (
-        <DemoPanel
-          config={config}
-          sourceChat={sourceChat}
-          targetChannel={targetChannel}
-          minId={minId}
-          maxId={maxId}
-          rangeValid={rangeError === null}
-          senderId={senderId}
-          onResult={(passed, chat) => setDemoPassedChat(passed ? chat : null)}
-        />
+      {job?.notice && !hasActiveJob && (
+        <p role="status" className="text-sm text-[var(--accent)]">{job.notice}</p>
       )}
 
       <div className="flex flex-col gap-2">
@@ -334,17 +323,23 @@ export default function JobPanel({
           <>
             <button
               type="button"
-              disabled={busy || !demoPassed || rangeError !== null}
-              onClick={handleStart}
+              disabled={busy || missingLabel !== null || rangeError !== null}
+              onClick={() => handleStart(true)}
               className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              הפעל
+              ריצת ניסיון (עד 3 קבצים)
             </button>
-            {!demoPassed && (
-              <span className="text-xs text-[var(--text-muted)]">
-                יש להריץ דמו מוצלח עבור צ׳אט המקור הזה לפני ההפעלה
-              </span>
-            )}
+            <button
+              type="button"
+              disabled={busy || missingLabel !== null || rangeError !== null}
+              onClick={() => handleStart(false)}
+              className="min-h-11 rounded-md border border-[var(--border)] px-4 py-2 text-sm font-medium text-[var(--text)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              הפעל גיבוי מלא
+            </button>
+            <span className="text-xs text-[var(--text-muted)]">
+              שלושת הקבצים הראשונים של כל ריצה מאומתים מערוץ האחסון
+            </span>
           </>
         )}
         {job?.status === "running" && (

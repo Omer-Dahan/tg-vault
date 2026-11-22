@@ -30,6 +30,7 @@ class FakeTransport:
         self.index_uploads = []
         self._next_upload_id = 5000
         self.sent_payloads = []
+        self.uploads = {}
 
     async def send_file(self, data: bytes, filename: str, caption: str, *, channel=None) -> int:
         if channel is not None:
@@ -37,9 +38,12 @@ class FakeTransport:
             return len(self.index_uploads)
         self._next_upload_id += 1
         self.sent_payloads.append(data)
+        self.uploads[self._next_upload_id] = data
         return self._next_upload_id
 
     async def download_media(self, message_id: int) -> bytes:
+        if message_id in self.uploads:
+            return self.uploads[message_id]
         await asyncio.sleep(0.01)
         return self._messages[message_id].data
 

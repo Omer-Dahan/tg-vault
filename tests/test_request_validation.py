@@ -20,7 +20,6 @@ REQUESTS = [
     ("POST", "/api/unlock", {"passphrase": "valid passphrase"}, "passphrase", 123),
     ("PUT", "/api/settings", SETTINGS, "messages_per_day", "2000"),
     ("POST", "/api/range/preview", RANGE, "source_chat", True),
-    ("POST", "/api/demo", {**RANGE, "target_channel": 2}, "target_channel", []),
     ("POST", "/api/job/start", {**RANGE, "target_channel": 2}, "target_channel", {}),
     ("POST", "/api/login/start", {"name": "alice", "phone": "+15551111"}, "phone", 15551111),
     ("POST", "/api/login/code", {"login_id": "pending", "code": "12345"}, "code", 12345),

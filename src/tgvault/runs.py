@@ -1,5 +1,5 @@
 """
-runs.py - at most one Telegram run (demo or backup job) per source chat.
+runs.py - at most one Telegram run (trial or backup job) per source chat.
 
 Two runs reading the same chat would race on the same message ids and the same
 storage channel, so the second one is refused up front instead of starting.

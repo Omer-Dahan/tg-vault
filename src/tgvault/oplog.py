@@ -2,7 +2,7 @@
 oplog.py - a readable trace of every Telegram operation, and the file it lands in.
 
 `operation(...)` wraps one Telegram call (connect, send, download, scan, a whole
-demo or job) and writes `start`, then `ok` with the elapsed time or `failed`
+trial or job) and writes `start`, then `ok` with the elapsed time or `failed`
 with the exception type and reason. `setup_file_log` points the whole `tgvault`
 logger tree at a rotating file next to the database, and `tail` reads the last
 lines back so the API can hand them to the web UI.

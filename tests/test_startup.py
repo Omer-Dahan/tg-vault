@@ -129,17 +129,21 @@ async def assert_archive_flow(client, session_name):
     preview = await client.post("/api/range/preview", json=PREVIEW)
     assert preview.status_code == 200, preview.text
     assert preview.json()["out_true"] == {"count": 3, "bytes": 3 * (len(session_name) + 1)}
-    demo = await client.post("/api/demo", json=SCAN)
-    assert demo.status_code == 200, demo.text
-    assert demo.json()["passed"] is True
+    trial = await client.post("/api/job/start", json={**SCAN, "trial": True})
+    assert trial.status_code == 200, trial.text
+    await wait_for_job_done(client)
     start = await client.post("/api/job/start", json=SCAN)
     assert start.status_code == 200, start.text
+    await wait_for_job_done(client)
+
+
+async def wait_for_job_done(client):
     async with asyncio.timeout(5):
         while True:
             job = (await client.get("/api/state")).json()["job"]
             if job["status"] != "running":
                 assert job["status"] == "done", job
-                break
+                return job
             await asyncio.sleep(0.01)
 
 
@@ -161,7 +165,7 @@ async def test_wizard_login_enables_archive_flow_without_restart(served_vault):
             "sent_today": usage["usage_today"]["messages"],
             "daily_cap": usage["limits"]["messages_per_day"],
         }]
-    assert used_sessions == ["alice"] * 4
+    assert used_sessions == ["alice"] * 3
 
 
 async def test_serve_picks_up_changes_to_saved_session_selection(served_vault):
@@ -183,10 +187,10 @@ async def test_serve_picks_up_changes_to_saved_session_selection(served_vault):
         assert start.status_code == 409
         assert "יש להתחבר לטלגרם" in start.json()["detail"]
         assert (await client.get("/api/state")).json()["job"]["status"] == "done"
-    assert used_sessions == ["alice"] + ["bob"] * 4
+    assert used_sessions == ["alice"] + ["bob"] * 3
 
 
-@pytest.mark.parametrize("endpoint", ["/api/range/preview", "/api/demo", "/api/job/start"])
+@pytest.mark.parametrize("endpoint", ["/api/range/preview", "/api/job/start"])
 async def test_serve_explains_missing_session_in_hebrew(served_vault, endpoint):
     client, used_sessions = served_vault()
     async with client:
@@ -210,6 +214,7 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
     healthy_factory = real_transport.from_session_file
 
     disconnected = []
+    stored = {}
 
     class DeadClient:
         async def connect(self):
@@ -224,23 +229,25 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
             raise getattr(errors, error_name)(None)
 
         async def get_messages(self, chat, *, ids):
+            if chat == SCAN["target_channel"]:
+                return FakeMessage(ids, data=stored[ids])
             return FakeMessage(ids, data=b"partial")
 
         async def download_media(self, message, *, file):
             if file is bytes:
-                return b"partial"
-            Path(file).write_bytes(b"partial")
+                return message.data
+            Path(file).write_bytes(message.data)
             return file
 
-        async def send_file(self, *args, **kwargs):
-            return SimpleNamespace(id=100)
+        async def send_file(self, channel, buf, **kwargs):
+            stored[len(stored) + 1] = buf.read()
+            return SimpleNamespace(id=len(stored))
 
         async def disconnect(self):
             disconnected.append(True)
 
     client, _ = served_vault()
     async with client:
-        assert (await client.post("/api/demo", json=SCAN)).status_code == 200
         monkeypatch.setenv("TGVAULT_API_ID", "1")
         monkeypatch.setenv("TGVAULT_API_HASH", "fake")
         # A real transport with an in-memory Telegram client, no network or credentials.
@@ -436,20 +443,19 @@ async def test_browser_operations_share_one_connection(served_vault, monkeypatch
         try:
             await asyncio.wait_for(fetching.wait(), 2)
             response, preview, settings = await asyncio.gather(
-                client.post("/api/demo", json=SCAN),
+                client.post("/api/job/start", json={**SCAN, "trial": True}),
                 client.post("/api/range/preview", json=PREVIEW),
                 client.get("/api/settings"),
             )
             assert response.status_code == preview.status_code == settings.status_code == 200, (
                 response.text, preview.text, settings.text,
             )
+            await wait_for_job_done(client)
             assert clients[0].connected
             assert (await client.post("/api/range/preview", json=PREVIEW)).status_code == 200
         finally:
             finish_refresh.set()
 
-    assert response.status_code == 200, response.text
-    assert response.json()["passed"]
     assert len(clients) == 1
     assert clients[0].connections == 1
     assert not clients[0].connected

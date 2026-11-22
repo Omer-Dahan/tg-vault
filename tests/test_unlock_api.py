@@ -142,7 +142,7 @@ async def test_wrong_passphrase_is_401_and_installs_nothing(conn, client_factory
 
 
 @pytest.mark.asyncio
-async def test_unlock_then_demo_reaches_fake_transport_with_source_chat(conn, client_factory):
+async def test_unlock_then_trial_reaches_fake_transport_with_source_chat(conn, client_factory):
     app = make_app(conn)
     async with client_factory(app) as client:
         await client.post(
@@ -156,16 +156,14 @@ async def test_unlock_then_demo_reaches_fake_transport_with_source_chat(conn, cl
 
     holder: list = []
     restarted = make_app(conn, transport_holder=holder)
+    body = {
+        "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+        "min_id": 1, "max_id": 3, "trial": True,
+    }
     async with client_factory(restarted) as client:
-        demo_before_unlock = await client.post(
-            "/api/demo", headers=auth_headers(),
-            json={
-                "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
-                "min_id": 1, "max_id": 3,
-            },
-        )
-        assert demo_before_unlock.status_code == 409
-        assert "נעולה" in demo_before_unlock.json()["detail"]
+        before_unlock = await client.post("/api/job/start", headers=auth_headers(), json=body)
+        assert before_unlock.status_code == 409
+        assert "נעולה" in before_unlock.json()["detail"]
 
         resp = await client.post(
             "/api/unlock", headers=auth_headers(), json={"passphrase": PASSPHRASE},
@@ -177,17 +175,12 @@ async def test_unlock_then_demo_reaches_fake_transport_with_source_chat(conn, cl
         assert state.json()["unlocked"] is True
         assert state.json()["initialized"] is True
 
-        demo_resp = await client.post(
-            "/api/demo", headers=auth_headers(),
-            json={
-                "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
-                "min_id": 1, "max_id": 3,
-            },
-        )
-        assert demo_resp.status_code == 200
-        assert demo_resp.json()["passed"] is True
+        started = await client.post("/api/job/start", headers=auth_headers(), json=body)
+        assert started.status_code == 200
+        await restarted.state.manager._task
+        assert restarted.state.manager.snapshot()["job"]["status"] == "done"
 
-    assert [t.chat for t in holder] == [SOURCE_CHAT, None]
+    assert [t.chat for t in holder] == [SOURCE_CHAT]
     [(channel, _)] = holder[0].index_uploads
     assert channel == INDEX_CHANNEL
 
