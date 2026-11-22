@@ -21,7 +21,7 @@ import secrets
 import socket
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import archive as archive_mod
 from . import crypto, limits as limits_mod, manifest as manifest_mod, restore as restore_mod, store
@@ -43,27 +43,28 @@ def _resolve_passphrase(args: argparse.Namespace) -> str:
 ENV_FILE_NAME = "telegram.env"
 
 
-def _load_env_file(path: Path) -> None:
-    """Load `KEY=VALUE` lines from an env file into `os.environ`.
-
-    Never overrides a variable that is already set, so an operator can still
-    override the file at the shell. Missing file is not an error: `serve` is
-    meant to run unattended across restarts, and a first run has no file yet.
-    """
-    if not path.is_file():
+def _env_file_entries(path: Path) -> Iterator[tuple[str, str]]:
+    try:
+        lines = path.read_text().splitlines()
+    except (FileNotFoundError, IsADirectoryError):
         return
-    for raw_line in path.read_text().splitlines():
+    for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
+        if key.strip():
+            yield key.strip(), value.strip().strip('"').strip("'")
 
 
-def _resolve_session(args: argparse.Namespace) -> str | None:
+def _load_env_file(path: Path, *, exclude: str | None = None) -> None:
+    """Load defaults without overriding the shell environment."""
+    for key, value in _env_file_entries(path):
+        if key != exclude:
+            os.environ.setdefault(key, value)
+
+
+def _resolve_session(args: argparse.Namespace | None, *, env_files: tuple[Path, ...] = ()) -> str | None:
     """Pick a saved login session without requiring `--session` every run.
 
     Falls back to `TGVAULT_SESSION` (settable via `telegram.env`) and, failing
@@ -75,6 +76,11 @@ def _resolve_session(args: argparse.Namespace) -> str | None:
     session = getattr(args, "session", None) or os.environ.get("TGVAULT_SESSION")
     if session:
         return session
+    if "TGVAULT_SESSION" not in os.environ:
+        entries = (entry for path in env_files for entry in _env_file_entries(path))
+        session = next((value for key, value in entries if key == "TGVAULT_SESSION"), None)
+        if session:
+            return session
     sessions_dir = login_mod.SESSIONS_DIR
     if not sessions_dir.is_dir():
         return None
@@ -304,14 +310,20 @@ def _lan_ip() -> str:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from . import accounts as accounts_mod
+    from fastapi import HTTPException
+
     from . import api as api_mod
     from . import dialogs as dialogs_mod
     from . import login as login_mod
     from . import telethon_io
 
-    _load_env_file(Path(args.db).resolve().parent / ENV_FILE_NAME)
-    _load_env_file(Path.cwd() / ENV_FILE_NAME)
+    env_files = tuple(dict.fromkeys((
+        Path(args.db).resolve().parent / ENV_FILE_NAME,
+        Path.cwd() / ENV_FILE_NAME,
+    )))
+    # Keep file-based session selection live and preserve shell overrides.
+    for path in env_files:
+        _load_env_file(path, exclude="TGVAULT_SESSION")
 
     conn = store.connect(args.db)
     token = args.token or os.environ.get("TGVAULT_TOKEN") or secrets.token_urlsafe(24)
@@ -320,46 +332,48 @@ def cmd_serve(args: argparse.Namespace) -> int:
     master_key = None
     if args.passphrase_env:
         master_key = _master_key(conn, _resolve_passphrase(args))
-    session_name = _resolve_session(args)
+
+    def current_session() -> Path:
+        try:
+            name = _resolve_session(args, env_files=env_files)
+        except CliError as exc:
+            raise HTTPException(409, "נמצאו כמה חיבורי טלגרם. יש לבחור אחד באמצעות TGVAULT_SESSION.") from exc
+        if name is not None:
+            path = login_mod.SESSIONS_DIR / f"{name}.session"
+            if path.is_file():
+                return path
+        raise HTTPException(409, api_mod.NO_SESSION_MESSAGE)
+
+    def transport_factory(chat=None) -> Any:
+        session_path = current_session()
+        try:
+            return telethon_io.TelethonTransport.from_session_file(
+                str(session_path), channel=_current_target_channel(), chat=chat,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(409, api_mod.NO_SESSION_MESSAGE) from exc
 
     def _current_target_channel() -> int | None:
         value = store.meta_get(conn, "target_channel")
         return int(value) if value is not None else None
 
-    transport_factory = (
-        (lambda chat=None: telethon_io.TelethonTransport.from_session_file(
-            str(login_mod.SESSIONS_DIR / f"{session_name}.session"),
-            channel=_current_target_channel(), chat=chat,
-        ))
-        if session_name else None
-    )
     def _dialogs_client_factory() -> Any:
-        current_session = _resolve_session(args)
-        if current_session is None:
-            return None
-        session_path = login_mod.SESSIONS_DIR / f"{current_session}.session"
-        return telethon_io.client_from_session_file(str(session_path))
+        return telethon_io.client_from_session_file(str(current_session()))
 
     dialogs_cache = dialogs_mod.DialogsCache(_dialogs_client_factory)
     dialogs_cache.start()
-    dialogs_provider = dialogs_cache.provider
-    settings = limits_mod.Settings.load(conn)
-    accounts = (
-        [accounts_mod.Account(id=session_name, daily_cap=settings.messages_per_day)]
-        if session_name else []
-    )
     app = api_mod.create_app(
         conn=conn,
         token=token,
         static_dir=WEB_OUT_DIR if WEB_OUT_DIR.is_dir() else None,
         approve=args.approve,
         transport_factory=transport_factory,
-        dialogs_provider=dialogs_provider,
+        dialogs_provider=dialogs_cache.provider,
         dialogs_refresh=dialogs_cache.refresh_now,
         master_key=master_key,
         login_client_factory=telethon_io.TelethonLoginClient,
         sessions_dir=login_mod.SESSIONS_DIR,
-        accounts=accounts,
+        session_provider=current_session,
     )
     print(f"http://{_lan_ip()}:{args.port}/?token={token}")
     api_mod.serve(app, host=args.host, port=args.port)

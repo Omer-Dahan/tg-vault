@@ -42,6 +42,7 @@ from .message_range import validate_scan_range
 
 MIN_PASSPHRASE_LEN = 12
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
+NO_SESSION_MESSAGE = "אין חיבור פעיל לטלגרם. יש להתחבר לטלגרם דרך אשף ההתחברות."
 
 
 def _scan_bounds(body: dict[str, Any]) -> tuple[int, int]:
@@ -127,7 +128,7 @@ class JobManager:
         if self._job is not None and self._job.status in ("running", "paused"):
             raise HTTPException(409, "a job is already active")
         if self._transport_factory is None:
-            raise HTTPException(503, "job runner has no transport configured")
+            raise HTTPException(409, NO_SESSION_MESSAGE)
         if self._master_key is None:
             raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
         settings = limits_mod.Settings.load(self._conn)
@@ -135,6 +136,7 @@ class JobManager:
             limits_mod.check_window(self._conn, settings)
         except limits_mod.OutsideWindow as exc:
             raise HTTPException(409, str(exc)) from exc
+        transport = self._transport_factory(chat=source_chat)
         archive_mod._ensure_schema(self._conn)
         job_id = archive_mod.create_job(self._conn, source_chat=source_chat, target_channel=target_channel)
         archive_mod.ensure_ranges(self._conn, job_id, min_id=min_id, max_id=max_id)
@@ -147,15 +149,14 @@ class JobManager:
         )
         self._stop_requested = False
         self._pause_event.set()
-        self._task = asyncio.ensure_future(self._run())
+        self._task = asyncio.ensure_future(self._run(transport))
         self._publish()
         return self.snapshot()
 
-    async def _run(self) -> None:
+    async def _run(self, transport: Any) -> None:
         job = self._job
         assert job is not None
         archive_mod._requeue_stale_claims(self._conn, job.id)
-        transport = self._transport_factory(chat=job.source_chat)
         settings = limits_mod.Settings.load(self._conn)
         try:
             publisher = ManifestPublisher(self._conn, transport, job.target_channel)
@@ -221,11 +222,12 @@ class JobManager:
             self._publish()
             return self.snapshot()
         if job.status in ("waiting", "quota", "blocked"):
+            transport = self._transport_factory(chat=job.source_chat)
             job.status = "running"
             job.error = None
             self._stop_requested = False
             self._pause_event.set()
-            self._task = asyncio.ensure_future(self._run())
+            self._task = asyncio.ensure_future(self._run(transport))
             self._publish()
             return self.snapshot()
         raise HTTPException(409, f"cannot resume a job in status {job.status!r}")
@@ -258,6 +260,7 @@ def create_app(
     static_dir: str | Path | None = None,
     login_client_factory: Callable[[str], Any] | None = None,
     sessions_dir: str | Path | None = None,
+    session_provider: Callable[[], Path] | None = None,
 ) -> FastAPI:
     """Build the control API app.
 
@@ -318,6 +321,16 @@ def create_app(
 
     @app.get("/api/accounts")
     async def get_accounts(_: None = Depends(check_token)) -> dict[str, Any]:
+        current_accounts = app.state.accounts
+        if session_provider is not None:
+            try:
+                session = session_provider()
+            except HTTPException:
+                current_accounts = []
+            else:
+                current_accounts = [accounts_mod.Account(
+                    id=session.stem, daily_cap=limits_mod.Settings.load(conn).messages_per_day,
+                )]
         now = time.monotonic()
         return {
             "accounts": [
@@ -328,7 +341,7 @@ def create_app(
                     "parked": a.is_parked(now=now),
                     "parked_reason": a.parked_reason,
                 }
-                for a in app.state.accounts
+                for a in current_accounts
             ]
         }
 
@@ -348,6 +361,12 @@ def create_app(
         from . import cli as cli_mod
 
         initialized = store_mod.meta_get(conn, "kdf_salt") is not None
+        if session_provider is not None:
+            try:
+                session_provider()
+            except HTTPException:
+                return {"initialized": initialized, "has_session": False}
+            return {"initialized": initialized, "has_session": True}
         try:
             has_session = cli_mod._resolve_session(None) is not None
         except cli_mod.CliError:
@@ -486,6 +505,8 @@ def create_app(
     async def refresh_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
         refresh = app.state.dialogs_refresh
         if refresh is not None:
+            if session_provider is not None:
+                session_provider()
             future = refresh()
             if future is not None:
                 await asyncio.wrap_future(future)
@@ -496,7 +517,7 @@ def create_app(
     async def range_preview(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
-            raise HTTPException(503, "no transport configured for preview")
+            raise HTTPException(409, NO_SESSION_MESSAGE)
         transport = transport_factory()
         breakdown = {True: {"count": 0, "bytes": 0}, False: {"count": 0, "bytes": 0}}
         sender_id = body.get("sender_id")
@@ -552,7 +573,7 @@ def create_app(
                         __: None = Depends(require_approve), ___: None = Depends(require_unlocked)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
-            raise HTTPException(503, "job runner has no transport configured")
+            raise HTTPException(409, NO_SESSION_MESSAGE)
         transport = transport_factory(chat=body["source_chat"])
         try:
             return await demo_mod.run_demo(
@@ -575,6 +596,8 @@ def create_app(
                          __: None = Depends(require_approve)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
         if not demo_mod.is_demo_passed(conn, body["source_chat"]):
+            if session_provider is not None:
+                session_provider()
             raise HTTPException(409, "demo has not passed for this chat; run the 3-file demo first")
         return manager.start(
             source_chat=body["source_chat"], target_channel=body["target_channel"],
