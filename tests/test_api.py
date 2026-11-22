@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from tgvault import chunker, demo, store
+from tgvault import chunker, demo, limits, store
 from tgvault.api import create_app
 
 TOKEN = "s3cr3t"
@@ -151,6 +151,7 @@ async def test_job_start_pause_resume_stop_without_network(conn, client_factory)
         FakeMessage(2, data=os.urandom(chunk_size)),
     ])
     demo._mark_demo_passed(conn, SOURCE_CHAT)
+    limits.Settings(window_enabled=False).save(conn)
     app = make_app(conn, approve=True, transport=transport)
     async with client_factory(app) as client:
         resp = await client.post(
@@ -201,6 +202,7 @@ async def test_events_sse_emits_at_least_two_frames(conn):
         FakeMessage(2, data=os.urandom(chunk_size)),
     ])
     demo._mark_demo_passed(conn, SOURCE_CHAT)
+    limits.Settings(window_enabled=False).save(conn)
     app = make_app(conn, approve=True, transport=transport)
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
     server = uvicorn.Server(config)

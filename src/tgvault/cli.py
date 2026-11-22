@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import archive as archive_mod
-from . import crypto, manifest as manifest_mod, restore as restore_mod, store
+from . import crypto, limits as limits_mod, manifest as manifest_mod, restore as restore_mod, store
 
 
 class CliError(Exception):
@@ -199,12 +199,12 @@ def cmd_archive(args: argparse.Namespace) -> int:
     job_id = args.job_id or archive_mod.create_job(
         conn, source_chat=args.source_chat, target_channel=target_channel
     )
-    asyncio.run(archive_mod.run_job(
+    result = asyncio.run(archive_mod.run_job(
         conn, transport, job_id=job_id, source_chat=args.source_chat,
         target_channel=target_channel, master_key=master_key,
         min_id=args.min_id, max_id=args.max_id, sender_id=args.sender_id,
     ))
-    print(f"job {job_id} done")
+    print(f"job {job_id} {result['status']}" + (f": {result['reason']}" if result["reason"] else ""))
     return 0
 
 
@@ -293,6 +293,7 @@ def _lan_ip() -> str:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from . import accounts as accounts_mod
     from . import api as api_mod
     from . import dialogs as dialogs_mod
     from . import login as login_mod
@@ -326,6 +327,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
         dialogs_cache.start()
         dialogs_provider = dialogs_cache.provider
+    settings = limits_mod.Settings.load(conn)
+    accounts = (
+        [accounts_mod.Account(id=session_name, daily_cap=settings.messages_per_day)]
+        if session_name else []
+    )
     app = api_mod.create_app(
         conn=conn,
         token=token,
@@ -336,6 +342,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         master_key=master_key,
         login_client_factory=telethon_io.TelethonLoginClient,
         sessions_dir=login_mod.SESSIONS_DIR,
+        accounts=accounts,
     )
     print(f"http://{_lan_ip()}:{args.port}/?token={token}")
     api_mod.serve(app, host=args.host, port=args.port)

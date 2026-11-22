@@ -32,6 +32,14 @@ class PeerFloodError(Exception):
     """Raised by the caller when Telegram returns a PeerFlood for an account."""
 
 
+class FloodWait(Exception):
+    """Raised by a transport when Telegram asks to wait `seconds` before sending again."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"FloodWait({seconds})")
+        self.seconds = seconds
+
+
 class RateLimiter:
     """Per-account pacing: a random delay between sends, and a FloodWait sleep."""
 

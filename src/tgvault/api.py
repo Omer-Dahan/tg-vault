@@ -32,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from . import accounts as accounts_mod
 from . import archive as archive_mod
 from . import demo as demo_mod
+from . import limits as limits_mod
 from . import login as login_mod
 
 
@@ -103,6 +104,17 @@ class JobManager:
             raise HTTPException(409, "a job is already active")
         if self._transport_factory is None or self._master_key is None:
             raise HTTPException(503, "job runner has no transport configured")
+        settings = limits_mod.Settings.load(self._conn)
+        if settings.window_enabled and not limits_mod.in_window(settings):
+            raise HTTPException(
+                409,
+                "מחוץ לחלון הפעולה המותר ("
+                f"{settings.window_start}-{settings.window_end}"
+                f"); הארכיון יתחדש ב-{limits_mod.next_window_start(settings)}",
+            )
+        used_bytes, used_messages = limits_mod.usage_today(self._conn)
+        if used_bytes >= settings.bytes_per_day or used_messages >= settings.messages_per_day:
+            raise HTTPException(409, "חריגה ממכסת ההעלאה היומית; הארכיון יתחדש מחר")
         archive_mod._ensure_schema(self._conn)
         job_id = archive_mod.create_job(self._conn, source_chat=source_chat, target_channel=target_channel)
         archive_mod.ensure_ranges(self._conn, job_id, min_id=min_id, max_id=max_id)

@@ -3,7 +3,7 @@ import os
 import httpx
 import pytest
 
-from tgvault import chunker, store
+from tgvault import chunker, limits, store
 from tgvault.api import create_app
 
 TOKEN = "s3cr3t"
@@ -134,6 +134,7 @@ async def test_full_job_refused_until_demo_passes_then_allowed(conn, client_fact
         FakeMessage(2, data=os.urandom(chunk_size), filename="b.bin"),
         FakeMessage(3, data=os.urandom(chunk_size), filename="c.bin"),
     ])
+    limits.Settings(window_enabled=False).save(conn)
     app = make_app(conn, transport=transport)
     async with client_factory(app) as client:
         resp = await client.post(

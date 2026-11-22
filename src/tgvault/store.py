@@ -99,6 +99,10 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     conn.commit()
+
+    from . import limits as limits_mod
+
+    limits_mod.ensure_schema(conn)
     return conn
 
 

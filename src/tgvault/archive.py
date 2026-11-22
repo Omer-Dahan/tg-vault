@@ -17,6 +17,8 @@ never downloaded, not just skipped after download.
 """
 from __future__ import annotations
 
+import asyncio
+import random
 import sqlite3
 import tempfile
 import time
@@ -24,6 +26,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from . import accounts as accounts_mod
+from . import limits as limits_mod
 from . import store as store_mod
 
 RANGE_SIZE = 200
@@ -141,10 +145,41 @@ def _is_wanted(message: Any, sender_id: int | None) -> bool:
     return getattr(message, "document", None) is not None
 
 
+async def _store_with_flood_handling(conn: sqlite3.Connection, transport, path: Path,
+                                      master_key: bytes, target_channel: int, *, name: str,
+                                      source_chat: int, source_msg_id: int,
+                                      settings: limits_mod.Settings | None) -> dict[str, Any]:
+    """Wraps `store.store_file`, converting a transport `FloodWait`/`PeerFloodError`
+    into either a slept-and-retried send or a `limits.Blocked` that stops the job."""
+    flood_wait_max_s = settings.flood_wait_max_s if settings is not None else limits_mod.Settings().flood_wait_max_s
+    try:
+        return await store_mod.store_file(
+            conn, transport, path, master_key, target_channel,
+            name=name, source_chat=source_chat, source_msg_id=source_msg_id,
+        )
+    except accounts_mod.FloodWait as exc:
+        if exc.seconds > flood_wait_max_s:
+            raise limits_mod.Blocked(
+                f"flood wait of {exc.seconds}s exceeds the configured limit; "
+                "pause this account and retry manually later"
+            ) from exc
+        jitter = random.uniform(5.0, 10.0)
+        await asyncio.sleep(exc.seconds + jitter)
+        return await store_mod.store_file(
+            conn, transport, path, master_key, target_channel,
+            name=name, source_chat=source_chat, source_msg_id=source_msg_id,
+        )
+    except accounts_mod.PeerFloodError as exc:
+        raise limits_mod.Blocked(
+            "peer flood detected; stop sending to this chat and verify the account manually"
+        ) from exc
+
+
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
-                          sender_id: int | None) -> None:
+                          sender_id: int | None,
+                          settings: limits_mod.Settings | None = None) -> None:
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     async for message in transport.iter_messages(source_chat, min_id=start_id, max_id=end_id):
         if message.id < start_id or message.id > end_id:
@@ -159,14 +194,20 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         if already is not None:
             continue
 
+        if settings is not None:
+            limits_mod.check_window(conn, settings)
+            limits_mod.check_quota(conn, settings)
+            await asyncio.sleep(random.uniform(settings.delay_min_s, settings.delay_max_s))
+
         data = await transport.download_media(message.id)
         filename = (message.file.name if getattr(message, "file", None) else None) or f"{message.id}.bin"
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)
-            row = await store_mod.store_file(
+            row = await _store_with_flood_handling(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id,
+                settings=settings,
             )
 
         conn.execute(
@@ -176,11 +217,15 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         )
         conn.commit()
 
+        if settings is not None:
+            limits_mod.charge(conn, nbytes=len(data), messages=1)
+
 
 async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_chat: int,
                    target_channel: int, master_key: bytes, min_id: int, max_id: int,
                    sender_id: int | None = None, worker_id: str = "worker",
-                   range_size: int = RANGE_SIZE) -> str:
+                   range_size: int = RANGE_SIZE,
+                   settings: limits_mod.Settings | None = None) -> dict[str, Any]:
     """Archive `out=True` documents from `source_chat`'s [min_id, max_id] range.
 
     Claims and completes one `job_ranges` checkpoint at a time, recording each
@@ -190,22 +235,45 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     message ids are skipped, and `store.store_file`'s content-hash dedup
     covers anything uploaded but not yet recorded — so no chunk is ever
     re-sent and no file is ever lost.
+
+    Pacing, the daily quota, the run window and flood handling (`limits.py`)
+    can stop this before it finishes, without raising: the in-flight range is
+    left `claimed` (not completed), so the next `run_job` call for this
+    `job_id` reclaims and resumes it. The return value then carries a
+    `status` other than `"done"` and a human `reason`.
     """
     _ensure_schema(conn)
+    limits_mod.ensure_schema(conn)
     ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id, range_size=range_size)
     _requeue_stale_claims(conn, job_id)
+
+    if settings is not None:
+        try:
+            limits_mod.check_window(conn, settings)
+            limits_mod.check_quota(conn, settings)
+        except limits_mod.OutsideWindow as exc:
+            return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
+        except limits_mod.QuotaExceeded as exc:
+            return {"job_id": job_id, "status": "quota", "reason": str(exc)}
 
     while True:
         range_row = claim_range(conn, job_id, worker_id)
         if range_row is None:
             break
-        await _process_range(
-            conn, transport, job_id, range_row,
-            source_chat=source_chat, target_channel=target_channel,
-            master_key=master_key, sender_id=sender_id,
-        )
+        try:
+            await _process_range(
+                conn, transport, job_id, range_row,
+                source_chat=source_chat, target_channel=target_channel,
+                master_key=master_key, sender_id=sender_id, settings=settings,
+            )
+        except limits_mod.OutsideWindow as exc:
+            return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
+        except limits_mod.QuotaExceeded as exc:
+            return {"job_id": job_id, "status": "quota", "reason": str(exc)}
+        except limits_mod.Blocked as exc:
+            return {"job_id": job_id, "status": "blocked", "reason": str(exc)}
         complete_range(conn, job_id, range_row["start_id"])
 
     conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job_id,))
     conn.commit()
-    return job_id
+    return {"job_id": job_id, "status": "done", "reason": None}

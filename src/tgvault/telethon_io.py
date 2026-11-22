@@ -15,9 +15,11 @@ from io import BytesIO
 from typing import Any, AsyncIterator
 
 from telethon import TelegramClient
+from telethon.errors import FloodWaitError, PeerFloodError
 from telethon.errors import SessionPasswordNeededError as TelethonSessionPasswordNeededError
 from telethon.sessions import StringSession
 
+from . import accounts as accounts_mod
 from .login import SessionPasswordNeededError
 
 
@@ -130,9 +132,14 @@ class TelethonTransport:
         await self.connect()
         buf = BytesIO(data)
         buf.name = filename
-        message = await self._client.send_file(
-            self._require_channel(), buf, caption=caption, force_document=True,
-        )
+        try:
+            message = await self._client.send_file(
+                self._require_channel(), buf, caption=caption, force_document=True,
+            )
+        except FloodWaitError as exc:
+            raise accounts_mod.FloodWait(exc.seconds) from exc
+        except PeerFloodError as exc:
+            raise accounts_mod.PeerFloodError(str(exc)) from exc
         return message.id
 
     async def download_media(self, message_id: int) -> bytes:
