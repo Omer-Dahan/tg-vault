@@ -34,11 +34,25 @@ async def fetch_dialogs(client: DialogsClient) -> list[dict[str, Any]]:
     dialogs: list[dict[str, Any]] = []
     async for dialog in client.iter_dialogs():
         entity = dialog.entity
+        is_bot = bool(getattr(entity, "bot", False))
+        if is_bot:
+            chat_type = "bot"
+        elif getattr(dialog, "is_channel", False):
+            chat_type = "channel"
+        elif getattr(dialog, "is_group", False):
+            chat_type = "group"
+        else:
+            chat_type = "user"
+        is_admin = bool(getattr(entity, "creator", False)) or getattr(entity, "admin_rights", None) is not None
         dialogs.append({
             "id": dialog.id,
             "title": dialog.name or str(dialog.id),
             "is_mine": entity is not None and getattr(entity, "id", None) == me_id,
-            "is_bot": bool(getattr(entity, "bot", False)),
+            "is_bot": is_bot,
+            "type": chat_type,
+            "is_admin": is_admin,
+            "media_out": int(getattr(entity, "media_out", 0) or 0),
+            "media_in": int(getattr(entity, "media_in", 0) or 0),
         })
     return dialogs
 
@@ -48,7 +62,7 @@ class DialogsCache:
     loop (Telethon clients are loop-bound) and serves the last good snapshot
     synchronously, so `provider` is safe to call from `api.py`'s event loop."""
 
-    def __init__(self, client_factory: Callable[[], DialogsClient], *,
+    def __init__(self, client_factory: Callable[[], DialogsClient | None], *,
                  refresh_interval: float = 30.0) -> None:
         self._client_factory = client_factory
         self._refresh_interval = refresh_interval
@@ -66,12 +80,18 @@ class DialogsCache:
         asyncio.run(self._loop())
 
     async def _loop(self) -> None:
-        client = self._client_factory()
+        # The factory is re-polled every time `client` is still None, so a
+        # session created after `start()` (e.g. via the login wizard, or a
+        # fresh vault's first login) is picked up without a server restart.
+        client: DialogsClient | None = None
         while True:
             try:
-                dialogs = await fetch_dialogs(client)
-                with self._lock:
-                    self._dialogs = dialogs
+                if client is None:
+                    client = self._client_factory()
+                if client is not None:
+                    dialogs = await fetch_dialogs(client)
+                    with self._lock:
+                        self._dialogs = dialogs
             except Exception:  # noqa: BLE001 - keep serving the last good snapshot
                 pass
             await asyncio.sleep(self._refresh_interval)

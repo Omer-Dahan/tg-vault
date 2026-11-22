@@ -319,14 +319,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
         ))
         if session_name else None
     )
-    dialogs_provider = None
-    if session_name:
-        session_path = login_mod.SESSIONS_DIR / f"{session_name}.session"
-        dialogs_cache = dialogs_mod.DialogsCache(
-            lambda: telethon_io.client_from_session_file(str(session_path)),
-        )
-        dialogs_cache.start()
-        dialogs_provider = dialogs_cache.provider
+    def _dialogs_client_factory() -> Any:
+        current_session = _resolve_session(args)
+        if current_session is None:
+            return None
+        session_path = login_mod.SESSIONS_DIR / f"{current_session}.session"
+        return telethon_io.client_from_session_file(str(session_path))
+
+    dialogs_cache = dialogs_mod.DialogsCache(_dialogs_client_factory)
+    dialogs_cache.start()
+    dialogs_provider = dialogs_cache.provider
     settings = limits_mod.Settings.load(conn)
     accounts = (
         [accounts_mod.Account(id=session_name, daily_cap=settings.messages_per_day)]

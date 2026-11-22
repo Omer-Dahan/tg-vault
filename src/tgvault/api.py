@@ -17,7 +17,9 @@ both `127.0.0.1` and the LAN interface — see `serve()`.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -31,9 +33,14 @@ from fastapi.staticfiles import StaticFiles
 
 from . import accounts as accounts_mod
 from . import archive as archive_mod
+from . import crypto as crypto_mod
 from . import demo as demo_mod
 from . import limits as limits_mod
 from . import login as login_mod
+from . import store as store_mod
+
+INIT_KDF_T, INIT_KDF_M, INIT_KDF_P = 3, 65536, 4
+MIN_PASSPHRASE_LEN = 12
 
 
 @dataclass
@@ -69,6 +76,9 @@ class JobManager:
         self._pause_event.set()
         self._stop_requested = False
         self._subscribers: list[asyncio.Queue] = []
+
+    def set_master_key(self, key: bytes) -> None:
+        self._master_key = key
 
     def snapshot(self) -> dict[str, Any]:
         if self._job is None:
@@ -226,6 +236,7 @@ def create_app(
     app = FastAPI(title="tgvault control API")
     manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key)
     app.state.manager = manager
+    app.state.master_key = master_key
     app.state.accounts = accounts or []
     app.state.dialogs_provider = dialogs_provider
     app.state.approve = approve
@@ -271,6 +282,40 @@ def create_app(
                 for a in app.state.accounts
             ]
         }
+
+    @app.get("/api/init/status")
+    async def init_status(_: None = Depends(check_token)) -> dict[str, Any]:
+        from . import cli as cli_mod
+
+        initialized = store_mod.meta_get(conn, "kdf_salt") is not None
+        try:
+            has_session = cli_mod._resolve_session(None) is not None
+        except cli_mod.CliError:
+            has_session = True
+        return {"initialized": initialized, "has_session": has_session}
+
+    @app.post("/api/init")
+    async def init_vault(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+        if store_mod.meta_get(conn, "kdf_salt") is not None:
+            raise HTTPException(409, "הכספת כבר מאותחלת")
+        passphrase = body.get("passphrase") or ""
+        target_channel = body.get("target_channel")
+        index_channel = body.get("index_channel")
+        if len(passphrase) < MIN_PASSPHRASE_LEN:
+            raise HTTPException(400, "הסיסמה חייבת להיות לפחות 12 תווים")
+        if target_channel is None or index_channel is None:
+            raise HTTPException(400, "יש לבחור ערוץ מטרה וערוץ אינדקס")
+        salt = os.urandom(16)
+        key = crypto_mod.derive_master_key(passphrase, salt, INIT_KDF_T, INIT_KDF_M, INIT_KDF_P)
+        store_mod.meta_set(conn, "kdf_salt", base64.b64encode(salt).decode("ascii"))
+        store_mod.meta_set(conn, "kdf_t", str(INIT_KDF_T))
+        store_mod.meta_set(conn, "kdf_m", str(INIT_KDF_M))
+        store_mod.meta_set(conn, "kdf_p", str(INIT_KDF_P))
+        store_mod.meta_set(conn, "target_channel", str(int(target_channel)))
+        store_mod.meta_set(conn, "index_channel", str(int(index_channel)))
+        manager.set_master_key(key)
+        app.state.master_key = key
+        return {"ok": True}
 
     @app.get("/api/dialogs")
     async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:

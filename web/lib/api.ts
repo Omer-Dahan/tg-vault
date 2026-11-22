@@ -36,11 +36,17 @@ export interface AccountsResponse {
   accounts: AccountInfo[];
 }
 
+export type DialogType = "user" | "bot" | "group" | "channel";
+
 export interface DialogInfo {
   id: number;
   title: string;
   is_mine?: boolean;
   is_bot?: boolean;
+  type?: DialogType;
+  is_admin?: boolean;
+  media_out?: number;
+  media_in?: number;
 }
 
 export interface DialogsResponse {
@@ -222,6 +228,31 @@ export function runDemo(
   body: DemoRequest,
 ): Promise<DemoResponse> {
   return request<DemoResponse>(config, "/api/demo", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export interface InitStatusResponse {
+  initialized: boolean;
+  has_session: boolean;
+}
+
+export interface InitRequest {
+  passphrase: string;
+  target_channel: number;
+  index_channel: number;
+}
+
+export function getInitStatus(config: ApiConfig): Promise<InitStatusResponse> {
+  return request<InitStatusResponse>(config, "/api/init/status");
+}
+
+export function initVault(
+  config: ApiConfig,
+  body: InitRequest,
+): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(config, "/api/init", {
     method: "POST",
     body: JSON.stringify(body),
   });

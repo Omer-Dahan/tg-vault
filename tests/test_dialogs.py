@@ -50,9 +50,12 @@ async def test_fetch_dialogs_shapes_is_mine_and_is_bot():
 
     assert client.connected is True
     assert dialogs == [
-        {"id": 1, "title": "Saved Messages", "is_mine": True, "is_bot": False},
-        {"id": 2, "title": "A Friend", "is_mine": False, "is_bot": False},
-        {"id": 3, "title": "Some Bot", "is_mine": False, "is_bot": True},
+        {"id": 1, "title": "Saved Messages", "is_mine": True, "is_bot": False,
+         "type": "user", "is_admin": False, "media_out": 0, "media_in": 0},
+        {"id": 2, "title": "A Friend", "is_mine": False, "is_bot": False,
+         "type": "user", "is_admin": False, "media_out": 0, "media_in": 0},
+        {"id": 3, "title": "Some Bot", "is_mine": False, "is_bot": True,
+         "type": "bot", "is_admin": False, "media_out": 0, "media_in": 0},
     ]
 
 
@@ -61,7 +64,8 @@ async def test_fetch_dialogs_falls_back_to_id_for_missing_title():
 
     dialogs = await fetch_dialogs(client)
 
-    assert dialogs == [{"id": 5, "title": "5", "is_mine": False, "is_bot": False}]
+    assert dialogs == [{"id": 5, "title": "5", "is_mine": False, "is_bot": False,
+                         "type": "user", "is_admin": False, "media_out": 0, "media_in": 0}]
 
 
 def test_dialogs_cache_provider_starts_empty_and_picks_up_refresh():
@@ -78,5 +82,6 @@ def test_dialogs_cache_provider_starts_empty_and_picks_up_refresh():
         time.sleep(0.01)
 
     assert cache.provider() == [
-        {"id": 1, "title": "Saved Messages", "is_mine": True, "is_bot": False},
+        {"id": 1, "title": "Saved Messages", "is_mine": True, "is_bot": False,
+         "type": "user", "is_admin": False, "media_out": 0, "media_in": 0},
     ]
