@@ -160,7 +160,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             continue
 
         data = await transport.download_media(message.id)
-        filename = getattr(message, "filename", None) or f"{message.id}.bin"
+        filename = (message.file.name if getattr(message, "file", None) else None) or f"{message.id}.bin"
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)

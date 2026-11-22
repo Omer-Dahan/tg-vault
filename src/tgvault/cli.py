@@ -256,8 +256,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if store.meta_get(conn, "target_channel") is not None:
         target_channel = _target_channel(conn)
     transport_factory = (
-        (lambda: telethon_io.TelethonTransport.from_session_file(
-            str(login_mod.SESSIONS_DIR / f"{args.session}.session"), channel=target_channel,
+        (lambda chat=None: telethon_io.TelethonTransport.from_session_file(
+            str(login_mod.SESSIONS_DIR / f"{args.session}.session"), channel=target_channel, chat=chat,
         ))
         if args.session else None
     )

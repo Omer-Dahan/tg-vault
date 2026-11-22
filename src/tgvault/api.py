@@ -57,7 +57,7 @@ class JobManager:
     range already in flight always finishes before the state changes.
     """
 
-    def __init__(self, conn: sqlite3.Connection, *, transport_factory: Callable[[], Any] | None,
+    def __init__(self, conn: sqlite3.Connection, *, transport_factory: Callable[..., Any] | None,
                  master_key: bytes | None) -> None:
         self._conn = conn
         self._transport_factory = transport_factory
@@ -123,7 +123,7 @@ class JobManager:
         job = self._job
         assert job is not None
         archive_mod._requeue_stale_claims(self._conn, job.id)
-        transport = self._transport_factory()
+        transport = self._transport_factory(chat=job.source_chat)
         try:
             while True:
                 if self._stop_requested:
@@ -193,7 +193,7 @@ def create_app(
     token: str,
     accounts: list[accounts_mod.Account] | None = None,
     dialogs_provider: Callable[[], list[dict[str, Any]]] | None = None,
-    transport_factory: Callable[[], Any] | None = None,
+    transport_factory: Callable[..., Any] | None = None,
     master_key: bytes | None = None,
     approve: bool = False,
     static_dir: str | Path | None = None,
