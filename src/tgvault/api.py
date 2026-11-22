@@ -48,8 +48,17 @@ from .manifest import ManifestPublisher
 from .message_range import validate_scan_range
 
 logger = logging.getLogger(__name__)
-DEMO_TIMEOUT_SECONDS = 45
+DEMO_IDLE_TIMEOUT_SECONDS = 45
+DEMO_LOG_INTERVAL_SECONDS = 30
 DEMO_CLEANUP_TIMEOUT_SECONDS = 4
+DEMO_STEPS = {
+    "setup": "הכנת החיבור לטלגרם",
+    "scan": "סריקת הודעות המקור",
+    "download": "הורדת הקובץ מצ׳אט המקור",
+    "archive": "שמירת הקובץ בערוץ האחסון",
+    "verify": "אימות הקובץ מערוץ האחסון",
+    "manifest": "פרסום המניפסט",
+}
 TELEGRAM_TIMEOUT_MESSAGE = "טלגרם לא השלימה את הפעולה בזמן. יש לנסות שוב."
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
 NO_SESSION_MESSAGE = "אין חיבור פעיל לטלגרם. יש להתחבר לטלגרם דרך אשף ההתחברות."
@@ -447,7 +456,8 @@ def create_app(
         return JSONResponse(status_code=500, content={"detail": "אירעה שגיאה פנימית בשרת. יש לנסות שוב."})
 
     @app.exception_handler(TimeoutError)
-    async def telegram_timeout(_request: Request, _exc: TimeoutError) -> JSONResponse:
+    async def telegram_timeout(request: Request, exc: TimeoutError) -> JSONResponse:
+        logger.error("TimeoutError serving %s %s", request.method, request.url.path, exc_info=exc)
         return JSONResponse(status_code=504, content={"detail": TELEGRAM_TIMEOUT_MESSAGE})
 
     @app.exception_handler(login_mod.SessionExpired)
@@ -726,40 +736,95 @@ def create_app(
         min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
-        transport = transport_factory(chat=body.source_chat)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        phase, message_id = "setup", None
+        deadline = asyncio.timeout(None)
+        active = False
+
+        def progress(wait: float = 0) -> None:
+            if active and not deadline.expired():
+                deadline.reschedule(loop.time() + DEMO_IDLE_TIMEOUT_SECONDS + wait)
+
+        def step(name: str, source_message_id: int | None) -> None:
+            nonlocal phase, message_id
+            phase, message_id = name, source_message_id
+            progress()
+
+        def log_slow_demo() -> None:
+            nonlocal slow_log
+            logger.warning(
+                "Demo still running after %.1fs: step=%s source_chat=%s message_id=%s",
+                loop.time() - started, phase, body.source_chat, message_id,
+            )
+            slow_log = loop.call_later(DEMO_LOG_INTERVAL_SECONDS, log_slow_demo)
 
         async def disconnect(transport) -> None:
             try:
                 async with asyncio.timeout(DEMO_CLEANUP_TIMEOUT_SECONDS):
                     await store_mod.disconnect_transport(transport)
-            except TimeoutError:
-                logger.warning("Timed out closing a demo transport")
+            except Exception:
+                logger.exception("Demo transport cleanup failed")
 
+        slow_log = loop.call_later(DEMO_LOG_INTERVAL_SECONDS, log_slow_demo)
         try:
             async with AsyncExitStack() as cleanup:
+                transport = transport_factory(chat=body.source_chat)
                 cleanup.push_async_callback(disconnect, transport)
+                bind_channel = getattr(transport, "set_storage_channel", None)
+                if bind_channel is not None:
+                    bind_channel(body.target_channel)
 
                 def verification_transport():
                     verifier = transport_factory()
                     if verifier is not transport:
                         cleanup.push_async_callback(disconnect, verifier)
+                        bind = getattr(verifier, "set_storage_channel", None)
+                        if bind is not None:
+                            bind(body.target_channel)
                     return verifier
 
-                async with asyncio.timeout(DEMO_TIMEOUT_SECONDS):
-                    return await demo_mod.run_demo(
-                        conn, transport, source_chat=body.source_chat, target_channel=body.target_channel,
-                        master_key=app.state.master_key, min_id=min_id, max_id=max_id,
-                        sender_id=body.sender_id,
-                        verify_transport_factory=verification_transport,
-                    )
-        except ValueError as exc:
-            if _is_entity_not_found(exc):
+                token = limits_mod.telegram_progress.set(progress)
+                try:
+                    async with deadline:
+                        active = True
+                        progress()
+                        return await demo_mod.run_demo(
+                            conn, transport, source_chat=body.source_chat, target_channel=body.target_channel,
+                            master_key=app.state.master_key, min_id=min_id, max_id=max_id,
+                            sender_id=body.sender_id, verify_transport_factory=verification_transport,
+                            on_step=step,
+                        )
+                finally:
+                    active = False
+                    limits_mod.telegram_progress.reset(token)
+        except (Exception, asyncio.CancelledError) as exc:
+            logger.exception(
+                "Demo failed: step=%s source_chat=%s message_id=%s exception=%s",
+                phase, body.source_chat, message_id, type(exc).__name__,
+            )
+            label = DEMO_STEPS[phase]
+            if isinstance(exc, TimeoutError):
+                detail = f"ההדגמה נעצרה בשלב {label} עקב חריגה מזמן ההמתנה."
+                archived = conn.execute(
+                    "SELECT name FROM files WHERE source_chat = ? AND source_msg_id = ?",
+                    (body.source_chat, message_id),
+                ).fetchone() if message_id is not None else None
+                if archived is not None:
+                    detail += f' הקובץ "{archived["name"]}" כבר נשמר בערוץ האחסון.'
+                raise HTTPException(504, detail) from exc
+            if isinstance(exc, (limits_mod.OutsideWindow, limits_mod.QuotaExceeded)):
+                raise HTTPException(409, str(exc)) from exc
+            if isinstance(exc, demo_mod.DemoVerifyError):
+                raise HTTPException(400, f'אימות הקובץ "{exc.filename}" נכשל') from exc
+            if isinstance(exc, ValueError) and _is_entity_not_found(exc):
                 raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
-            raise
-        except (limits_mod.OutsideWindow, limits_mod.QuotaExceeded) as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except demo_mod.DemoVerifyError as exc:
-            raise HTTPException(400, f"אימות הקובץ \"{exc.filename}\" נכשל") from exc
+            if isinstance(exc, (HTTPException, login_mod.SessionBusy, login_mod.SessionExpired,
+                                limits_mod.Blocked, asyncio.CancelledError)):
+                raise
+            raise HTTPException(500, f"ההדגמה נכשלה בשלב {label}. פרטי התקלה נרשמו ביומן השרת.") from exc
+        finally:
+            slow_log.cancel()
 
     @app.post("/api/job/start")
     async def job_start(body: ArchiveBody, _: None = Depends(check_token),

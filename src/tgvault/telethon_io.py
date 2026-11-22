@@ -59,13 +59,23 @@ class _PacedSender:
         async def submit():
             settings = self._policy.settings
             pacing_budget = settings.flood_wait_max_s + settings.delay_max_s + RPC_TIMEOUT_SECONDS
-            async with asyncio.timeout(pacing_budget):
-                await self._policy.pace()
+            try:
+                async with asyncio.timeout(pacing_budget):
+                    await self._policy.pace()
+            except TimeoutError as exc:
+                raise TimeoutError(f"Telegram pacing stalled for {type(request).__name__}") from exc
             return self._send(request, ordered=ordered)
 
-        async def receive(reply):
-            async with asyncio.timeout(RPC_TIMEOUT_SECONDS):
-                return await reply
+        async def receive(reply, rpc):
+            try:
+                async with asyncio.timeout(RPC_TIMEOUT_SECONDS):
+                    result = await reply
+            except TimeoutError as exc:
+                raise TimeoutError(f"Telegram did not answer {type(rpc).__name__}") from exc
+            progress = limits.telegram_progress.get()
+            if progress is not None:
+                progress(0)
+            return result
 
         def schedule(result):
             task = asyncio.create_task(result)
@@ -75,7 +85,7 @@ class _PacedSender:
         if not utils.is_list_like(request):
             async def result():
                 reply = await submit()
-                return await receive(reply)
+                return await receive(reply, request)
 
             return schedule(result())
 
@@ -83,7 +93,7 @@ class _PacedSender:
 
         async def result_at(index):
             replies = await submitted
-            return await receive(replies[index])
+            return await receive(replies[index], request[index])
 
         return [schedule(result_at(index)) for index in range(len(request))]
 

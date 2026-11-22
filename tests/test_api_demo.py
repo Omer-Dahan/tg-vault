@@ -6,6 +6,7 @@ import pytest
 
 from tgvault import api, archive, chunker, limits, store
 from tgvault.api import create_app
+from tgvault.telethon_io import _PacedSender
 
 TOKEN = "s3cr3t"
 MASTER_KEY = b"\x22" * 32
@@ -171,23 +172,62 @@ async def test_full_job_refused_until_demo_passes_then_allowed(conn, client_fact
 
 
 
-async def test_demo_times_out_and_marks_the_job_interrupted(conn, client_factory, monkeypatch):
-    monkeypatch.setattr(api, "DEMO_TIMEOUT_SECONDS", 0.02)
+async def test_demo_completes_when_verification_needs_multiple_paced_requests(
+    conn, client_factory, monkeypatch, caplog,
+):
+    monkeypatch.setattr(api, "DEMO_IDLE_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(api, "DEMO_LOG_INTERVAL_SECONDS", 0.05)
+
+    class PacedTransport(FakeTransport):
+        async def download_storage_media(self, message_id):
+            assert self._uploads
+            for _ in range(6):
+                await sender.send(message_id)
+            return self._uploads[message_id]
+
+    async def reply(message_id, *, ordered):
+        await asyncio.sleep(0.005)
+
+    policy = limits.FloodPolicy(limits.Settings(delay_min_s=0.02, delay_max_s=0.02))
+    sender = _PacedSender(reply, policy)
+    transport = PacedTransport([
+        FakeMessage(i, data=bytes([i]), sender_id=7329344302) for i in range(1, 4)
+    ])
+    app = make_app(conn, transport=transport)
+    async with client_factory(app) as client, asyncio.timeout(3):
+        resp = await client.post(
+            "/api/demo", headers=auth_headers(),
+            json={"source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+                  "min_id": 1, "max_id": 100000, "sender_id": 7329344302},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["passed"]
+    assert len(body["files"]) == 3
+    assert all(file["sha256_match"] for file in body["files"])
+    assert "step=verify" in caplog.text
+
+
+async def test_demo_times_out_and_marks_the_job_interrupted(conn, client_factory, monkeypatch, caplog):
+    monkeypatch.setattr(api, "DEMO_IDLE_TIMEOUT_SECONDS", 0.04)
+    monkeypatch.setattr(api, "DEMO_LOG_INTERVAL_SECONDS", 0.02)
     monkeypatch.setattr(api, "DEMO_CLEANUP_TIMEOUT_SECONDS", 0.02)
     cancelled = asyncio.Event()
 
     class StalledTransport(FakeTransport):
-        async def iter_messages(self, *args, **kwargs):
+        async def download_storage_media(self, message_id):
             try:
                 await asyncio.Future()
             finally:
                 cancelled.set()
-            yield
 
         async def disconnect(self):
             await asyncio.Future()
 
-    app = make_app(conn, transport=StalledTransport([]))
+    app = make_app(conn, transport=StalledTransport([
+        FakeMessage(1, data=b"first file", sender_id=7329344302),
+    ]))
     async with client_factory(app) as client:
         async with asyncio.timeout(1):
             resp = await client.post(
@@ -201,7 +241,13 @@ async def test_demo_times_out_and_marks_the_job_interrupted(conn, client_factory
 
     assert cancelled.is_set()
     assert resp.status_code == 504
-    assert resp.json() == {"detail": api.TELEGRAM_TIMEOUT_MESSAGE}
+    assert "אימות הקובץ מערוץ האחסון" in resp.json()["detail"]
+    assert "כבר נשמר בערוץ האחסון" in resp.json()["detail"]
+    assert "Demo still running" in caplog.text
+    assert "step=verify" in caplog.text
+    assert "exception=TimeoutError" in caplog.text
+    assert "Demo transport cleanup failed" in caplog.text
+    assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
     assert conn.execute("SELECT status FROM jobs").fetchone()["status"] == "interrupted"
 
 

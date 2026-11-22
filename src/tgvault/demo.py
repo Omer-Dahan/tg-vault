@@ -56,7 +56,8 @@ def _mark_demo_passed(conn, source_chat: int) -> None:
 async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
                     master_key: bytes, min_id: int, max_id: int,
                     sender_id: int | None = None,
-                    verify_transport_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+                    verify_transport_factory: Callable[[], Any] | None = None,
+                    on_step: Callable[[str, int | None], None] | None = None) -> dict[str, Any]:
     """Archive up to `DEMO_FILE_LIMIT` out=True documents from [min_id, max_id],
     verify each one's sha256 by re-downloading its own chunks, and report
     per-file results (name, size, sha256 match, chunk count, elapsed time).
@@ -77,9 +78,9 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
         return await _run_files(
             conn, transport, job_id=job_id, source_chat=source_chat, target_channel=target_channel,
             master_key=master_key, min_id=min_id, max_id=max_id, sender_id=sender_id,
-            verify_transport_factory=verify_transport_factory, settings=settings,
+            verify_transport_factory=verify_transport_factory, settings=settings, on_step=on_step,
         )
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, TimeoutError):
         archive_mod._set_job_status(conn, job_id, "interrupted")
         raise
     except Exception:
@@ -90,7 +91,12 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
 async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_channel: int,
                      master_key: bytes, min_id: int, max_id: int, sender_id: int | None,
                      verify_transport_factory: Callable[[], Any] | None,
-                     settings: limits_mod.Settings) -> dict[str, Any]:
+                     settings: limits_mod.Settings,
+                     on_step: Callable[[str, int | None], None] | None) -> dict[str, Any]:
+    def step(name: str, message_id: int | None = None) -> None:
+        if on_step is not None:
+            on_step(name, message_id)
+
     download_storage = getattr(transport, "download_storage_media", None)
     verify_transport = transport
     if download_storage is None and verify_transport_factory is not None:
@@ -98,16 +104,19 @@ async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_c
 
     publisher = ManifestPublisher(conn, transport, target_channel, settings)
     results: list[dict[str, Any]] = []
+    step("scan")
     async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
         if not archive_mod._is_wanted(message, sender_id):
             continue
 
         started = time.monotonic()
+        step("download", message.id)
         data = await transport.download_media(message.id)
         filename = getattr(message, "filename", None) or f"{message.id}.bin"
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)
+            step("archive", message.id)
             row = await archive_mod._store_locked(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id, settings=settings,
@@ -126,6 +135,7 @@ async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_c
         ).fetchall()
 
         hasher = hashlib.sha256()
+        step("verify", message.id)
         for chunk in chunks:
             try:
                 plaintext = await restore_mod._download_chunk_plaintext(
@@ -149,7 +159,9 @@ async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_c
         })
         if len(results) == DEMO_FILE_LIMIT:
             break
+        step("scan")
 
+    step("manifest")
     await publisher.publish(final=True)
     conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job_id,))
     conn.commit()

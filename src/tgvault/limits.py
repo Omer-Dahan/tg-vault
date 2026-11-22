@@ -11,13 +11,21 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import logging
 import random
 import sqlite3
 from asyncio import Lock
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from datetime import datetime, time as dt_time, timedelta
 from typing import Any, Awaitable, Callable, TypeVar
+
+logger = logging.getLogger(__name__)
+telegram_progress: ContextVar[Callable[[float], None] | None] = ContextVar(
+    "telegram_progress", default=None,
+)
+
 
 class FloodWait(Exception):
     def __init__(self, seconds: int) -> None:
@@ -126,6 +134,9 @@ class FloodPolicy:
         async with self._pacing_lock:
             delay = random.uniform(self.settings.delay_min_s, self.settings.delay_max_s)
             if delay:
+                progress = telegram_progress.get()
+                if progress is not None:
+                    progress(delay)
                 await asyncio.sleep(delay)
 
     async def call(self, operation: Callable[[], Awaitable[T]]) -> T:
@@ -143,6 +154,10 @@ class FloodPolicy:
                         "הריצה נעצרה. אפשר לנסות להמשיך לאחר ההמתנה."
                     ) from exc
                 async with self._pacing_lock:
+                    logger.warning("Telegram FloodWait: waiting %s seconds before retrying", seconds)
+                    progress = telegram_progress.get()
+                    if progress is not None:
+                        progress(seconds)
                     await asyncio.sleep(seconds)
                 waited += seconds
                 self.wait_seconds += seconds
