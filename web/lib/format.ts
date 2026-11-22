@@ -46,10 +46,6 @@ export function monthLabel(key: string): string {
   return `${MONTHS[Number(month) - 1]} ${year}`;
 }
 
-export function extension(name: string): string {
-  const dot = name.lastIndexOf(".");
-  return dot > 0 && dot > name.length - 7 ? name.slice(dot + 1).toUpperCase() : "";
-}
 
 export type MediaKind = "image" | "video" | "audio" | "other";
 

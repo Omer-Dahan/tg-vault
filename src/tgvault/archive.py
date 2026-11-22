@@ -206,7 +206,7 @@ def _is_wanted(message: Any, sender_id: int | None, kinds: frozenset[str]) -> bo
 
 
 async def _store_locked(conn: sqlite3.Connection, transport, path: Path,
-                        master_key: bytes, target_channel: int, *, name: str,
+                        master_key: bytes, target_channel: int, *,
                         source_chat: int, source_msg_id: int,
                         settings: limits_mod.Settings,
                         facts: dict[str, Any] | None = None,
@@ -214,7 +214,7 @@ async def _store_locked(conn: sqlite3.Connection, transport, path: Path,
                         on_progress: Callable[[int, int, int], None] | None = None) -> dict[str, Any]:
     async with limits_mod.upload_lock(conn):
         return await store_mod.store_file(
-            conn, transport, path, master_key, target_channel, name=name,
+            conn, transport, path, master_key, target_channel,
             source_chat=source_chat, source_msg_id=source_msg_id, settings=settings,
             facts=facts, on_stored=on_stored, on_progress=on_progress,
         )
@@ -288,17 +288,14 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             raise TrialLimitReached()
         limits_mod.check_window(conn, settings)
 
-        file_info = getattr(message, "file", None)
-        filename = (getattr(file_info, "name", None)
-                    or f"{message.id}{getattr(file_info, 'ext', None) or '.bin'}")
         if progress is not None:
             progress.step("download", message.id)
-            progress.file_info(filename, announced_size(message))
+            progress.file_info(announced_size(message))
         with tempfile.TemporaryDirectory() as tmp_dir:
-            path = Path(tmp_dir) / filename
+            path = Path(tmp_dir) / "source"
             size = await download_source(transport, message.id, path)
             if progress is not None:
-                progress.file_info(filename, size)
+                progress.file_info(size)
 
             def checkpoint(file_id: str) -> None:
                 conn.execute(
@@ -311,7 +308,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 progress.step("archive")
             row = await _store_locked(
                 conn, transport, path, master_key, target_channel,
-                name=filename, source_chat=source_chat, source_msg_id=message.id,
+                source_chat=source_chat, source_msg_id=message.id,
                 settings=settings, facts=message_facts(message), on_stored=checkpoint,
                 on_progress=progress.chunk if progress is not None else None,
             )

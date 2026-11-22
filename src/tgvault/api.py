@@ -315,8 +315,8 @@ class JobManager:
         message = (f"המשימה נעצרה בשלב {label} כי טלגרם לא הגיבה "
                    f"{JOB_IDLE_TIMEOUT_SECONDS:g} שניות.")
         file = self.progress.file
-        if file and file.get("name"):
-            message += f' הקובץ שנתקע: "{file["name"]}".'
+        if file:
+            message += f' ההודעה שנתקעה: {file["message_id"]}.'
         return message + " אפשר להפעיל משימה חדשה והיא תמשיך מהנקודה שנשמרה."
 
     async def _run_range(self, work: Any) -> bool:
@@ -790,8 +790,8 @@ def create_app(
     # Play tickets live only in this process: a restart (a new session) voids all of them.
     tickets: dict[str, tuple[str, float]] = {}
 
-    def playable(name: str) -> str | None:
-        mime = catalog_mod.media_type(name)
+    def playable(row) -> str | None:
+        mime = catalog_mod.media_type(row)
         ok = mime.startswith(("image/", "video/", "audio/")) and "svg" not in mime
         return mime if ok else None
 
@@ -802,7 +802,7 @@ def create_app(
             row, _chunks = streaming_mod.load_file(conn, file_id)
         except streaming_mod.UnknownFile as exc:
             raise HTTPException(404, "הקובץ לא נמצא בארכיון") from exc
-        if playable(row["name"]) is None:
+        if playable(row) is None:
             raise HTTPException(415, "אפשר לנגן או להציג רק תמונות, סרטונים ואודיו")
         now = clock()
         for stale in [t for t, (_f, exp) in tickets.items() if exp <= now]:
@@ -838,7 +838,7 @@ def create_app(
         except streaming_mod.RangeNotSatisfiable:
             return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
         start, end = span if span is not None else (0, size - 1)
-        media = playable(row["name"]) or "application/octet-stream"
+        media = playable(row) or "application/octet-stream"
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",

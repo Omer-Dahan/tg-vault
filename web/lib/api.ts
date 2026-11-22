@@ -28,7 +28,6 @@ export interface JobRecord {
 
 export interface ActivityFile {
   message_id: number;
-  name: string;
   size: number;
   bytes_done: number;
   chunks_done: number;

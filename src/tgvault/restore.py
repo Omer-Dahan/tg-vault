@@ -43,7 +43,7 @@ async def _download_chunk_plaintext(transport: Any, master_key: bytes, chunk: di
 
 
 async def restore_file(transport: Any, master_key: bytes, file_entry: dict,
-                        dest_dir: str | Path) -> Path:
+                        dest_dir: str | Path, number: int) -> Path:
     """Restore one manifest file entry into `dest_dir`.
 
     Writes to a temporary `.part` file first, then renames to `<name>` only after the
@@ -51,10 +51,7 @@ async def restore_file(transport: Any, master_key: bytes, file_entry: dict,
     """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    name = file_entry["name"]
-    if (not isinstance(name, str) or name in ("", ".", "..")
-            or "/" in name or "\\" in name or "\x00" in name):
-        raise RestoreError(f"invalid filename in manifest: {name!r}")
+    name = str(number)  # the archive keeps no original names; each file gets its plain number
     final_path = dest_dir / name
 
     hasher = hashlib.sha256()
@@ -86,8 +83,8 @@ async def restore(manifest: dict, transport: Any, master_key: bytes,
     one that archived the data is banned or unavailable.
     """
     paths = []
-    for file_entry in manifest["files"]:
-        paths.append(await restore_file(transport, master_key, file_entry, dest_dir))
+    for number, file_entry in enumerate(manifest["files"], start=1):
+        paths.append(await restore_file(transport, master_key, file_entry, dest_dir, number))
     return paths
 
 

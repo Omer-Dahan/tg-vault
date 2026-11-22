@@ -8,7 +8,6 @@ served from disk afterwards. The original media is never downloaded here.
 """
 from __future__ import annotations
 
-import mimetypes
 import re
 import sqlite3
 from pathlib import Path
@@ -20,20 +19,18 @@ NO_THUMBNAIL_SUFFIX = ".none"
 _FILE_ID = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 
-def media_type(name: str) -> str:
-    guessed, _ = mimetypes.guess_type(name)
-    return guessed or "application/octet-stream"
-
-
-_MIME_KIND = (("image/", "photo"), ("video/", "video"), ("audio/", "audio"))
+_KIND_MIME = {"photo": "image/jpeg", "video": "video/mp4", "audio": "audio/mpeg",
+              "voice": "audio/ogg"}
 
 
 def kind_of(row: sqlite3.Row) -> str:
-    """The stored media kind; rows archived before it was recorded fall back to the file type."""
-    if row["media_kind"]:
-        return row["media_kind"]
-    mime = media_type(row["name"])
-    return next((kind for prefix, kind in _MIME_KIND if mime.startswith(prefix)), "document")
+    """The stored media kind; rows archived before it was recorded count as plain documents."""
+    return row["media_kind"] or "document"
+
+
+def media_type(row: sqlite3.Row) -> str:
+    """A content type from the media kind alone: no file name is kept to guess from."""
+    return _KIND_MIME.get(kind_of(row), "application/octet-stream")
 
 
 def _row(row: sqlite3.Row, cache_dir: Path | None) -> dict[str, Any]:
@@ -43,7 +40,7 @@ def _row(row: sqlite3.Row, cache_dir: Path | None) -> dict[str, Any]:
         "id": row["id"],
         "name": row["name"],
         "size": row["size"],
-        "type": media_type(row["name"]),
+        "type": media_type(row),
         "kind": kind_of(row),
         "archived_at": row["created_at"],
         "original_date": row["original_date"],
@@ -63,7 +60,7 @@ def list_files(conn: sqlite3.Connection, *, offset: int = 0, limit: int = DEFAUL
     offset = max(0, offset)
     total = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     rows = conn.execute(
-        "SELECT * FROM files ORDER BY created_at DESC, id LIMIT ? OFFSET ?", (limit, offset),
+        "SELECT * FROM files ORDER BY created_at DESC, CAST(name AS INTEGER) DESC LIMIT ? OFFSET ?", (limit, offset),
     ).fetchall()
     return {
         "total": total,

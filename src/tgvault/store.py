@@ -124,6 +124,26 @@ def _add_missing_file_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE files ADD COLUMN {column} {kind}")
 
 
+def next_file_number(conn: sqlite3.Connection) -> int:
+    """The next plain ascending number a stored file is named by."""
+    row = conn.execute("SELECT MAX(CAST(name AS INTEGER)) FROM files").fetchone()
+    return (row[0] or 0) + 1
+
+
+def _renumber_legacy_names(conn: sqlite3.Connection) -> None:
+    """Replace any source filename an older vault kept with a plain number."""
+    rows = conn.execute("SELECT id, name FROM files ORDER BY created_at, id").fetchall()
+    if all(str(r["name"]).isdigit() for r in rows):
+        return
+    taken = {int(r["name"]) for r in rows if str(r["name"]).isdigit()}
+    number = max(taken, default=0)
+    for r in rows:
+        if not str(r["name"]).isdigit():
+            number += 1
+            conn.execute("UPDATE files SET name = ? WHERE id = ?", (str(number), r["id"]))
+    conn.commit()
+
+
 def _add_missing_chunk_columns(conn: sqlite3.Connection) -> None:
     have = {row["name"] for row in conn.execute("PRAGMA table_info(chunk_store)")}
     if "opaque" not in have:
@@ -138,6 +158,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     _add_missing_file_columns(conn)
     _add_missing_chunk_columns(conn)
+    _renumber_legacy_names(conn)
     conn.commit()
 
     limits.ensure_schema(conn)
@@ -318,7 +339,7 @@ async def find_orphan_upload(transport, channel_id: int, caption: str,
 
 
 async def store_file(conn: sqlite3.Connection, transport: Transport, path: str | Path,
-                      master_key: bytes, channel_id: int, *, name: str | None = None,
+                      master_key: bytes, channel_id: int, *,
                       source_chat: int | None = None, source_msg_id: int | None = None,
                       facts: dict | None = None,
                       settings: limits.Settings | None = None,
@@ -423,7 +444,7 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
             "INSERT INTO files (id, name, size, sha256, n_chunks, source_chat, source_msg_id, created_at, "
             "original_date, media_kind, duration, width, height) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (file_id, name or path.name, path.stat().st_size, file_hash, len(resolved),
+            (file_id, str(next_file_number(conn)), path.stat().st_size, file_hash, len(resolved),
              source_chat, source_msg_id, now,
              *(facts.get(column) for column, _ in FILE_FACT_COLUMNS)),
         )

@@ -3,8 +3,6 @@
 - `download_media` targets the bound *source chat*, not the storage channel,
   when one is bound (the archive/scan path); it falls back to the storage
   channel when no chat is bound (the restore/verify path).
-- `iter_messages` exposes a `.filename` populated from Telethon's own `.file`
-  object, since a Telethon `Message` has no native `.filename` attribute.
 
 No network access: the underlying `TelegramClient` is a stand-in that records
 calls and returns canned messages.
@@ -86,28 +84,6 @@ async def test_download_media_falls_back_to_the_storage_channel_when_no_chat_is_
 
 
 @pytest.mark.asyncio
-async def test_iter_messages_takes_the_filename_from_telethons_file_object():
-    message = FakeMessage(1, file=FakeFile("vacation.jpg"))
-    client = FakeClient({SOURCE_CHAT: [message]})
-    transport = telethon_io.TelethonTransport(client, chat=SOURCE_CHAT)
-
-    [seen] = [m async for m in transport.iter_messages(SOURCE_CHAT)]
-
-    assert seen.filename == "vacation.jpg"
-
-
-@pytest.mark.asyncio
-async def test_iter_messages_filename_is_none_without_a_file():
-    message = FakeMessage(2, file=None)
-    client = FakeClient({SOURCE_CHAT: [message]})
-    transport = telethon_io.TelethonTransport(client, chat=SOURCE_CHAT)
-
-    [seen] = [m async for m in transport.iter_messages(SOURCE_CHAT)]
-
-    assert seen.filename is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("last_id", [200, 2**31 - 1])
 async def test_iter_messages_includes_the_last_id(last_id):
     edge = FakeMessage(last_id, file=FakeFile("edge.bin"))
@@ -117,7 +93,6 @@ async def test_iter_messages_includes_the_last_id(last_id):
     seen = [m async for m in transport.iter_messages(SOURCE_CHAT, min_id=last_id, max_id=last_id)]
 
     assert seen == [edge]
-    assert seen[0].filename == "edge.bin"
     assert client.iter_messages_calls == [SOURCE_CHAT]
 
 

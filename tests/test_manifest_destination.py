@@ -153,7 +153,7 @@ async def _archive_to(conn, tmp_path, index_chat, telegram):
         path.write_bytes(data)
         await store.store_file(conn, telegram, path, key, channel_id=TARGET,
                                source_chat=100, source_msg_id=i)
-        originals[path.name] = hashlib.sha256(data).hexdigest()
+        originals[str(i + 1)] = hashlib.sha256(data).hexdigest()
     publisher = manifest.ManifestPublisher(conn, telegram, TARGET, limits.Settings.load(conn), key)
     await publisher.publish(final=True)
     return originals

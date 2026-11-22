@@ -61,7 +61,7 @@ async def test_live_events_carry_per_file_and_byte_progress(tmp_path, monkeypatc
 
     steps = {a["step"] for a in activities}
     assert {"download", "archive", "manifest"} <= steps
-    assert all(a["file"] is None or a["file"]["name"] in ("", "photo.jpg") for a in activities)
+    assert all(a["file"] is None or "name" not in a["file"] for a in activities)
 
     uploads = [a for a in activities if a["step"] == "archive" and a["file"]["chunks_total"]]
     progress = list(dict.fromkeys(
@@ -72,7 +72,7 @@ async def test_live_events_carry_per_file_and_byte_progress(tmp_path, monkeypatc
 
     last = uploads[-1]
     assert last["step_label"] == "העלאת חלקים לערוץ האחסון"
-    assert '"photo.jpg"' in last["text"] and "חלקים 3/3" in last["text"]
+    assert "photo.jpg" not in last["text"] and "חלקים 3/3" in last["text"]
     assert activities[-1]["overall_percent"] == 100.0
     assert frames[-1].get("activity") is None  # nothing left running
     assert frames[-1]["job"]["status"] == "done"

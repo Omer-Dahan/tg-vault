@@ -55,7 +55,8 @@ async def vault(tmp_path, monkeypatch):
     source = tmp_path / "source.mp4"
     source.write_bytes(original)
     transport = RangeTransport({})
-    row = await store.store_file(conn, transport, source, PASSPHRASE_KEY, 7, name="clip.mp4")
+    row = await store.store_file(conn, transport, source, PASSPHRASE_KEY, 7,
+                                  facts={"media_kind": "video"})
     source.unlink()
     assert row["n_chunks"] == 3
     return conn, transport, row["id"], original

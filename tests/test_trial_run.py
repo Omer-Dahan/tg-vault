@@ -78,7 +78,7 @@ def start(conn, transport, *, trial, min_id=1, max_id=6):
 
 
 def stored_names(conn):
-    return [r["name"] for r in conn.execute("SELECT name FROM files ORDER BY name")]
+    return [r["name"] for r in conn.execute("SELECT name FROM files ORDER BY CAST(name AS INTEGER)")]
 
 
 @pytest.mark.asyncio
@@ -91,7 +91,7 @@ async def test_trial_run_stops_after_three_files_and_says_so(conn):
     assert job["status"] == "done" and job["trial"] is True
     assert job["error"] is None
     assert "ריצת הניסיון הסתיימה" in job["notice"]
-    assert stored_names(conn) == ["f1.bin", "f2.bin", "f3.bin"]
+    assert stored_names(conn) == ["1", "2", "3"]
     assert manager.runs._active == {}
 
 
@@ -104,7 +104,7 @@ async def test_trial_does_not_gate_the_full_run_and_full_run_finishes_the_range(
 
     job = full.snapshot()["job"]
     assert job["status"] == "done" and job["trial"] is False and job["notice"] is None
-    assert stored_names(conn) == [f"f{i}.bin" for i in range(1, 7)]
+    assert stored_names(conn) == [str(i) for i in range(1, 7)]
     assert len(transport.uploads) == 12  # re-running the first files uploads nothing twice
 
 
@@ -115,10 +115,10 @@ async def test_first_files_of_every_run_are_read_back_from_the_storage_channel(c
     await manager._task
 
     assert manager.snapshot()["job"]["status"] == "done"
-    assert stored_names(conn) == [f"f{i}.bin" for i in range(1, 6)]
+    assert stored_names(conn) == [str(i) for i in range(1, 6)]
     first_three = [r["message_id"] for r in conn.execute(
         "SELECT c.message_id FROM chunks c JOIN files f ON f.id = c.file_id "
-        "WHERE f.name IN ('f1.bin', 'f2.bin', 'f3.bin') ORDER BY f.name, c.idx")]
+        "WHERE f.name IN ('1', '2', '3') ORDER BY f.name, c.idx")]
     assert transport.storage_reads == first_three  # files four and five are not re-read
     assert len(transport.storage_reads) == archive.VERIFY_FIRST_FILES * 2
 
@@ -131,8 +131,8 @@ async def test_a_bad_upload_stops_the_run_before_more_files_are_archived(conn):
 
     job = manager.snapshot()["job"]
     assert job["status"] == "error"
-    assert 'אימות הקובץ "f2.bin" מערוץ האחסון נכשל' in job["error"]
-    assert stored_names(conn) == ["f1.bin", "f2.bin"]
+    assert 'אימות הקובץ "2" מערוץ האחסון נכשל' in job["error"]
+    assert stored_names(conn) == ["1", "2"]
 
 
 @pytest.mark.asyncio
@@ -182,7 +182,7 @@ async def test_a_run_starts_at_the_owners_id_and_moves_forward(conn):
 
     assert transport.ranges_asked == [(401, 600), (601, 800), (801, 1000)]
     assert all(low >= 401 for low, _ in transport.ranges_asked)
-    assert stored_names(conn) == ["f450.bin", "f650.bin", "f850.bin"]
+    assert stored_names(conn) == ["1", "2", "3"]
     assert manager.snapshot()["job"]["status"] == "done"
 
 
@@ -196,7 +196,7 @@ async def test_an_empty_early_range_is_passed_through_without_downloads(conn):
     assert len(transport.ranges_asked) == 500
     assert transport.ranges_asked[0] == (1, 200)
     assert transport.first_download_after_ranges == 500  # nothing downloaded before the last range
-    assert stored_names(conn) == ["f100000.bin", "f99997.bin", "f99998.bin", "f99999.bin"]
+    assert stored_names(conn) == ["1", "2", "3", "4"]
     assert manager.snapshot()["job"]["status"] == "done"
 
 

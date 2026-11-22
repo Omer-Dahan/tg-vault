@@ -33,14 +33,14 @@ def conn(tmp_path):
     return store.connect(tmp_path / "index.db")
 
 
-def add_file(conn, n, *, name=None, source_msg_id="auto"):
+def add_file(conn, n, *, name=None, kind=None, source_msg_id="auto"):
     msg = n if source_msg_id == "auto" else source_msg_id
     fid = f"00000000-0000-0000-0000-{n:012d}"
     with conn:
         conn.execute(
-            "INSERT INTO files (id, name, size, sha256, n_chunks, source_chat, source_msg_id, created_at) "
-            "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
-            (fid, name or f"clip{n}.mp4", 1000 + n, f"h{n}", -100 if msg is not None else None, msg, 1000 + n),
+            "INSERT INTO files (id, name, size, sha256, n_chunks, source_chat, source_msg_id, created_at, media_kind) "
+            "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+            (fid, name or str(n), 1000 + n, f"h{n}", -100 if msg is not None else None, msg, 1000 + n, kind),
         )
     return fid
 
@@ -53,16 +53,16 @@ def make_client(conn, tmp_path, transport=None, **kwargs):
 
 @pytest.mark.asyncio
 async def test_listing_reports_name_size_type_timing_and_thumbnail_link(conn, tmp_path):
-    fid = add_file(conn, 1, name="holiday.mp4")
-    add_file(conn, 2, name="notes.pdf", source_msg_id=None)
+    fid = add_file(conn, 1, kind="video")
+    add_file(conn, 2, source_msg_id=None)
     async with make_client(conn, tmp_path) as client:
         body = (await client.get("/api/files", headers=HEADERS)).json()
     assert body["total"] == 2
     newest, oldest = body["files"]
-    assert newest["name"] == "notes.pdf" and newest["type"] == "application/pdf"
+    assert newest["name"] == "2" and newest["type"] == "application/octet-stream"
     assert newest["thumbnail"] is None
     assert oldest == {
-        "id": fid, "name": "holiday.mp4", "size": 1001, "type": "video/mp4",
+        "id": fid, "name": "1", "size": 1001, "type": "video/mp4",
         "archived_at": 1001, "source_chat": -100, "source_msg_id": 1,
         "kind": "video", "original_date": None, "duration": None, "width": None, "height": None,
         "thumbnail": f"/api/files/{fid}/thumbnail",
@@ -84,7 +84,7 @@ async def test_listing_pages_newest_first_without_gaps_or_repeats(conn, tmp_path
             offset = page["next_offset"]
         beyond = (await client.get("/api/files?offset=50", headers=HEADERS)).json()
         too_big = await client.get("/api/files?limit=100000", headers=HEADERS)
-    assert seen == [f"clip{n}.mp4" for n in range(7, 0, -1)]
+    assert seen == [str(n) for n in range(7, 0, -1)]
     assert beyond["files"] == [] and beyond["next_offset"] is None
     assert too_big.status_code == 400
 

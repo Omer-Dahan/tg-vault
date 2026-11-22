@@ -114,11 +114,11 @@ async def test_archive_then_restore_with_different_session_matches_sha256(conn, 
 
     assert len(restored_paths) == 3
     for file_entry, path in zip(manifest["files"], restored_paths):
-        assert path.name == file_entry["name"]
+        assert path.name in {"1", "2", "3"}
         assert not path.name.endswith(".part")
         restored_bytes = path.read_bytes()
         assert hashlib.sha256(restored_bytes).hexdigest() == file_entry["sha256"]
-        original = files_data[int(file_entry["name"].removeprefix("file").removesuffix(".bin"))]
+        original = list(files_data.values())[int(path.name) - 1]
         assert hashlib.sha256(restored_bytes).hexdigest() == hashlib.sha256(original).hexdigest()
 
 
@@ -238,5 +238,6 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
     assert not (fresh / "tgvault.db").exists()
     assert {path.name: hashlib.sha256(path.read_bytes()).digest()
             for path in (fresh / "restored").iterdir()} == {
-                f"{i}.bin": hashlib.sha256(data).digest() for i, data in originals.items()
+                str(n): hashlib.sha256(originals[i]).digest()
+                for n, i in enumerate(sorted(originals), start=1)
             }

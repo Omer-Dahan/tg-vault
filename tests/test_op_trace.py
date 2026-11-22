@@ -91,7 +91,7 @@ async def test_stalled_job_fails_with_the_step_and_file_and_can_be_restarted(con
 
     assert job["status"] == "error"
     assert "הורדת הקובץ מצ׳אט המקור" in job["error"]
-    assert '"1.bin"' in job["error"]
+    assert "הודעה" in job["error"] or "ההודעה" in job["error"]
     assert "job end" in caplog.text and "status=error" in caplog.text
     assert app.state.manager.runs._active == {}
 

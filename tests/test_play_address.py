@@ -96,7 +96,7 @@ async def test_non_media_files_get_no_address(tmp_path, monkeypatch):
     transport = RangeTransport({})
     src = tmp_path / "a.zip"
     src.write_bytes(b"x" * 100)
-    row = await store.store_file(conn, transport, src, PASSPHRASE_KEY, 7, name="a.zip")
+    row = await store.store_file(conn, transport, src, PASSPHRASE_KEY, 7)
     async with client_with_clock(conn, transport, Clock()) as client:
         resp = await client.post(f"/api/files/{row['id']}/play", headers=HEADERS)
     assert resp.status_code == 415

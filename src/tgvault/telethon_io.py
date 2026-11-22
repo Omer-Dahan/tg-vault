@@ -679,6 +679,4 @@ class TelethonTransport:
                     call_kwargs["filter"] = server_filter
                 peer = await self._resolve_peer(chat)
                 async for message in self._client.iter_messages(peer, **call_kwargs):
-                    file = getattr(message, "file", None)
-                    message.filename = getattr(file, "name", None) if file is not None else None
                     yield message

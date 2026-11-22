@@ -1,7 +1,7 @@
 "use client";
 
 import type { Activity, JobRecord, SettingsResponse, UsageResponse } from "@/lib/api";
-import { bytes, bytesParts, count, extension } from "@/lib/format";
+import { bytes, bytesParts, count } from "@/lib/format";
 
 const STEPS: { key: string; label: string }[] = [
   { key: "scan", label: "סריקה" },
@@ -64,14 +64,12 @@ export function NowPanel({ activity, running }: { activity: Activity | undefined
           </ol>
           <p className="note text-[var(--ink)]">{activity.step_label || "מתכונן"}</p>
 
-          {file && file.name ? (
+          {file && file.size ? (
             <div className="flex min-w-0 flex-col gap-[var(--s-1)]">
-              <span className="ltr mono truncate text-start text-[length:var(--t-lg)]" title={file.name}>
-                {file.name}
+              <span className="ltr mono truncate text-start text-[length:var(--t-lg)]">
+                {file.message_id}
               </span>
               <span className="note">
-                {extension(file.name) && <span className="ltr mono">{extension(file.name)}</span>}
-                {extension(file.name) && " · "}
                 <span className="ltr mono">{bytes(file.size)}</span>
                 {" · "}
                 <span className="ltr mono">{count(file.size)}</span> בתים

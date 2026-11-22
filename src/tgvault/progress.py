@@ -81,15 +81,15 @@ class ProgressTracker:
             self.file["chunks_total"] = 0
             self.file["bytes_done"] = 0
         if message_id is not None and name == "download":
-            self.file = {"message_id": message_id, "name": "", "size": 0,
+            self.file = {"message_id": message_id, "size": 0,
                          "bytes_done": 0, "chunks_done": 0, "chunks_total": 0}
             start_id, end_id = self._range or (message_id, message_id)
             self.range_fraction = (message_id - start_id) / max(end_id - start_id + 1, 1)
         self._publish()
 
-    def file_info(self, name: str, size: int) -> None:
+    def file_info(self, size: int) -> None:
         if self.file is not None:
-            self.file["name"], self.file["size"] = name, size
+            self.file["size"] = size
         self._publish()
 
     def chunk(self, chunks_done: int, chunks_total: int, bytes_done: int) -> None:
@@ -123,8 +123,8 @@ class ProgressTracker:
         parts = [KIND_LABELS.get(self.kind, self.kind)]
         if step_label:
             parts.append(step_label)
-        if file and file["name"]:
-            parts.append(f'"{file["name"]}" ({_format_bytes(file["size"])})')
+        if file and file["size"]:
+            parts.append(f'({_format_bytes(file["size"])})')
             if file["chunks_total"]:
                 parts.append(f'חלקים {file["chunks_done"]}/{file["chunks_total"]}, '
                              f'{_format_bytes(file["bytes_done"])} מתוך {_format_bytes(file["size"])}')

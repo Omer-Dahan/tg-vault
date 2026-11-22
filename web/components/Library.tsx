@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { type ApiConfig, type ArchivedFile, getFiles, getPlayAddress, thumbnailUrl } from "@/lib/api";
-import { KIND_LABEL, type MediaKind, bytes, clock, count, dateTime, extension, mediaKind, monthKey, monthLabel } from "@/lib/format";
+import { KIND_LABEL, type MediaKind, bytes, clock, count, dateTime, mediaKind, monthKey, monthLabel } from "@/lib/format";
 
 const PAGE = 60;
 type Filter = "all" | "image" | "video" | "other";
@@ -24,7 +24,6 @@ function matches(filter: Filter, kind: MediaKind): boolean {
 function Thumb({ config, file }: { config: ApiConfig; file: ArchivedFile }) {
   const [failed, setFailed] = useState(false);
   const url = thumbnailUrl(config, file);
-  const ext = extension(file.name);
   return (
     <div className="media-black relative aspect-[4/3] w-full overflow-hidden">
       {url && !failed ? (
@@ -35,7 +34,6 @@ function Thumb({ config, file }: { config: ApiConfig; file: ArchivedFile }) {
           אין תמונה ממוזערת
         </div>
       )}
-      {ext && <span className="tag ltr">{ext}</span>}
     </div>
   );
 }
@@ -100,7 +98,7 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
             onContextMenu={(e) => e.preventDefault()} onError={(e) => renew(e.currentTarget.currentTime)} />
         ) : kind === "image" ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img key={file.id} src={src} alt={file.name} draggable={false} className="h-full w-full object-contain"
+          <img key={file.id} src={src} alt="" draggable={false} className="h-full w-full object-contain"
             onContextMenu={(e) => e.preventDefault()} onError={() => renew(0)} />
         ) : (
           <audio key={file.id} src={src} controls controlsList="nodownload" preload="metadata" className="w-[90%]"
@@ -109,7 +107,7 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
       </div>
       <div className="flex flex-col gap-[var(--s-3)] p-[var(--s-4)] sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 flex-col gap-[var(--s-1)]">
-          <span className="ltr mono truncate text-start text-[length:var(--t-lg)]" title={file.name}>{file.name}</span>
+          <span className="ltr mono truncate text-start text-[length:var(--t-lg)]" >{file.name}</span>
           <span className="note">
             {KIND_LABEL[kind]} · <span className="ltr mono">{bytes(file.size)}</span> · {file.original_date !== null
               ? <>נשלח <span className="ltr mono">{dateTime(file.original_date)}</span> · אורכב <span className="ltr mono">{dateTime(file.archived_at)}</span></>
@@ -252,7 +250,7 @@ export default function Library({ config, filesDone }: { config: ApiConfig; file
                     >
                       <Thumb config={config} file={file} />
                       <span className="flex min-w-0 flex-col gap-[var(--s-0)] p-[var(--s-2)]">
-                        <span className="ltr mono truncate text-start text-[length:var(--t-sm)]" title={file.name}>{file.name}</span>
+                        <span className="ltr mono truncate text-start text-[length:var(--t-sm)]" >{file.name}</span>
                         <span className="flex items-baseline justify-between gap-[var(--s-2)] text-[length:var(--t-xs)] text-[var(--ink-2)]">
                           <span>{KIND_LABEL[kind]}</span>
                           <span className="ltr mono">{bytes(file.size)}</span>

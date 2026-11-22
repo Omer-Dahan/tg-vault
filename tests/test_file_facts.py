@@ -116,7 +116,8 @@ async def test_rows_from_before_the_facts_existed_migrate_and_fall_back(tmp_path
     async with client(conn, tmp_path) as http:
         files = (await http.get("/api/files", headers=HEADERS)).json()["files"]
     video, document = files
-    assert (video["kind"], document["kind"]) == ("video", "document")
+    assert (video["kind"], document["kind"]) == ("document", "document")
+    assert sorted((video["name"], document["name"])) == ["1", "2"]  # source names are replaced by numbers
     for old in files:
         assert (old["original_date"], old["duration"], old["width"], old["height"]) == (None, None, None, None)
     assert video["archived_at"] == 500 and video["source_chat"] == -100 and video["source_msg_id"] == 4

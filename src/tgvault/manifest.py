@@ -39,7 +39,7 @@ def build_manifest(conn: sqlite3.Connection, *, kdf_salt: bytes, kdf_t: int, kdf
                     kdf_p: int, chunk_size: int, frame_size: int, target_channel: int) -> dict:
     """Build the manifest dict from the index DB's current `files`/`chunks` rows.
 
-    File order is `(created_at, id)`, so the same DB state always builds the
+    File order is the file number, so the same DB state always builds the
     same manifest — required for the written-every-50-files mirror to be
     byte-stable rather than reordering files on every write.
     """
@@ -66,7 +66,7 @@ def build_manifest(conn: sqlite3.Connection, *, kdf_salt: bytes, kdf_t: int, kdf
         manifest["kdf"]["wrapped"] = wrapped
 
     files = conn.execute(
-        "SELECT * FROM files ORDER BY created_at, id"
+        "SELECT * FROM files ORDER BY CAST(name AS INTEGER)"
     ).fetchall()
     for file_row in files:
         chunk_rows = conn.execute(
