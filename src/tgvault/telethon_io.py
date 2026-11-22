@@ -594,8 +594,13 @@ class TelethonTransport:
                                           label=f"message_id={message_id}")
                     return
                 started = time.monotonic()
-                if await self._client.download_media(message, file=str(path)) is None:
+                # Telethon appends the media's extension to a name that has none and
+                # returns where it really wrote; move that file onto the scratch path.
+                written_to = await self._client.download_media(message, file=str(path))
+                if written_to is None:
                     raise RuntimeError(f"message {message_id} has no downloadable media")
+                if isinstance(written_to, (str, os.PathLike)) and Path(written_to) != path:
+                    os.replace(written_to, path)
                 elapsed = max(time.monotonic() - started, 1e-6)
                 written = path.stat().st_size if path.exists() else 0
                 ops_logger.info("download message_id=%s strategy=plain bytes=%d seconds=%.2f bytes_per_second=%d",
