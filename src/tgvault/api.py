@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import accounts as accounts_mod
 from . import archive as archive_mod
+from . import demo as demo_mod
 from . import login as login_mod
 
 
@@ -313,9 +314,23 @@ def create_app(
         except login_mod.LoginError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.post("/api/demo")
+    async def run_demo(body: dict[str, Any], _: None = Depends(check_token),
+                        __: None = Depends(require_approve)) -> dict[str, Any]:
+        if transport_factory is None or master_key is None:
+            raise HTTPException(503, "job runner has no transport configured")
+        transport = transport_factory()
+        return await demo_mod.run_demo(
+            conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
+            master_key=master_key, min_id=body["min_id"], max_id=body["max_id"],
+            sender_id=body.get("sender_id"),
+        )
+
     @app.post("/api/job/start")
     async def job_start(body: dict[str, Any], _: None = Depends(check_token),
                          __: None = Depends(require_approve)) -> dict[str, Any]:
+        if not demo_mod.is_demo_passed(conn, body["source_chat"]):
+            raise HTTPException(409, "demo has not passed for this chat; run the 3-file demo first")
         return manager.start(
             source_chat=body["source_chat"], target_channel=body["target_channel"],
             min_id=body["min_id"], max_id=body["max_id"], sender_id=body.get("sender_id"),
