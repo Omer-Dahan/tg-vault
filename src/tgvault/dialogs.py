@@ -111,7 +111,7 @@ class DialogsCache:
                 await self.refresh()
             except SessionBusy as exc:
                 logger.warning("%s", exc)
-            except (SessionExpired, Blocked):
+            except (SessionExpired, Blocked, TimeoutError):
                 pass
 
         startup = asyncio.create_task(initial_refresh())
@@ -186,7 +186,7 @@ class DialogsCache:
             if report_expired:
                 raise
             logger.warning("%s", exc)
-        except (SessionExpired, Blocked):
+        except (SessionExpired, Blocked, TimeoutError):
             if report_expired:
                 raise
 
@@ -200,7 +200,7 @@ class DialogsCache:
             with self._lock:
                 self._dialogs = dialogs
             self._save_snapshot(dialogs)
-        except (SessionBusy, SessionExpired, Blocked):
+        except (SessionBusy, SessionExpired, Blocked, TimeoutError):
             raise
         except Exception:  # noqa: BLE001 - keep serving the last good snapshot
             pass

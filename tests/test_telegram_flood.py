@@ -1,3 +1,4 @@
+import asyncio
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -200,3 +201,36 @@ async def test_exported_sender_paces_authorization_import(sleep, monkeypatch):
     assert isinstance(primary.requests[0], functions.auth.ExportAuthorizationRequest)
     assert isinstance(exported.requests[0].query.query, functions.auth.ImportAuthorizationRequest)
     assert [call.args for call in sleep.await_args_list] == [(4,), (4,), (4,)]
+
+
+
+async def test_ignored_ping_is_sent_and_unanswered_reply_is_cancelled(monkeypatch):
+    monkeypatch.setattr(telethon_io, "RPC_TIMEOUT_SECONDS", 0.02)
+    pending = asyncio.get_running_loop().create_future()
+    sent = asyncio.Event()
+
+    def send(request, *, ordered=False):
+        sent.set()
+        return pending
+
+    policy = limits.FloodPolicy(limits.Settings(delay_min_s=0, delay_max_s=0))
+    sender = telethon_io._PacedSender(send, policy)
+    ping = sender.send(functions.PingRequest(1))
+
+    # Telethon keepalive calls send without awaiting the return value.
+    await asyncio.wait_for(sent.wait(), 1)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(ping), 1)
+    assert pending.cancelled()
+
+
+async def test_session_pool_rejects_another_loop_before_waiting_for_its_lock(tmp_path):
+    pool = telethon_io.SavedSessionPool()
+    await pool.close()  # Bind the pool to this loop.
+
+    def connect_from_thread():
+        with pytest.raises(RuntimeError, match="לולאת אירועים אחרת"):
+            asyncio.run(pool.connect(tmp_path / "account.session", None))
+
+    async with pool._lock:
+        await asyncio.wait_for(asyncio.to_thread(connect_from_thread), 1)

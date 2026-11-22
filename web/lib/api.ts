@@ -114,8 +114,8 @@ async function request<T>(
     },
   });
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`${res.status} ${detail}`);
+    const error = await res.json().catch(() => null);
+    throw new Error(typeof error?.detail === "string" ? error.detail : "השרת לא הצליח להשלים את הפעולה.");
   }
   return res.json() as Promise<T>;
 }
@@ -237,9 +237,11 @@ export interface DemoResponse {
 export function runDemo(
   config: ApiConfig,
   body: DemoRequest,
+  signal: AbortSignal,
 ): Promise<DemoResponse> {
   return request<DemoResponse>(config, "/api/demo", {
     method: "POST",
+    signal,
     body: JSON.stringify(body),
   });
 }

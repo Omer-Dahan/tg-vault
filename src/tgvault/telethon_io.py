@@ -37,6 +37,15 @@ from .message_range import MAX_MESSAGE_ID
 
 
 _FLOOD_ERRORS = (FloodError, PeerFloodError)
+RPC_TIMEOUT_SECONDS = 15
+CONNECT_TIMEOUT_SECONDS = 25
+DISCONNECT_TIMEOUT_SECONDS = 3
+
+
+def _observe_reply(reply: asyncio.Task) -> None:
+    # Telethon ignores keepalive replies and can stop awaiting a failed batch.
+    if not reply.cancelled():
+        reply.exception()
 
 
 class _PacedSender:
@@ -48,23 +57,35 @@ class _PacedSender:
 
     def send(self, request, *, ordered=False):
         async def submit():
-            await self._policy.pace()
+            settings = self._policy.settings
+            pacing_budget = settings.flood_wait_max_s + settings.delay_max_s + RPC_TIMEOUT_SECONDS
+            async with asyncio.timeout(pacing_budget):
+                await self._policy.pace()
             return self._send(request, ordered=ordered)
+
+        async def receive(reply):
+            async with asyncio.timeout(RPC_TIMEOUT_SECONDS):
+                return await reply
+
+        def schedule(result):
+            task = asyncio.create_task(result)
+            task.add_done_callback(_observe_reply)
+            return task
 
         if not utils.is_list_like(request):
             async def result():
                 reply = await submit()
-                return await reply
+                return await receive(reply)
 
-            return result()
+            return schedule(result())
 
-        submitted = asyncio.ensure_future(submit())
+        submitted = schedule(submit())
 
         async def result_at(index):
             replies = await submitted
-            return await replies[index]
+            return await receive(replies[index])
 
-        return [asyncio.ensure_future(result_at(index)) for index in range(len(request))]
+        return [schedule(result_at(index)) for index in range(len(request))]
 
 
 class TelegramClient(BaseTelegramClient):
@@ -97,7 +118,7 @@ class TelegramClient(BaseTelegramClient):
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
         # Retry the same RPC, preserving upload IDs, pagination and download offsets.
         call = super()._call
-        if sender is not self._sender:
+        if not isinstance(getattr(sender.send, "__self__", None), _PacedSender):
             sender = _PacedSender(sender.send, self.flood_policy)
         return await self._with_flood_policy(
             lambda: call(sender, request, ordered=ordered, flood_sleep_threshold=0)
@@ -109,33 +130,43 @@ class TelegramClient(BaseTelegramClient):
 
         async def negotiate():
             try:
-                return await connect()
+                async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+                    return await connect()
             except (*_FLOOD_ERRORS, Blocked):
                 with suppress(Exception):
-                    await self.disconnect()
+                    await _disconnect(self)
                 raise
 
         return await self._with_flood_policy(negotiate)
+
+    async def _disconnect_coro(self):
+        # Telethon shields this coroutine inside disconnect(). Time out the
+        # cleanup itself before releasing the session lease.
+        async with asyncio.timeout(DISCONNECT_TIMEOUT_SECONDS):
+            await super()._disconnect_coro()
 
     async def _create_exported_sender(self, dc_id):
         # Telethon sends ImportAuthorization directly on a newly connected DC.
         # Keep a failed import from leaking the new sender before a retry.
         dc = await self._get_dc(dc_id)
         sender = MTProtoSender(None, loggers=self._log)
-        await sender.connect(self._connection(
-            dc.ip_address, dc.port, dc.id, loggers=self._log,
-            proxy=self._proxy, local_addr=self._local_addr,
-        ))
         try:
+            async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+                await sender.connect(self._connection(
+                    dc.ip_address, dc.port, dc.id, loggers=self._log,
+                    proxy=self._proxy, local_addr=self._local_addr,
+                ))
             auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
             # Simultaneous downloads can import authorization on different DCs.
             init_request = copy(self._init_request)
             init_request.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
             request = functions.InvokeWithLayerRequest(LAYER, init_request)
-            paced = _PacedSender(sender.send, self.flood_policy)
-            await self._with_flood_policy(lambda: paced.send(request))
+            sender.send = _PacedSender(sender.send, self.flood_policy).send
+            await self._with_flood_policy(lambda: sender.send(request))
         except BaseException:
-            await sender.disconnect()
+            with suppress(Exception):
+                async with asyncio.timeout(DISCONNECT_TIMEOUT_SECONDS):
+                    await sender.disconnect()
             raise
         return sender
 
@@ -188,7 +219,7 @@ class TelethonLoginClient:
         return self._client.session.save()
 
     async def disconnect(self) -> None:
-        await self._client.disconnect()
+        await _disconnect(self._client)
 
 
 async def _disconnect(client: TelegramClient) -> None:
@@ -245,7 +276,8 @@ class SavedSessionClient:
             async with self.guard():
                 await self.client.connect()
         except BaseException:
-            await self.disconnect()
+            with suppress(Exception):
+                await self.disconnect()
             raise
 
     async def disconnect(self) -> None:
@@ -278,8 +310,17 @@ class SavedSessionPool:
     def __init__(self) -> None:
         self._clients: dict[Path, SavedSessionClient] = {}
         self._lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _check_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+        elif self._loop is not loop:
+            raise RuntimeError("חיבור הטלגרם שייך ללולאת אירועים אחרת. יש להפעיל מחדש את השרת.")
 
     async def connect(self, path: Path, settings: Settings | None) -> tuple[SavedSessionClient, float]:
+        self._check_loop()
         path = path.resolve()
         async with self._lock:
             saved = self._clients.get(path)
@@ -309,6 +350,7 @@ class SavedSessionPool:
             return saved, 0.0
 
     async def discard_expired(self, saved: SavedSessionClient) -> None:
+        self._check_loop()
         if not saved.expired:
             return
         async with self._lock:
@@ -317,6 +359,7 @@ class SavedSessionPool:
                 del self._clients[saved._path]
 
     async def close(self) -> None:
+        self._check_loop()
         async with self._lock, AsyncExitStack() as cleanup:
             for saved in self._clients.values():
                 cleanup.push_async_callback(saved.disconnect)
@@ -397,7 +440,8 @@ class TelethonTransport:
             try:
                 await self._client.connect()
             except BaseException:
-                await _disconnect(self._client)
+                with suppress(Exception):
+                    await _disconnect(self._client)
                 raise
         self._connected = True
 

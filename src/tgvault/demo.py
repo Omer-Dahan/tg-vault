@@ -11,6 +11,7 @@ whose demo hasn't passed yet.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import tempfile
 import time
@@ -72,6 +73,24 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
     limits_mod.check_window(conn, settings)
     archive_mod._ensure_schema(conn)
     job_id = archive_mod.create_job(conn, source_chat=source_chat, target_channel=target_channel)
+    try:
+        return await _run_files(
+            conn, transport, job_id=job_id, source_chat=source_chat, target_channel=target_channel,
+            master_key=master_key, min_id=min_id, max_id=max_id, sender_id=sender_id,
+            verify_transport_factory=verify_transport_factory, settings=settings,
+        )
+    except asyncio.CancelledError:
+        archive_mod._set_job_status(conn, job_id, "interrupted")
+        raise
+    except Exception:
+        archive_mod._set_job_status(conn, job_id, "error")
+        raise
+
+
+async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_channel: int,
+                     master_key: bytes, min_id: int, max_id: int, sender_id: int | None,
+                     verify_transport_factory: Callable[[], Any] | None,
+                     settings: limits_mod.Settings) -> dict[str, Any]:
     download_storage = getattr(transport, "download_storage_media", None)
     verify_transport = transport
     if download_storage is None and verify_transport_factory is not None:
@@ -114,7 +133,7 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
                     {"message_id": chunk["message_id"], "hash": chunk["chunk_hash"]},
                     download=download_storage,
                 )
-            except (SessionBusy, SessionExpired, limits_mod.Blocked):
+            except (SessionBusy, SessionExpired, limits_mod.Blocked, TimeoutError):
                 raise
             except Exception as exc:
                 raise DemoVerifyError(row["name"], exc) from exc

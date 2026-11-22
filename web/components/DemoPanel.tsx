@@ -29,6 +29,9 @@ export default function DemoPanel({
   async function handleRunDemo() {
     setBusy(true);
     setError(null);
+    setResult(null);
+    const controller = new AbortController();
+    const deadline = window.setTimeout(() => controller.abort(), 55_000);
     try {
       const res = await runDemo(config, {
         source_chat: Number(sourceChat),
@@ -36,12 +39,21 @@ export default function DemoPanel({
         min_id: Number(minId),
         max_id: Number(maxId),
         ...(senderId ? { sender_id: Number(senderId) } : {}),
-      });
+      }, controller.signal);
       setResult(res);
       onResult?.(res.passed, sourceChat);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (controller.signal.aborted) {
+        setError("לא התקבלה תשובה מהשרת בזמן. אפשר לנסות שוב.");
+      } else if (err instanceof SyntaxError) {
+        setError("התקבלה תשובה לא תקינה מהשרת. אפשר לנסות שוב.");
+      } else if (err instanceof Error && !(err instanceof TypeError)) {
+        setError(err.message);
+      } else {
+        setError("החיבור לשרת נכשל. אפשר לנסות שוב.");
+      }
     } finally {
+      window.clearTimeout(deadline);
       setBusy(false);
     }
   }
@@ -60,8 +72,14 @@ export default function DemoPanel({
         onClick={handleRunDemo}
         className="rounded-md border border-[var(--accent)] bg-[var(--accent)] min-h-11 px-4 py-2 text-base font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
-        הפעל דמו (3 קבצים)
+        {busy ? "הדמו מתבצע…" : "הפעל דמו (3 קבצים)"}
       </button>
+
+      {busy && (
+        <p role="status" className="text-sm text-[var(--text)]">
+          השרת מחפש קבצים, מגבה אותם ומאמת את הגיבוי.
+        </p>
+      )}
 
       {result && (
         <div className="flex flex-col gap-1.5">
@@ -82,7 +100,11 @@ export default function DemoPanel({
             </div>
           ))}
           <p className={demoPassed ? "text-sm text-[var(--accent)]" : "text-sm text-[var(--danger)]"}>
-            {demoPassed ? "הדמו עבר בהצלחה" : "הדמו לא עבר"}
+            {demoPassed
+              ? "הדמו עבר בהצלחה"
+              : result.files.length < 3
+                ? "נמצאו פחות משלושה קבצים מתאימים. יש לבדוק את טווח ההודעות ואת השולח."
+                : "אימות הגיבוי נכשל. יש לנסות שוב."}
           </p>
         </div>
       )}
@@ -95,7 +117,7 @@ export default function DemoPanel({
         המשך לריצה מלאה
       </button>
 
-      {error && <p className="text-sm text-[var(--danger)]">{error}</p>}
+      {error && <p role="alert" className="text-sm text-[var(--danger)]">{error}</p>}
     </section>
   );
 }

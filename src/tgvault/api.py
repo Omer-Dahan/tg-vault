@@ -48,6 +48,9 @@ from .manifest import ManifestPublisher
 from .message_range import validate_scan_range
 
 logger = logging.getLogger(__name__)
+DEMO_TIMEOUT_SECONDS = 45
+DEMO_CLEANUP_TIMEOUT_SECONDS = 4
+TELEGRAM_TIMEOUT_MESSAGE = "טלגרם לא השלימה את הפעולה בזמן. יש לנסות שוב."
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
 NO_SESSION_MESSAGE = "אין חיבור פעיל לטלגרם. יש להתחבר לטלגרם דרך אשף ההתחברות."
 
@@ -292,6 +295,8 @@ class JobManager:
             status, reason = "session_expired", str(exc)
         except limits_mod.Blocked as exc:
             status, reason = "blocked", str(exc)
+        except TimeoutError:
+            status, reason = "error", TELEGRAM_TIMEOUT_MESSAGE
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             status, reason = "error", str(exc)
         finally:
@@ -398,6 +403,13 @@ def create_app(
     """
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # Legacy demos have neither an API scan plan nor archive ranges.
+        with conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'interrupted' WHERE status = 'running' "
+                "AND NOT EXISTS (SELECT 1 FROM api_jobs WHERE job_id = jobs.id) "
+                "AND NOT EXISTS (SELECT 1 FROM job_ranges WHERE job_id = jobs.id)"
+            )
         async with AsyncExitStack() as resources:
             if telegram_lifespan is not None:
                 await resources.enter_async_context(telegram_lifespan())
@@ -433,6 +445,10 @@ def create_app(
     async def unexpected_failure(request: Request, exc: Exception) -> JSONResponse:
         logger.error("Unhandled error serving %s %s", request.method, request.url.path, exc_info=exc)
         return JSONResponse(status_code=500, content={"detail": "אירעה שגיאה פנימית בשרת. יש לנסות שוב."})
+
+    @app.exception_handler(TimeoutError)
+    async def telegram_timeout(_request: Request, _exc: TimeoutError) -> JSONResponse:
+        return JSONResponse(status_code=504, content={"detail": TELEGRAM_TIMEOUT_MESSAGE})
 
     @app.exception_handler(login_mod.SessionExpired)
     async def session_expired(_request, exc: login_mod.SessionExpired) -> JSONResponse:
@@ -711,22 +727,31 @@ def create_app(
         if transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
         transport = transport_factory(chat=body.source_chat)
+
+        async def disconnect(transport) -> None:
+            try:
+                async with asyncio.timeout(DEMO_CLEANUP_TIMEOUT_SECONDS):
+                    await store_mod.disconnect_transport(transport)
+            except TimeoutError:
+                logger.warning("Timed out closing a demo transport")
+
         try:
             async with AsyncExitStack() as cleanup:
-                cleanup.push_async_callback(store_mod.disconnect_transport, transport)
+                cleanup.push_async_callback(disconnect, transport)
 
                 def verification_transport():
                     verifier = transport_factory()
                     if verifier is not transport:
-                        cleanup.push_async_callback(store_mod.disconnect_transport, verifier)
+                        cleanup.push_async_callback(disconnect, verifier)
                     return verifier
 
-                return await demo_mod.run_demo(
-                    conn, transport, source_chat=body.source_chat, target_channel=body.target_channel,
-                    master_key=app.state.master_key, min_id=min_id, max_id=max_id,
-                    sender_id=body.sender_id,
-                    verify_transport_factory=verification_transport,
-                )
+                async with asyncio.timeout(DEMO_TIMEOUT_SECONDS):
+                    return await demo_mod.run_demo(
+                        conn, transport, source_chat=body.source_chat, target_channel=body.target_channel,
+                        master_key=app.state.master_key, min_id=min_id, max_id=max_id,
+                        sender_id=body.sender_id,
+                        verify_transport_factory=verification_transport,
+                    )
         except ValueError as exc:
             if _is_entity_not_found(exc):
                 raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc

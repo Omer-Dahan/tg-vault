@@ -1,9 +1,10 @@
+import asyncio
 import os
 
 import httpx
 import pytest
 
-from tgvault import chunker, limits, store
+from tgvault import api, archive, chunker, limits, store
 from tgvault.api import create_app
 
 TOKEN = "s3cr3t"
@@ -167,3 +168,49 @@ async def test_full_job_refused_until_demo_passes_then_allowed(conn, client_fact
         )
         assert resp.status_code == 200
         assert resp.json()["job"]["status"] == "running"
+
+
+
+async def test_demo_times_out_and_marks_the_job_interrupted(conn, client_factory, monkeypatch):
+    monkeypatch.setattr(api, "DEMO_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(api, "DEMO_CLEANUP_TIMEOUT_SECONDS", 0.02)
+    cancelled = asyncio.Event()
+
+    class StalledTransport(FakeTransport):
+        async def iter_messages(self, *args, **kwargs):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+            yield
+
+        async def disconnect(self):
+            await asyncio.Future()
+
+    app = make_app(conn, transport=StalledTransport([]))
+    async with client_factory(app) as client:
+        async with asyncio.timeout(1):
+            resp = await client.post(
+                "/api/demo",
+                headers=auth_headers(),
+                json={
+                    "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+                    "min_id": 1, "max_id": 100000, "sender_id": 7329344302,
+                },
+            )
+
+    assert cancelled.is_set()
+    assert resp.status_code == 504
+    assert resp.json() == {"detail": api.TELEGRAM_TIMEOUT_MESSAGE}
+    assert conn.execute("SELECT status FROM jobs").fetchone()["status"] == "interrupted"
+
+
+async def test_startup_marks_stale_demos_interrupted(conn):
+    stale = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+    cli_job = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+    archive.ensure_ranges(conn, cli_job, min_id=1, max_id=3)
+    app = make_app(conn)
+
+    async with app.router.lifespan_context(app):
+        rows = dict(conn.execute("SELECT id, status FROM jobs").fetchall())
+        assert rows == {stale: "interrupted", cli_job: "running"}
