@@ -54,10 +54,7 @@ class FakeTransport:
 
 @pytest.fixture()
 def conn(tmp_path, monkeypatch):
-    from tgvault import login as login_mod
-
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
-    monkeypatch.setattr(login_mod, "SESSIONS_DIR", tmp_path / "sessions")
     return store.connect(tmp_path / "index.db")
 
 

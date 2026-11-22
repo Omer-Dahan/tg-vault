@@ -1,4 +1,7 @@
 import time
+from threading import Event
+
+import pytest
 
 from tgvault.dialogs import DialogsCache
 
@@ -22,20 +25,16 @@ class FakeMe:
 
 
 class FakeDialogsClient:
-    def __init__(self, *, me_id, dialogs, on_connect=None):
+    def __init__(self, *, me_id, dialogs, finished):
         self.me_id = me_id
         self.dialogs = dialogs
-        self.connected = False
-        self.disconnected = False
-        self._on_connect = on_connect
+        self.finished = finished
 
     async def connect(self):
-        if self._on_connect is not None:
-            self._on_connect()
-        self.connected = True
+        pass
 
     async def disconnect(self):
-        self.disconnected = True
+        self.finished.set()
 
     async def get_me(self):
         return FakeMe(self.me_id)
@@ -45,32 +44,38 @@ class FakeDialogsClient:
             yield dialog
 
 
-def _counting_factory(dialogs, *, me_id=1, fail=False):
+@pytest.fixture
+def started_cache(tmp_path):
     calls = {"count": 0}
+    finished = Event()
+    dialogs = [FakeDialog(1, "Saved Messages", FakeEntity(1))]
 
     def factory():
         calls["count"] += 1
-        if fail:
-            raise RuntimeError("boom")
-        return FakeDialogsClient(me_id=me_id, dialogs=dialogs)
+        return FakeDialogsClient(me_id=1, dialogs=dialogs, finished=finished)
 
-    return factory, calls
-
-
-def _wait_for(predicate, timeout=2.0):
-    deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    return predicate()
-
-
-def test_start_fetches_once_and_never_again_by_default(tmp_path):
-    factory, calls = _counting_factory([FakeDialog(1, "Saved Messages", FakeEntity(1))])
     cache = DialogsCache(factory, storage_path=tmp_path / "dialogs.json")
-
     cache.start()
-    assert _wait_for(lambda: calls["count"] == 1)
+    try:
+        # Disconnect runs after the snapshot has finished writing.
+        assert finished.wait(timeout=2)
+        yield cache, calls
+    finally:
+        cache.stop()
 
+
+def test_default_cache_uses_the_test_home(tmp_path):
+    snapshot = tmp_path / "home" / ".tgvault" / "dialogs.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text('[{"id": 42, "title": "Test snapshot"}]')
+
+    cache = DialogsCache(lambda: None)
+
+    assert cache.provider() == [{"id": 42, "title": "Test snapshot"}]
+
+
+def test_start_fetches_once_and_never_again_by_default(started_cache):
+    cache, calls = started_cache
     time.sleep(0.2)
     assert calls["count"] == 1
     assert cache.provider() == [
@@ -79,12 +84,8 @@ def test_start_fetches_once_and_never_again_by_default(tmp_path):
     ]
 
 
-def test_refresh_now_adds_exactly_one_fetch(tmp_path):
-    factory, calls = _counting_factory([FakeDialog(1, "Saved Messages", FakeEntity(1))])
-    cache = DialogsCache(factory, storage_path=tmp_path / "dialogs.json")
-    cache.start()
-    assert _wait_for(lambda: calls["count"] == 1)
-
+def test_refresh_now_adds_exactly_one_fetch(started_cache):
+    cache, calls = started_cache
     future = cache.refresh_now()
     assert future is not None
     future.result(timeout=2)
@@ -92,25 +93,16 @@ def test_refresh_now_adds_exactly_one_fetch(tmp_path):
     assert calls["count"] == 2
 
 
-def test_provider_does_not_trigger_a_fetch(tmp_path):
-    factory, calls = _counting_factory([FakeDialog(1, "Saved Messages", FakeEntity(1))])
-    cache = DialogsCache(factory, storage_path=tmp_path / "dialogs.json")
-    cache.start()
-    assert _wait_for(lambda: calls["count"] == 1)
-
+def test_provider_does_not_trigger_a_fetch(started_cache):
+    cache, calls = started_cache
     cache.provider()
     cache.provider()
 
     assert calls["count"] == 1
 
 
-def test_new_instance_reads_persisted_snapshot_without_a_call(tmp_path):
+def test_new_instance_reads_persisted_snapshot_without_a_call(tmp_path, started_cache):
     storage_path = tmp_path / "dialogs.json"
-    factory, calls = _counting_factory([FakeDialog(1, "Saved Messages", FakeEntity(1))])
-    first = DialogsCache(factory, storage_path=storage_path)
-    first.start()
-    assert _wait_for(lambda: calls["count"] == 1)
-    assert _wait_for(lambda: storage_path.exists())
 
     def never_called():
         raise AssertionError("should not be called")
@@ -122,12 +114,8 @@ def test_new_instance_reads_persisted_snapshot_without_a_call(tmp_path):
     ]
 
 
-def test_failing_fetch_keeps_previous_snapshot(tmp_path):
-    storage_path = tmp_path / "dialogs.json"
-    factory, calls = _counting_factory([FakeDialog(1, "Saved Messages", FakeEntity(1))])
-    cache = DialogsCache(factory, storage_path=storage_path)
-    cache.start()
-    assert _wait_for(lambda: calls["count"] == 1)
+def test_failing_fetch_keeps_previous_snapshot(started_cache):
+    cache, calls = started_cache
     snapshot = cache.provider()
 
     def failing_factory():

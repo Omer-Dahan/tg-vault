@@ -18,12 +18,6 @@ from test_unlock_api import FakeMessage, FakeTransport
 from tgvault import api, chunker, cli, dialogs, limits, login, store, telethon_io
 
 
-@pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
-    for key in ("TGVAULT_SESSION", "TGVAULT_PASSPHRASE_ENV", "TGVAULT_TOKEN"):
-        monkeypatch.delenv(key, raising=False)
-
-
 def test_load_env_file_sets_unset_vars_but_not_already_set_ones(tmp_path, monkeypatch):
     env_path = tmp_path / "telegram.env"
     env_path.write_text("TGVAULT_SESSION=alice\nTGVAULT_TOKEN=filetoken\n# a comment\n")
@@ -33,6 +27,14 @@ def test_load_env_file_sets_unset_vars_but_not_already_set_ones(tmp_path, monkey
 
     assert __import__("os").environ["TGVAULT_SESSION"] == "alice"
     assert __import__("os").environ["TGVAULT_TOKEN"] == "shell-wins"
+
+
+def test_default_session_resolution_uses_the_test_home(tmp_path):
+    sessions = tmp_path / "home" / ".tgvault" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "test-session.session").touch()
+
+    assert cli._resolve_session(None) == "test-session"
 
 
 def test_resolve_session_falls_back_to_the_one_saved_session(tmp_path, monkeypatch):

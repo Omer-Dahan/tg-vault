@@ -9,13 +9,9 @@
 No network access: the underlying `TelegramClient` is a stand-in that records
 calls and returns canned messages.
 """
-import os
 import struct
 
 import pytest
-
-os.environ.setdefault("TGVAULT_API_ID", "12345")
-os.environ.setdefault("TGVAULT_API_HASH", "deadbeef")
 
 from tgvault import telethon_io
 

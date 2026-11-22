@@ -20,6 +20,8 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
+# File-descriptor capture opens temp files before the test fixtures run.
+addopts = "--capture=sys"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
