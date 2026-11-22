@@ -1,39 +1,478 @@
 @import "tailwindcss";
 
+/* ---------------------------------------------------------------------------
+   One scale for the whole panel (direction C, "instrument panel").
+   Every margin, gap and font size in the components comes from here.
+   Contrast (WCAG, measured on --panel): ink 15.3:1, ink-2 7.7:1, ink-3 5.6:1,
+   accent-ink on accent 6.8:1, fail 5.8:1.
+   Direction rule: quantities (meters, chunks) fill from the right, where
+   Hebrew reading starts. Time axes (24 h strip, video timeline) run left to
+   right like every clock and player.
+   ------------------------------------------------------------------------- */
 :root {
-  --bg: #11161d;
-  --panel: #161d27;
-  --panel-raised: #1c2531;
-  --border: #263241;
-  --text: #e4ebf1;
-  --text-muted: #8294a6;
-  --accent: #3e9b6f;
-  --accent-hover: #4bb281;
-  --danger: #c1554b;
-  --danger-hover: #d1655b;
-  --warn: #b98b3a;
+  --s-0: 2px;
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 48px;
+  --s-8: 64px;
+  --t-xs: 12px;
+  --t-sm: 14px;
+  --t-md: 16px;
+  --t-lg: 20px;
+  --t-xl: 28px;
+  --t-2xl: 40px;
+  --lh: 1.45;
+  --lh-tight: 1.1;
+  --r-xs: 3px;
+  --r-s: 6px;
+  --r-m: 10px;
+  --r-l: 16px;
+  --key: 48px;
+  --key-m: 56px;
+  --key-l: 72px;
+
+  --page: #0f1216;
+  --canvas: #14181d;
+  --panel: #191e24;
+  --raised: #1f252c;
+  --key-bg: #262d35;
+  --key-hover: #2e363f;
+  --hair: #2c343d;
+  --edge-hi: #38424d;
+  --edge-lo: #0c0f12;
+  --drop: #0a0c0f;
+  --well: #101418;
+  --ink: #f2f5f8;
+  --ink-2: #a7b1bc;
+  --ink-3: #8c97a3;
+  --lamp-off: #333c46;
+  --seg-lit: #c9d2db;
+  --seg-mid: #5b6672;
+  --seg-low: #29313a;
+  --accent: #ff7a1a;
+  --accent-hover: #ff8c3a;
+  --accent-edge: #ffa868;
+  --accent-drop: #8f3e07;
+  --accent-ink: #14181d;
+  --fail: #f07167;
+
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+
+  /* Older screens (login, first run) read these names. */
+  --bg: var(--canvas);
+  --panel-raised: var(--well);
+  --border: var(--hair);
+  --text: var(--ink);
+  --text-muted: var(--ink-2);
+  --danger: var(--fail);
+  --danger-hover: #f4887f;
+  --warn: var(--accent);
+}
+
+/* ---------------------------------------------------------------------------
+   Motion, two uses only:
+   1. the chunk in flight blinks slowly (1.6 s), so "data is moving" reads
+      differently from "stalled";
+   2. keys travel 2 px down on press (80 ms), the physical answer to a click.
+   prefers-reduced-motion removes both.
+   ------------------------------------------------------------------------- */
+@keyframes inflight {
+  50% {
+    opacity: 0.5;
+  }
 }
 
 * {
-  border-color: var(--border);
+  border-color: var(--hair);
 }
 
-html,
-body {
-  background: var(--bg);
-  color: var(--text);
+html {
+  background: var(--page);
 }
 
 body {
-  font-feature-settings: "tnum" 1;
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: var(--t-md);
+  line-height: var(--lh);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 500;
+  line-height: var(--lh-tight);
 }
 
 ::selection {
   background: var(--accent);
-  color: #0b1310;
+  color: var(--accent-ink);
+}
+
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.ltr {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .scrollbar-thin {
   scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
+  scrollbar-color: var(--hair) transparent;
+}
+
+/* ---------- surfaces ---------- */
+.panel {
+  background: var(--panel);
+  border-radius: var(--r-l);
+  border-top: 1px solid var(--edge-hi);
+  border-bottom: 1px solid var(--edge-lo);
+  box-shadow: 0 3px 0 var(--drop);
+  padding: var(--s-4);
+  min-width: 0;
+}
+
+.well {
+  background: var(--well);
+  border-radius: var(--r-m);
+  box-shadow: inset 0 2px 0 var(--edge-lo), inset 0 0 0 1px #0b0e11;
+  border-bottom: 1px solid var(--edge-hi);
+  min-width: 0;
+}
+
+.ph {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-3);
+  margin-bottom: var(--s-3);
+  min-width: 0;
+}
+
+.ph h2 {
+  font-size: var(--t-md);
+  font-weight: 500;
+}
+
+.lbl {
+  font-size: var(--t-sm);
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.note {
+  font-size: var(--t-sm);
+  color: var(--ink-2);
+}
+
+.err {
+  font-size: var(--t-sm);
+  color: var(--fail);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- keys ---------- */
+.key {
+  min-height: var(--key);
+  padding: 0 var(--s-4);
+  border-radius: var(--r-m);
+  background: var(--key-bg);
+  color: var(--ink);
+  font-weight: 500;
+  font-size: var(--t-md);
+  line-height: 1;
+  border: 0;
+  border-top: 1px solid var(--edge-hi);
+  border-bottom: 1px solid var(--edge-lo);
+  box-shadow: 0 3px 0 var(--drop);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-2);
+  cursor: pointer;
+  transition: transform 80ms ease-out, box-shadow 80ms ease-out;
+  text-decoration: none;
+}
+
+.key:hover {
+  background: var(--key-hover);
+  border-top-color: #4a5562;
+}
+
+.key:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 var(--drop);
+}
+
+.key:disabled {
+  background: var(--panel);
+  color: var(--ink-3);
+  border-top-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--hair);
+  cursor: not-allowed;
+  transform: none;
+  background-image: repeating-linear-gradient(135deg, transparent 0 6px, rgba(255, 255, 255, 0.035) 6px 12px);
+}
+
+.key-accent {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-top-color: var(--accent-edge);
+  border-bottom-color: var(--accent-drop);
+  box-shadow: 0 3px 0 var(--accent-drop);
+}
+
+.key-accent:hover {
+  background: var(--accent-hover);
+  border-top-color: #ffc092;
+}
+
+.key-accent:active {
+  box-shadow: 0 1px 0 var(--accent-drop);
+}
+
+.key-l {
+  min-height: var(--key-l);
+  font-size: var(--t-lg);
+  font-weight: 700;
+  border-radius: var(--r-l);
+  padding: 0 var(--s-5);
+}
+
+.key-sm {
+  min-height: 44px;
+  font-size: var(--t-sm);
+  padding: 0 var(--s-3);
+}
+
+.stop-glyph {
+  width: var(--s-4);
+  height: var(--s-4);
+  background: currentColor;
+  border-radius: var(--r-xs);
+  flex: none;
+}
+
+/* segmented toggle */
+.seg {
+  display: flex;
+  gap: var(--s-1);
+  padding: var(--s-1);
+}
+
+.seg button {
+  flex: 1;
+  min-height: var(--key);
+  border: 0;
+  border-radius: var(--r-s);
+  background: var(--key-bg);
+  border-top: 1px solid var(--edge-hi);
+  box-shadow: 0 2px 0 var(--drop);
+  font-weight: 500;
+  font-size: var(--t-sm);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-2);
+  padding: 0 var(--s-3);
+  transition: transform 80ms ease-out;
+  white-space: nowrap;
+}
+
+.seg button:hover {
+  background: var(--key-hover);
+}
+
+.seg button[aria-pressed="true"] {
+  background: var(--well);
+  border-top-color: transparent;
+  box-shadow: inset 0 2px 0 var(--edge-lo);
+}
+
+/* ---------- fields ---------- */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  min-width: 0;
+  font-size: var(--t-sm);
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.input {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--key);
+  padding: 0 var(--s-3);
+  border-radius: var(--r-m);
+  background: var(--well);
+  color: var(--ink);
+  font-size: var(--t-md);
+  font-weight: 400;
+  border: 1px solid var(--hair);
+  box-shadow: inset 0 2px 0 var(--edge-lo);
+}
+
+.input:hover {
+  border-color: var(--edge-hi);
+}
+
+.input:focus {
+  outline: none;
+  border-color: var(--ink-2);
+}
+
+select.input {
+  appearance: none;
+  padding-inline-start: var(--s-3);
+  padding-inline-end: var(--s-6);
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%),
+    linear-gradient(-45deg, transparent 50%, var(--ink-2) 50%);
+  background-position: left 18px center, left 13px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  text-overflow: ellipsis;
+}
+
+/* ---------- lamps ---------- */
+.lamp {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--lamp-off);
+  flex: none;
+}
+
+.lamp[data-on="accent"] {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(255, 122, 26, 0.22);
+}
+
+.lamp[data-on="ink"] {
+  background: var(--seg-lit);
+}
+
+.lamp[data-on="fail"] {
+  background: var(--fail);
+  box-shadow: 0 0 0 3px rgba(240, 113, 103, 0.22);
+}
+
+/* ---------- segmented meters ---------- */
+.meter {
+  display: flex;
+  gap: var(--s-1);
+  padding: var(--s-2);
+}
+
+.meter i {
+  flex: 1;
+  height: 20px;
+  border-radius: var(--r-xs);
+  background: var(--seg-low);
+  min-width: 2px;
+}
+
+.meter i[data-v="lit"] {
+  background: var(--seg-lit);
+}
+
+.meter i[data-v="mid"] {
+  background: var(--seg-mid);
+}
+
+.meter i[data-v="now"] {
+  background: var(--accent);
+  animation: inflight 1.6s ease-in-out infinite;
+}
+
+.bigno {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--t-2xl);
+  line-height: var(--lh-tight);
+  font-weight: 500;
+}
+
+.bigno small {
+  font-size: var(--t-sm);
+  color: var(--ink-2);
+  margin-inline-start: var(--s-2);
+  font-weight: 400;
+}
+
+/* ---------- media ---------- */
+.media-black {
+  background: #000;
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  text-align: start;
+  background: var(--raised);
+  border-radius: var(--r-m);
+  overflow: hidden;
+  border: 0;
+  border-top: 1px solid var(--edge-hi);
+  box-shadow: 0 3px 0 var(--drop);
+  cursor: pointer;
+  min-width: 0;
+  transition: transform 80ms ease-out;
+}
+
+.tile:hover {
+  background: var(--key-hover);
+}
+
+.tile:active {
+  transform: translateY(2px);
+}
+
+.tile[aria-pressed="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tag {
+  position: absolute;
+  bottom: var(--s-2);
+  left: var(--s-2);
+  padding: var(--s-0) var(--s-2);
+  border-radius: var(--r-xs);
+  background: rgba(0, 0, 0, 0.78);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--t-xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meter i[data-v="now"] {
+    animation: none;
+  }
+
+  .key,
+  .tile,
+  .seg button {
+    transition: none;
+  }
+
+  .key:active,
+  .tile:active {
+    transform: none;
+  }
 }

@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
-import { Heebo } from "next/font/google";
+import { Rubik } from "next/font/google";
 import "./globals.css";
 
-const heebo = Heebo({
+// Rubik ships a real Hebrew cut, so Hebrew and Latin share one set of metrics.
+const rubik = Rubik({
   subsets: ["hebrew", "latin"],
-  weight: ["400", "500", "600", "700"],
-  variable: "--font-heebo",
+  weight: ["400", "500", "700"],
+  variable: "--font-rubik",
 });
 
 export const metadata: Metadata = {
@@ -19,8 +20,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="he" dir="rtl" className={heebo.variable}>
-      <body className="font-[family-name:var(--font-heebo)] antialiased">
+    <html lang="he" dir="rtl" className={rubik.variable}>
+      <body className="font-[family-name:var(--font-rubik)] antialiased">
         {children}
       </body>
     </html>

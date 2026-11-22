@@ -1,13 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import {
-  type ApiConfig,
-  type SettingsResponse,
-  getSettings,
-  getUsage,
-  putSettings,
-} from "@/lib/api";
+import { type ApiConfig, type SettingsResponse, putSettings } from "@/lib/api";
 
 const GIB = 1024 ** 3;
 
@@ -26,50 +20,49 @@ function toForm(settings: SettingsResponse) {
 
 type FormState = ReturnType<typeof toForm>;
 
-export default function SettingsPanel({ config }: { config: ApiConfig }) {
-  const [settings, setSettings] = useState<SettingsResponse | null>(null);
+function NumberField({
+  label,
+  value,
+  onChange,
+  min,
+  max,
+  step,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  min: number;
+  max: number;
+  step: number;
+}) {
+  return (
+    <label className="field">
+      {label}
+      <input type="number" className="input mono" dir="ltr" min={min} max={max} step={step} value={value} onChange={(e) => onChange(e.target.value)} />
+    </label>
+  );
+}
+
+export default function SettingsPanel({
+  config,
+  settings,
+  loadError,
+  onSaved,
+}: {
+  config: ApiConfig;
+  settings: SettingsResponse | null;
+  loadError: string | null;
+  onSaved: (settings: SettingsResponse) => void;
+}) {
+  const [open, setOpen] = useState(false);
   const [form, setForm] = useState<FormState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    getSettings(config)
-      .then((result) => {
-        setSettings(result);
-        setForm(toForm(result));
-      })
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-  }, [config]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function refreshUsage() {
-      try {
-        const { usage_today } = await getUsage(config);
-        if (!cancelled) {
-          setSettings((current) => current && { ...current, usage_today });
-        }
-      } catch {
-        // Keep the last successful reading until the next refresh.
-      }
-    }
-
-    const interval = setInterval(refreshUsage, 15000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [config]);
-
-  if (form === null || settings === null) {
-    return (
-      <section className="w-full border-b border-[var(--border)] bg-[var(--panel)] p-4 md:p-6" dir="rtl">
-        <h2 className="text-lg font-semibold text-[var(--text)]">הגדרות</h2>
-      </section>
-    );
-  }
+    if (settings && form === null) setForm(toForm(settings));
+  }, [settings, form]);
 
   function update<K extends keyof FormState>(key: K, value: FormState[K]) {
     setForm((prev) => (prev ? { ...prev, [key]: value } : prev));
@@ -91,7 +84,7 @@ export default function SettingsPanel({ config }: { config: ApiConfig }) {
         window_end: form.window_end,
         flood_wait_max_s: Number(form.flood_wait_max_s),
       });
-      setSettings(result);
+      onSaved(result);
       setForm(toForm(result));
       setSaved(true);
     } catch (err) {
@@ -101,135 +94,74 @@ export default function SettingsPanel({ config }: { config: ApiConfig }) {
     }
   }
 
-  const usedGb = Math.round((settings.usage_today.bytes / GIB) * 100) / 100;
-  const quotaGb = Math.round((settings.bytes_per_day / GIB) * 100) / 100;
-
   return (
-    <section className="flex w-full flex-col gap-4 border-b border-[var(--border)] bg-[var(--panel)] p-4 md:p-6" dir="rtl">
-      <h2 className="text-lg font-semibold text-[var(--text)]">הגדרות</h2>
-
-      <p className="text-sm text-[var(--text-muted)]">
-        היום: {usedGb} GB, {settings.usage_today.messages} הודעות מתוך {quotaGb} GB /{" "}
-        {settings.messages_per_day} הודעות
-      </p>
-
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
-          השהיה מזערית (שניות)
-          <input
-            type="number"
-            min={0.5}
-            max={120}
-            step={0.5}
-            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-            value={form.delay_min_s}
-            onChange={(e) => update("delay_min_s", e.target.value)}
-            dir="ltr"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
-          השהיה מרבית (שניות)
-          <input
-            type="number"
-            min={0.5}
-            max={120}
-            step={0.5}
-            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-            value={form.delay_max_s}
-            onChange={(e) => update("delay_max_s", e.target.value)}
-            dir="ltr"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
-          מכסת נתונים יומית (GiB)
-          <input
-            type="number"
-            min={1}
-            max={200}
-            step={1}
-            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-            value={form.bytes_per_day_gib}
-            onChange={(e) => update("bytes_per_day_gib", e.target.value)}
-            dir="ltr"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
-          מכסת הודעות יומית
-          <input
-            type="number"
-            min={50}
-            max={20000}
-            step={1}
-            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-            value={form.messages_per_day}
-            onChange={(e) => update("messages_per_day", e.target.value)}
-            dir="ltr"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
-          זמן המתנה מרבי לפלוד (שניות)
-          <input
-            type="number"
-            min={10}
-            max={3600}
-            step={1}
-            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-            value={form.flood_wait_max_s}
-            onChange={(e) => update("flood_wait_max_s", e.target.value)}
-            dir="ltr"
-          />
-        </label>
+    <section className="panel flex flex-col gap-[var(--s-3)]" aria-labelledby="set-h">
+      <div className="ph !mb-0">
+        <h2 id="set-h">הגדרות</h2>
+        <span className="note">שינוי חל מהקובץ הבא</span>
       </div>
 
-      <div className="flex flex-wrap items-center gap-3">
+      {loadError && <p role="alert" className="err">{loadError}</p>}
+
+      {settings && (
         <button
           type="button"
-          role="switch"
-          aria-checked={form.window_enabled}
-          onClick={() => update("window_enabled", !form.window_enabled)}
-          className={`min-h-11 rounded-md border px-4 text-sm font-medium transition-colors ${
-            form.window_enabled
-              ? "border-[var(--accent)] bg-[var(--accent)] text-[#0b1310]"
-              : "border-[var(--border)] text-[var(--text-muted)]"
-          }`}
+          className="key min-h-[var(--key-m)] w-full !justify-between gap-[var(--s-3)] text-start"
+          aria-expanded={open}
+          aria-controls="settings-form"
+          onClick={() => setOpen((v) => !v)}
         >
-          חלון פעולה {form.window_enabled ? "פעיל" : "כבוי"}
+          <span className="flex min-w-0 flex-col gap-[var(--s-1)]">
+            <span>קצב, מכסה וחלון ריצה</span>
+            <span className="note truncate">
+              <span className="ltr mono">{settings.delay_min_s}-{settings.delay_max_s}</span> שנ׳ בין הודעות,{" "}
+              <span className="ltr mono">{Math.round((settings.bytes_per_day / GIB) * 100) / 100} GiB</span> ביום
+            </span>
+          </span>
+          <span aria-hidden className="text-[var(--ink-2)]">{open ? "−" : "+"}</span>
         </button>
-        <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-          משעה
-          <input
-            type="time"
-            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-            value={form.window_start}
-            onChange={(e) => update("window_start", e.target.value)}
-            dir="ltr"
-          />
-        </label>
-        <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-          עד שעה
-          <input
-            type="time"
-            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-            value={form.window_end}
-            onChange={(e) => update("window_end", e.target.value)}
-            dir="ltr"
-          />
-        </label>
-      </div>
+      )}
 
-      <div className="flex items-center gap-3">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={handleSave}
-          className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          שמור
-        </button>
-        {saved && <span className="text-xs text-[var(--accent)]">נשמר</span>}
-      </div>
+      {open && form && (
+        <div id="settings-form" className="flex flex-col gap-[var(--s-3)]">
+          <div className="grid grid-cols-1 gap-[var(--s-3)] sm:grid-cols-2">
+            <NumberField label="השהיה מזערית (שניות)" value={form.delay_min_s} onChange={(v) => update("delay_min_s", v)} min={0.5} max={120} step={0.5} />
+            <NumberField label="השהיה מרבית (שניות)" value={form.delay_max_s} onChange={(v) => update("delay_max_s", v)} min={0.5} max={120} step={0.5} />
+            <NumberField label="מכסת נתונים יומית (GiB)" value={form.bytes_per_day_gib} onChange={(v) => update("bytes_per_day_gib", v)} min={1} max={200} step={1} />
+            <NumberField label="מכסת הודעות יומית" value={form.messages_per_day} onChange={(v) => update("messages_per_day", v)} min={50} max={20000} step={1} />
+            <NumberField label="המתנה מרבית לחסימת קצב (שניות)" value={form.flood_wait_max_s} onChange={(v) => update("flood_wait_max_s", v)} min={10} max={3600} step={1} />
+          </div>
 
-      {error && <p role="alert" className="break-words text-sm text-[var(--danger)]">{error}</p>}
+          <div className="well seg" role="group" aria-label="חלון ריצה">
+            <button type="button" aria-pressed={!form.window_enabled} onClick={() => update("window_enabled", false)}>
+              ריצה בכל שעה
+            </button>
+            <button type="button" aria-pressed={form.window_enabled} onClick={() => update("window_enabled", true)}>
+              רק בחלון שעות
+            </button>
+          </div>
+          {form.window_enabled && (
+            <div className="grid grid-cols-2 gap-[var(--s-3)]">
+              <label className="field">
+                משעה
+                <input type="time" className="input mono" dir="ltr" value={form.window_start} onChange={(e) => update("window_start", e.target.value)} />
+              </label>
+              <label className="field">
+                עד שעה
+                <input type="time" className="input mono" dir="ltr" value={form.window_end} onChange={(e) => update("window_end", e.target.value)} />
+              </label>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-[var(--s-3)]">
+            <button type="button" className="key key-accent" disabled={busy} onClick={handleSave}>
+              {busy ? "שומר..." : "שמור הגדרות"}
+            </button>
+            {saved && <span role="status" className="note">נשמר</span>}
+          </div>
+          {error && <p role="alert" className="err">{error}</p>}
+        </div>
+      )}
     </section>
   );
 }

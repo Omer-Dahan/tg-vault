@@ -1,54 +1,60 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { type ApiConfig, getLog } from "@/lib/api";
 
-export default function LogPanel({ config }: { config: ApiConfig }) {
+const LINES = 80;
+
+/** The server's Telegram operation log, newest first, refreshed while a run moves. */
+export default function LogPanel({ config, running }: { config: ApiConfig; running: boolean }) {
   const [lines, setLines] = useState<string[] | null>(null);
   const [available, setAvailable] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  function load() {
+  const load = useCallback(() => {
     setBusy(true);
-    setError(null);
-    getLog(config)
+    getLog(config, LINES)
       .then((log) => {
-        setLines(log.lines);
+        setLines([...log.lines].reverse());
         setAvailable(log.available);
+        setError(null);
       })
       .catch((err: Error) => setError(err.message))
       .finally(() => setBusy(false));
-  }
+  }, [config]);
+
+  useEffect(() => {
+    load();
+    if (!running) return;
+    const interval = setInterval(load, 5000);
+    return () => clearInterval(interval);
+  }, [load, running]);
 
   return (
-    <details
-      className="border-b border-[var(--border)] bg-[var(--panel)] p-4 md:p-6"
-      onToggle={(event) => {
-        if ((event.currentTarget as HTMLDetailsElement).open) load();
-      }}
-    >
-      <summary className="min-h-11 cursor-pointer text-sm font-medium">יומן פעולות טלגרם</summary>
-      <div className="mt-3 flex flex-col gap-3">
-        <button
-          type="button"
-          onClick={load}
-          disabled={busy}
-          className="min-h-11 w-full self-start rounded-md border border-[var(--border)] px-3 text-sm md:w-auto"
-        >
-          {busy ? "טוען…" : "רענן"}
+    <section className="panel flex flex-col gap-[var(--s-3)]" aria-labelledby="log-h">
+      <div className="ph !mb-0">
+        <h2 id="log-h">יומן פעולות טלגרם</h2>
+        <button type="button" className="key key-sm" onClick={load} disabled={busy}>
+          {busy ? "טוען..." : "רענן"}
         </button>
-        {error && <p role="alert" className="text-sm text-[var(--danger)]">{error}</p>}
-        {!available && <p className="text-sm">היומן אינו מופעל בשרת הזה.</p>}
-        {available && lines !== null && lines.length === 0 && (
-          <p className="text-sm">עדיין לא נרשמו פעולות.</p>
-        )}
-        {lines !== null && lines.length > 0 && (
-          <pre dir="ltr" className="max-h-72 overflow-auto whitespace-pre-wrap break-all text-xs">
-            {lines.join("\n")}
-          </pre>
-        )}
       </div>
-    </details>
+      <p className="note">{running ? "החדש למעלה, מתרענן כל 5 שניות בזמן ריצה" : "החדש למעלה"}</p>
+      {error && <p role="alert" className="err">{error}</p>}
+      {!available && <p className="note">היומן אינו מופעל בשרת הזה.</p>}
+      {available && lines !== null && lines.length === 0 && <p className="note">עדיין לא נרשמו פעולות.</p>}
+      {lines !== null && lines.length > 0 && (
+        <ol className="well scrollbar-thin max-h-[360px] overflow-y-auto px-[var(--s-3)]" dir="ltr">
+          {lines.map((line, i) => (
+            <li
+              key={`${i}-${line}`}
+              className="mono border-b border-[var(--hair)] py-[var(--s-2)] text-[length:var(--t-xs)] leading-[var(--lh)] text-[var(--ink-2)] last:border-b-0 [overflow-wrap:anywhere]"
+            >
+              {line}
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
   );
 }

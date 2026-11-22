@@ -88,7 +88,7 @@ export default function LoginPanel({
 
   return (
     <section className="border-b border-[var(--border)] p-4">
-      <h2 className="mb-3 text-xs font-semibold tracking-wide text-[var(--text-muted)]">
+      <h2 className="mb-3 text-xs font-semibold text-[var(--text-muted)]">
         {onLoggedIn ? "התחברות לטלגרם" : "הוספת חשבון"}
       </h2>
 

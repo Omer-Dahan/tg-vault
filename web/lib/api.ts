@@ -330,6 +330,42 @@ export function eventsUrl(config: ApiConfig): string {
   return `${config.baseUrl}/api/events?token=${token}`;
 }
 
+export interface ArchivedFile {
+  id: string;
+  name: string;
+  size: number;
+  type: string;
+  archived_at: number;
+  source_chat: number | null;
+  source_msg_id: number | null;
+  thumbnail: string | null;
+}
+
+export interface FilesResponse {
+  total: number;
+  offset: number;
+  limit: number;
+  next_offset: number | null;
+  files: ArchivedFile[];
+}
+
+export function getFiles(config: ApiConfig, offset = 0, limit = 60): Promise<FilesResponse> {
+  return request<FilesResponse>(config, `/api/files?offset=${offset}&limit=${limit}`);
+}
+
+// <img>, <video> and download links cannot send a header, so these carry ?token=.
+function withToken(config: ApiConfig, path: string): string {
+  return `${config.baseUrl}${path}?token=${encodeURIComponent(config.token)}`;
+}
+
+export function thumbnailUrl(config: ApiConfig, file: ArchivedFile): string | null {
+  return file.thumbnail ? withToken(config, file.thumbnail) : null;
+}
+
+export function contentUrl(config: ApiConfig, fileId: string): string {
+  return withToken(config, `/api/files/${encodeURIComponent(fileId)}/content`);
+}
+
 export interface LogResponse {
   available: boolean;
   lines: string[];

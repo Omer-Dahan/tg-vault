@@ -57,7 +57,7 @@ export default function InitPanel({
     <div dir="rtl" className="mx-auto flex w-full max-w-md flex-col gap-3 p-6">
       <h1 className="text-lg font-semibold text-[var(--text)]">יצירת כספת</h1>
 
-      <p className="rounded-md border border-[var(--danger)] bg-[var(--panel-raised)] p-3 text-sm text-[var(--danger)]">
+      <p className="well p-3 text-sm text-[var(--danger)]">
         אם הסיסמה הזו תלך לאיבוד, כל הארכיון יישאר מוצפן לצמיתות ולא ניתן לשחזור. אין דרך לאפס אותה.
       </p>
 

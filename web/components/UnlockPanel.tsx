@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { type ApiConfig, unlockVault } from "@/lib/api";
 
+/** The locked state is a screen of its own, not a modal over a half-working panel. */
 export default function UnlockPanel({
   config,
   onUnlocked,
@@ -28,33 +29,38 @@ export default function UnlockPanel({
   }
 
   return (
-    <div dir="rtl" className="mx-auto flex w-full max-w-md flex-col gap-3 p-6">
-      <h1 className="text-lg font-semibold text-[var(--text)]">פתיחת הכספת</h1>
-      <p className="text-sm text-[var(--text-muted)]">
-        השרת הופעל מחדש ואינו זוכר את הסיסמה; יש להזין אותה כדי להמשיך.
+    <form
+      className="panel flex w-full max-w-md flex-col gap-[var(--s-4)] !p-[var(--s-5)]"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (passphrase) handleUnlock();
+      }}
+    >
+      <div className="flex items-center gap-[var(--s-3)]">
+        <span className="lamp" data-on="ink" aria-hidden />
+        <h1 className="text-[length:var(--t-xl)] font-bold">הכספת נעולה</h1>
+      </div>
+      <p className="note">
+        השרת הופעל מחדש ואינו שומר את הסיסמה בזיכרון. הזן אותה כדי לחזור לריצות ולספרייה.
       </p>
-
-      <input
-        type="password"
-        className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
-        value={passphrase}
-        onChange={(e) => setPassphrase(e.target.value)}
-        placeholder="סיסמת הכספת"
-        onKeyDown={(e) => {
-          if (e.key === "Enter") handleUnlock();
-        }}
-      />
-
-      <button
-        type="button"
-        disabled={busy}
-        onClick={handleUnlock}
-        className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        פתח
+      <label className="field">
+        סיסמת הכספת
+        <input
+          type="password"
+          className="input"
+          autoComplete="current-password"
+          value={passphrase}
+          onChange={(e) => setPassphrase(e.target.value)}
+        />
+      </label>
+      <button type="submit" className="key key-accent key-l" disabled={busy || passphrase === ""}>
+        {busy ? "פותח..." : "פתח את הכספת"}
       </button>
-
-      {error && <p role="alert" className="break-words text-sm text-[var(--danger)]">{error}</p>}
-    </div>
+      {error ? (
+        <p role="alert" className="err">{error}</p>
+      ) : passphrase === "" ? (
+        <p className="note">הכפתור יופעל אחרי הזנת הסיסמה.</p>
+      ) : null}
+    </form>
   );
 }
