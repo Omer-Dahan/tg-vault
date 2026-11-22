@@ -338,7 +338,13 @@ export interface ArchivedFile {
   name: string;
   size: number;
   type: string;
+  kind: "photo" | "video" | "audio" | "voice" | "document";
   archived_at: number;
+  /** When the message was sent in the source chat; null for rows archived before it was recorded. */
+  original_date: number | null;
+  duration: number | null;
+  width: number | null;
+  height: number | null;
   source_chat: number | null;
   source_msg_id: number | null;
   thumbnail: string | null;

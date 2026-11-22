@@ -25,6 +25,17 @@ def media_type(name: str) -> str:
     return guessed or "application/octet-stream"
 
 
+_MIME_KIND = (("image/", "photo"), ("video/", "video"), ("audio/", "audio"))
+
+
+def kind_of(row: sqlite3.Row) -> str:
+    """The stored media kind; rows archived before it was recorded fall back to the file type."""
+    if row["media_kind"]:
+        return row["media_kind"]
+    mime = media_type(row["name"])
+    return next((kind for prefix, kind in _MIME_KIND if mime.startswith(prefix)), "document")
+
+
 def _row(row: sqlite3.Row, cache_dir: Path | None) -> dict[str, Any]:
     can_preview = row["source_chat"] is not None and row["source_msg_id"] is not None
     no_preview = cache_dir is not None and (cache_dir / f"{row['id']}{NO_THUMBNAIL_SUFFIX}").exists()
@@ -33,7 +44,12 @@ def _row(row: sqlite3.Row, cache_dir: Path | None) -> dict[str, Any]:
         "name": row["name"],
         "size": row["size"],
         "type": media_type(row["name"]),
+        "kind": kind_of(row),
         "archived_at": row["created_at"],
+        "original_date": row["original_date"],
+        "duration": row["duration"],
+        "width": row["width"],
+        "height": row["height"],
         "source_chat": row["source_chat"],
         "source_msg_id": row["source_msg_id"],
         "thumbnail": f"/api/files/{row['id']}/thumbnail" if can_preview and not no_preview else None,

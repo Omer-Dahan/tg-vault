@@ -64,6 +64,7 @@ async def test_listing_reports_name_size_type_timing_and_thumbnail_link(conn, tm
     assert oldest == {
         "id": fid, "name": "holiday.mp4", "size": 1001, "type": "video/mp4",
         "archived_at": 1001, "source_chat": -100, "source_msg_id": 1,
+        "kind": "video", "original_date": None, "duration": None, "width": None, "height": None,
         "thumbnail": f"/api/files/{fid}/thumbnail",
     }
 

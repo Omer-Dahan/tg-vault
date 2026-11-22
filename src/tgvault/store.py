@@ -30,7 +30,12 @@ CREATE TABLE IF NOT EXISTS files (
     n_chunks        INTEGER NOT NULL,
     source_chat     INTEGER,
     source_msg_id   INTEGER,
-    created_at      INTEGER NOT NULL
+    created_at      INTEGER NOT NULL,
+    original_date   INTEGER,
+    media_kind      TEXT,
+    duration        REAL,
+    width           INTEGER,
+    height          INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256);
 
@@ -102,11 +107,26 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 
+# Source facts added after the first release; older databases get them as NULL.
+FILE_FACT_COLUMNS = (
+    ("original_date", "INTEGER"), ("media_kind", "TEXT"), ("duration", "REAL"),
+    ("width", "INTEGER"), ("height", "INTEGER"),
+)
+
+
+def _add_missing_file_columns(conn: sqlite3.Connection) -> None:
+    have = {row["name"] for row in conn.execute("PRAGMA table_info(files)")}
+    for column, kind in FILE_FACT_COLUMNS:
+        if column not in have:
+            conn.execute(f"ALTER TABLE files ADD COLUMN {column} {kind}")
+
+
 def connect(db_path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    _add_missing_file_columns(conn)
     conn.commit()
 
     limits.ensure_schema(conn)
@@ -216,6 +236,7 @@ async def _find_orphan_upload(transport, channel_id: int, chunk_hash: str,
 async def store_file(conn: sqlite3.Connection, transport: Transport, path: str | Path,
                       master_key: bytes, channel_id: int, *, name: str | None = None,
                       source_chat: int | None = None, source_msg_id: int | None = None,
+                      facts: dict | None = None,
                       settings: limits.Settings | None = None,
                       on_stored: Callable[[str], None] | None = None,
                       on_progress: Callable[[int, int, int], None] | None = None) -> dict:
@@ -227,6 +248,8 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
     chunk used are written together in ONE final transaction, so a crash or
     cancellation partway through leaves no `files` row and no refcount bump —
     only the (reusable, correctly deduped) chunk bytes already uploaded.
+    `facts` carries what the source message said about the file (original_date,
+    media_kind, duration, width, height); any key may be absent.
     on_stored can write a source checkpoint in the same transaction as the index.
     on_progress(chunks_done, chunks_total, bytes_done) fires after each chunk is
     resolved, whether it was uploaded or reused.
@@ -304,12 +327,15 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
 
     file_id = str(uuid.uuid4())
     now = int(time.time())
+    facts = facts or {}
     try:
         conn.execute(
-            "INSERT INTO files (id, name, size, sha256, n_chunks, source_chat, source_msg_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO files (id, name, size, sha256, n_chunks, source_chat, source_msg_id, created_at, "
+            "original_date, media_kind, duration, width, height) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (file_id, name or path.name, path.stat().st_size, file_hash, len(resolved),
-             source_chat, source_msg_id, now),
+             source_chat, source_msg_id, now,
+             *(facts.get(column) for column, _ in FILE_FACT_COLUMNS)),
         )
         for idx, (chunk_hash, message_id, size) in enumerate(resolved):
             conn.execute(

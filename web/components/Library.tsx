@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { type ApiConfig, type ArchivedFile, getFiles, getPlayAddress, thumbnailUrl } from "@/lib/api";
-import { KIND_LABEL, type MediaKind, bytes, count, dateTime, extension, mediaKind, monthKey, monthLabel } from "@/lib/format";
+import { KIND_LABEL, type MediaKind, bytes, clock, count, dateTime, extension, mediaKind, monthKey, monthLabel } from "@/lib/format";
 
 const PAGE = 60;
 type Filter = "all" | "image" | "video" | "other";
@@ -111,8 +111,13 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
         <div className="flex min-w-0 flex-col gap-[var(--s-1)]">
           <span className="ltr mono truncate text-start text-[length:var(--t-lg)]" title={file.name}>{file.name}</span>
           <span className="note">
-            {KIND_LABEL[kind]} · <span className="ltr mono">{bytes(file.size)}</span> · אורכב <span className="ltr mono">{dateTime(file.archived_at)}</span>
-            {file.source_msg_id !== null && <> · הודעה <span className="ltr mono">{count(file.source_msg_id)}</span></>}
+            {KIND_LABEL[kind]} · <span className="ltr mono">{bytes(file.size)}</span> · {file.original_date !== null
+              ? <>נשלח <span className="ltr mono">{dateTime(file.original_date)}</span> · אורכב <span className="ltr mono">{dateTime(file.archived_at)}</span></>
+              : <>אורכב <span className="ltr mono">{dateTime(file.archived_at)}</span> · תאריך מקור לא ידוע</>}
+            {file.duration !== null && <> · <span className="ltr mono">{clock(file.duration)}</span></>}
+            {file.width !== null && file.height !== null && <> · <span className="ltr mono">{file.width}×{file.height}</span></>}
+            {file.source_msg_id !== null && <> · הודעה <span className="ltr mono">{count(file.source_msg_id)}</span>
+              {file.source_chat !== null && <> בצ׳אט <span className="ltr mono">{file.source_chat}</span></>}</>}
           </span>
         </div>
       </div>

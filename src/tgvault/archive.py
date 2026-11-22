@@ -209,14 +209,32 @@ async def _store_locked(conn: sqlite3.Connection, transport, path: Path,
                         master_key: bytes, target_channel: int, *, name: str,
                         source_chat: int, source_msg_id: int,
                         settings: limits_mod.Settings,
+                        facts: dict[str, Any] | None = None,
                         on_stored: Callable[[str], None] | None = None,
                         on_progress: Callable[[int, int, int], None] | None = None) -> dict[str, Any]:
     async with limits_mod.upload_lock(conn):
         return await store_mod.store_file(
             conn, transport, path, master_key, target_channel, name=name,
             source_chat=source_chat, source_msg_id=source_msg_id, settings=settings,
-            on_stored=on_stored, on_progress=on_progress,
+            facts=facts, on_stored=on_stored, on_progress=on_progress,
         )
+
+
+def message_facts(message: Any) -> dict[str, Any]:
+    """What the source message says about its media; unknown values are None."""
+    file_info = getattr(message, "file", None)
+
+    def number(value: Any, kind: type) -> Any:
+        return kind(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    date = getattr(message, "date", None)
+    return {
+        "original_date": int(date.timestamp()) if hasattr(date, "timestamp") else None,
+        "media_kind": media_kind(message),
+        "duration": number(getattr(file_info, "duration", None), float),
+        "width": number(getattr(file_info, "width", None), int),
+        "height": number(getattr(file_info, "height", None), int),
+    }
 
 
 def announced_size(message: Any) -> int:
@@ -294,7 +312,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             row = await _store_locked(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id,
-                settings=settings, on_stored=checkpoint,
+                settings=settings, facts=message_facts(message), on_stored=checkpoint,
                 on_progress=progress.chunk if progress is not None else None,
             )
         if plan is not None:
