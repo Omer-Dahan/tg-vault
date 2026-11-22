@@ -39,6 +39,7 @@ class ProgressTracker:
         self.kind = ""
         self.step_name = ""
         self.file: dict[str, Any] | None = None
+        self.picks: list[dict[str, Any]] = []
         self.files_done = 0
         self.bytes_archived = 0
         self.total_files: int | None = None
@@ -87,6 +88,11 @@ class ProgressTracker:
             self.range_fraction = (message_id - start_id) / max(end_id - start_id + 1, 1)
         self._publish()
 
+    def picked(self, items: list[dict[str, Any]]) -> None:
+        """Remember which files the demo chose, so the owner sees them before any work starts."""
+        self.picks = [dict(item) for item in items]
+        self._publish()
+
     def file_info(self, name: str, size: int) -> None:
         if self.file is not None:
             self.file["name"], self.file["size"] = name, size
@@ -128,12 +134,16 @@ class ProgressTracker:
             if file["chunks_total"]:
                 parts.append(f'חלקים {file["chunks_done"]}/{file["chunks_total"]}, '
                              f'{_format_bytes(file["bytes_done"])} מתוך {_format_bytes(file["size"])}')
+        if self.picks and self.kind == "demo":
+            names = ", ".join(f'"{p["name"]}" ({_format_bytes(p["size"])})' for p in self.picks)
+            parts.append(f"נבחרו {len(self.picks)} קבצים: {names}")
         parts.append(f"התקדמות כוללת {percent:g}%")
         return {
             "kind": self.kind,
             "step": self.step_name,
             "step_label": step_label,
             "file": file,
+            "picked": [dict(p) for p in self.picks],
             "files_done": self.files_done,
             "bytes_archived": self.bytes_archived,
             "overall_percent": percent,

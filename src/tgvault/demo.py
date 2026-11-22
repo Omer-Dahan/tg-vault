@@ -27,6 +27,10 @@ from .manifest import ManifestPublisher
 from .progress import ProgressTracker
 
 DEMO_FILE_LIMIT = 3
+# The demo only needs a few small files, so it never reads a whole range: it stops
+# scanning once it has a pool of candidates, or has looked at enough messages.
+DEMO_POOL_SIZE = 30
+DEMO_SCAN_LIMIT = 300
 
 
 class DemoNotPassedError(Exception):
@@ -111,12 +115,31 @@ async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_c
     publisher = ManifestPublisher(conn, transport, target_channel, settings)
     results: list[dict[str, Any]] = []
     step("scan")
-    candidates = [
-        message async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id)
-        if archive_mod._is_wanted(message, sender_id)
-    ]
+    candidates: list[Any] = []
+    examined = 0
+    messages = transport.iter_messages(source_chat, min_id=min_id, max_id=max_id)
+    try:
+        async for message in messages:
+            examined += 1
+            if archive_mod._is_wanted(message, sender_id):
+                candidates.append(message)
+            if len(candidates) >= DEMO_POOL_SIZE or (
+                examined >= DEMO_SCAN_LIMIT and len(candidates) >= DEMO_FILE_LIMIT
+            ):
+                break
+    finally:
+        aclose = getattr(messages, "aclose", None)
+        if aclose is not None:
+            await aclose()
     # Small files first keep the demo quick; unknown sizes go last, ties keep message order.
     candidates.sort(key=lambda m: (archive_mod.announced_size(m) == 0, archive_mod.announced_size(m)))
+    candidates = candidates[:DEMO_FILE_LIMIT + 2]
+    if progress is not None:
+        progress.picked([
+            {"message_id": m.id, "name": getattr(m, "filename", None) or f"{m.id}.bin",
+             "size": archive_mod.announced_size(m)}
+            for m in candidates[:DEMO_FILE_LIMIT]
+        ])
     for message in candidates:
         started = time.monotonic()
         filename = getattr(message, "filename", None) or f"{message.id}.bin"

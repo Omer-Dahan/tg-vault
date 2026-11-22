@@ -176,3 +176,48 @@ async def test_demo_picks_small_files_first_and_streams_downloads_to_disk(conn):
     assert streamed == [4, 2, 5]
     assert 1 not in transport.downloaded_ids and 3 not in transport.downloaded_ids
     assert report["passed"] is True
+
+
+class WideRangeTransport(FakeTransport):
+    """A hundred-thousand-wide range of out=True documents, produced lazily so
+    the test can see how far the demo read before it started real work."""
+
+    def __init__(self):
+        super().__init__([])
+        self.yielded = 0
+        self.yielded_at_first_download = None
+        self.data = b"x" * 1024
+
+    async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
+        for message_id in range(max_id, min_id - 1, -1):
+            self.yielded += 1
+            yield FakeMessage(message_id, out=True, data=self.data)
+
+    async def download_media(self, message_id):
+        if self.yielded_at_first_download is None:
+            self.yielded_at_first_download = self.yielded
+        if message_id in self._uploads:
+            return self._uploads[message_id]
+        return self.data
+
+
+@pytest.mark.asyncio
+async def test_hundred_thousand_wide_range_does_not_scan_before_first_file(conn):
+    from tgvault.progress import ProgressTracker
+
+    transport = WideRangeTransport()
+    progress = ProgressTracker(lambda: None)
+    progress.start("demo", total_files=demo.DEMO_FILE_LIMIT)
+
+    report = await demo.run_demo(
+        conn, transport, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL,
+        master_key=MASTER_KEY, min_id=1, max_id=100_000, progress=progress,
+    )
+
+    assert transport.yielded_at_first_download is not None
+    assert transport.yielded_at_first_download <= demo.DEMO_SCAN_LIMIT
+    assert transport.yielded <= demo.DEMO_SCAN_LIMIT
+    assert len(report["files"]) == demo.DEMO_FILE_LIMIT
+    snapshot = progress.snapshot()
+    assert len(snapshot["picked"]) == demo.DEMO_FILE_LIMIT
+    assert "נבחרו 3 קבצים" in snapshot["text"]
