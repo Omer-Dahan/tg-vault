@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { type ApiConfig, type ArchivedFile, getFiles, getPlayAddress, thumbnailUrl } from "@/lib/api";
+import { type ApiConfig, type ArchivedFile, getFiles, getPlayAddress } from "@/lib/api";
 import { KIND_LABEL, type MediaKind, bytes, clock, count, dateTime, mediaKind, monthKey, monthLabel } from "@/lib/format";
 
 const PAGE = 60;
@@ -20,20 +20,15 @@ function matches(filter: Filter, kind: MediaKind): boolean {
   return filter === kind;
 }
 
-/** A thumbnail, or an honest empty frame naming the type when there is none. */
-function Thumb({ config, file }: { config: ApiConfig; file: ArchivedFile }) {
-  const [failed, setFailed] = useState(false);
-  const url = thumbnailUrl(config, file);
+/** A neutral frame naming the media kind and the file number. No preview bytes are ever requested. */
+function Thumb({ file }: { file: ArchivedFile }) {
+  const kind = mediaKind(file.type);
   return (
-    <div className="media-black relative aspect-[4/3] w-full overflow-hidden">
-      {url && !failed ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={url} alt="" loading="lazy" className="h-full w-full object-cover" onError={() => setFailed(true)} />
-      ) : (
-        <div className="flex h-full w-full items-center justify-center p-[var(--s-2)] text-center text-[length:var(--t-sm)] text-[var(--ink-3)]">
-          אין תמונה ממוזערת
-        </div>
-      )}
+    <div className="media-black relative flex aspect-[4/3] w-full flex-col items-center justify-center gap-[var(--s-1)] overflow-hidden p-[var(--s-2)] text-center">
+      <span className="text-[length:var(--t-lg)] font-bold text-[var(--ink-2)]">{KIND_LABEL[kind]}</span>
+      <span className="ltr mono text-[length:var(--t-sm)] text-[var(--ink-3)]">
+        #{file.source_msg_id !== null ? count(file.source_msg_id) : file.id.slice(0, 8)}
+      </span>
     </div>
   );
 }
@@ -248,7 +243,7 @@ export default function Library({ config, filesDone }: { config: ApiConfig; file
                         document.getElementById("viewer")?.scrollIntoView({ block: "start", behavior: "auto" });
                       }}
                     >
-                      <Thumb config={config} file={file} />
+                      <Thumb file={file} />
                       <span className="flex min-w-0 flex-col gap-[var(--s-0)] p-[var(--s-2)]">
                         <span className="ltr mono truncate text-start text-[length:var(--t-sm)]" >{file.name}</span>
                         <span className="flex items-baseline justify-between gap-[var(--s-2)] text-[length:var(--t-xs)] text-[var(--ink-2)]">

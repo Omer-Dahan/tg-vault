@@ -374,15 +374,6 @@ export function getFiles(config: ApiConfig, offset = 0, limit = 60): Promise<Fil
   return request<FilesResponse>(config, `/api/files?offset=${offset}&limit=${limit}`);
 }
 
-// <img> cannot send a header, so thumbnails carry ?token=.
-function withToken(config: ApiConfig, path: string): string {
-  return `${config.baseUrl}${path}?token=${encodeURIComponent(config.token)}`;
-}
-
-export function thumbnailUrl(config: ApiConfig, file: ArchivedFile): string | null {
-  return file.thumbnail ? withToken(config, file.thumbnail) : null;
-}
-
 export interface PlayAddress {
   url: string;
   expires_in: number;
