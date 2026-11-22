@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { type ApiConfig, type ArchivedFile, contentUrl, getFiles, thumbnailUrl } from "@/lib/api";
+import { type ApiConfig, type ArchivedFile, getFiles, getPlayAddress, thumbnailUrl } from "@/lib/api";
 import { KIND_LABEL, type MediaKind, bytes, count, dateTime, extension, mediaKind, monthKey, monthLabel } from "@/lib/format";
 
 const PAGE = 60;
@@ -42,7 +42,37 @@ function Thumb({ config, file }: { config: ApiConfig; file: ArchivedFile }) {
 
 function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null }) {
   const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [file?.id]);
+  const [src, setSrc] = useState<string | null>(null);
+  const [renewals, setRenewals] = useState(0);
+  const fileId = file?.id ?? null;
+  const kind = file ? mediaKind(file.type) : "other";
+  const playable = kind === "video" || kind === "image" || kind === "audio";
+
+  // Ask for a fresh short-lived address whenever the file changes or the old one ran out.
+  useEffect(() => {
+    setFailed(false);
+    setSrc(null);
+    setRenewals(0);
+    if (!fileId || !playable) return;
+    let cancelled = false;
+    getPlayAddress(config, fileId)
+      .then((address) => !cancelled && setSrc(`${config.baseUrl}${address.url}`))
+      .catch(() => !cancelled && setFailed(true));
+    return () => {
+      cancelled = true;
+    };
+  }, [config, fileId, playable]);
+
+  const renew = useCallback(
+    (resumeAt: number) => {
+      if (!fileId || renewals >= 2) return setFailed(true);
+      setRenewals((n) => n + 1);
+      getPlayAddress(config, fileId)
+        .then((address) => setSrc(`${config.baseUrl}${address.url}${resumeAt > 0 ? `#t=${Math.floor(resumeAt)}` : ""}`))
+        .catch(() => setFailed(true));
+    },
+    [config, fileId, renewals],
+  );
 
   if (!file) {
     return (
@@ -54,8 +84,6 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
     );
   }
 
-  const kind = mediaKind(file.type);
-  const src = contentUrl(config, file.id);
   return (
     <section id="viewer" className="panel !p-0 overflow-hidden scroll-mt-[var(--s-4)]" aria-label="צפייה">
       <div className="media-black flex aspect-video w-full items-center justify-center">
@@ -63,15 +91,20 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
           <p className="err p-[var(--s-5)] text-center">
             הקובץ לא נטען. ייתכן שהחיבור לטלגרם אינו זמין כרגע או שהדפדפן אינו תומך בפורמט.
           </p>
+        ) : !playable ? (
+          <p className="note p-[var(--s-5)] text-center">אין תצוגה מקדימה לסוג הקובץ הזה, והמוצר אינו מאפשר הורדה.</p>
+        ) : !src ? (
+          <p className="note p-[var(--s-5)] text-center">טוען…</p>
         ) : kind === "video" ? (
-          <video key={file.id} src={src} controls preload="metadata" playsInline className="h-full w-full" onError={() => setFailed(true)} />
+          <video key={file.id} src={src} controls controlsList="nodownload" preload="metadata" playsInline className="h-full w-full"
+            onContextMenu={(e) => e.preventDefault()} onError={(e) => renew(e.currentTarget.currentTime)} />
         ) : kind === "image" ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img key={file.id} src={src} alt={file.name} className="h-full w-full object-contain" onError={() => setFailed(true)} />
-        ) : kind === "audio" ? (
-          <audio key={file.id} src={src} controls preload="metadata" className="w-[90%]" onError={() => setFailed(true)} />
+          <img key={file.id} src={src} alt={file.name} draggable={false} className="h-full w-full object-contain"
+            onContextMenu={(e) => e.preventDefault()} onError={() => renew(0)} />
         ) : (
-          <p className="note p-[var(--s-5)] text-center">אין תצוגה מקדימה לסוג הקובץ הזה. אפשר להוריד אותו.</p>
+          <audio key={file.id} src={src} controls controlsList="nodownload" preload="metadata" className="w-[90%]"
+            onError={(e) => renew(e.currentTarget.currentTime)} />
         )}
       </div>
       <div className="flex flex-col gap-[var(--s-3)] p-[var(--s-4)] sm:flex-row sm:items-center sm:justify-between">
@@ -82,9 +115,6 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
             {file.source_msg_id !== null && <> · הודעה <span className="ltr mono">{count(file.source_msg_id)}</span></>}
           </span>
         </div>
-        <a className="key key-sm shrink-0" href={src} download={file.name}>
-          הורד לדיסק
-        </a>
       </div>
     </section>
   );

@@ -356,7 +356,7 @@ export function getFiles(config: ApiConfig, offset = 0, limit = 60): Promise<Fil
   return request<FilesResponse>(config, `/api/files?offset=${offset}&limit=${limit}`);
 }
 
-// <img>, <video> and download links cannot send a header, so these carry ?token=.
+// <img> cannot send a header, so thumbnails carry ?token=.
 function withToken(config: ApiConfig, path: string): string {
   return `${config.baseUrl}${path}?token=${encodeURIComponent(config.token)}`;
 }
@@ -365,8 +365,14 @@ export function thumbnailUrl(config: ApiConfig, file: ArchivedFile): string | nu
   return file.thumbnail ? withToken(config, file.thumbnail) : null;
 }
 
-export function contentUrl(config: ApiConfig, fileId: string): string {
-  return withToken(config, `/api/files/${encodeURIComponent(fileId)}/content`);
+export interface PlayAddress {
+  url: string;
+  expires_in: number;
+}
+
+/** A short-lived address for the player; the product has no download path. */
+export function getPlayAddress(config: ApiConfig, fileId: string): Promise<PlayAddress> {
+  return request<PlayAddress>(config, `/api/files/${encodeURIComponent(fileId)}/play`, { method: "POST" });
 }
 
 export interface LogResponse {

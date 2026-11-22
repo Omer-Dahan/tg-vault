@@ -66,6 +66,12 @@ def client_for(conn, transport, *, master_key=PASSPHRASE_KEY):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
+async def play_url(client, fid):
+    resp = await client.post(f"/api/files/{fid}/play", headers=HEADERS)
+    assert resp.status_code == 200
+    return resp.json()["url"]
+
+
 def snapshot(root):
     return sorted(str(p) for p in root.rglob("*") if p.is_file())
 
@@ -75,7 +81,7 @@ async def test_full_read_hashes_to_the_archived_original_with_bounded_reads(vaul
     conn, transport, fid, original = vault
     before = snapshot(tmp_path)
     async with client_for(conn, transport) as client:
-        resp = await client.get(f"/api/files/{fid}/content", headers=HEADERS)
+        resp = await client.get(await play_url(client, fid))
     assert resp.status_code == 200
     assert resp.headers["accept-ranges"] == "bytes" and resp.headers["content-type"] == "video/mp4"
     assert int(resp.headers["content-length"]) == SIZE
@@ -91,7 +97,7 @@ async def test_full_read_hashes_to_the_archived_original_with_bounded_reads(vaul
 async def test_ranged_read_fetches_only_the_frame_it_needs(vault):
     conn, transport, fid, original = vault
     async with client_for(conn, transport) as client:
-        resp = await client.get(f"/api/files/{fid}/content", headers={**HEADERS, "Range": "bytes=100-199"})
+        resp = await client.get(await play_url(client, fid), headers={"Range": "bytes=100-199"})
     assert resp.status_code == 206
     assert resp.headers["content-range"] == f"bytes 100-199/{SIZE}"
     assert resp.content == original[100:200]
@@ -111,7 +117,7 @@ async def test_ranged_read_fetches_only_the_frame_it_needs(vault):
 async def test_chunk_and_frame_boundary_reads_match_the_original(vault, spec, start, end):
     conn, transport, fid, original = vault
     async with client_for(conn, transport) as client:
-        resp = await client.get(f"/api/files/{fid}/content", headers={**HEADERS, "Range": spec})
+        resp = await client.get(await play_url(client, fid), headers={"Range": spec})
     assert resp.status_code == 206
     assert resp.headers["content-range"] == f"bytes {start}-{end}/{SIZE}"
     assert resp.content == original[start: end + 1]
@@ -121,7 +127,7 @@ async def test_chunk_and_frame_boundary_reads_match_the_original(vault, spec, st
 async def test_unsatisfiable_range_is_416(vault):
     conn, transport, fid, _ = vault
     async with client_for(conn, transport) as client:
-        resp = await client.get(f"/api/files/{fid}/content", headers={**HEADERS, "Range": f"bytes={SIZE}-"})
+        resp = await client.get(await play_url(client, fid), headers={"Range": f"bytes={SIZE}-"})
     assert resp.status_code == 416 and resp.headers["content-range"] == f"bytes */{SIZE}"
     assert transport.reads == []
 
@@ -131,7 +137,7 @@ async def test_transport_without_range_support_reads_one_chunk_at_a_time(vault):
     conn, transport, fid, original = vault
     whole = WholeChunkTransport(transport.blobs)
     async with client_for(conn, whole) as client:
-        resp = await client.get(f"/api/files/{fid}/content", headers={**HEADERS, "Range": f"bytes={CHUNK - 3}-{CHUNK + 2}"})
+        resp = await client.get(await play_url(client, fid), headers={"Range": f"bytes={CHUNK - 3}-{CHUNK + 2}"})
     assert resp.content == original[CHUNK - 3: CHUNK + 3]
     assert [m for m, _, _ in whole.reads] == [1, 2]
 
@@ -140,7 +146,7 @@ async def test_transport_without_range_support_reads_one_chunk_at_a_time(vault):
 async def test_locked_vault_refuses_without_touching_telegram(vault):
     conn, transport, fid, _ = vault
     async with client_for(conn, transport, master_key=None) as client:
-        resp = await client.get(f"/api/files/{fid}/content", headers=HEADERS)
+        resp = await client.post(f"/api/files/{fid}/play", headers=HEADERS)
     assert resp.status_code == 409
     assert transport.reads == []
 
@@ -149,8 +155,8 @@ async def test_locked_vault_refuses_without_touching_telegram(vault):
 async def test_unknown_id_is_404_and_a_missing_token_is_401(vault):
     conn, transport, fid, _ = vault
     async with client_for(conn, transport) as client:
-        unknown = await client.get("/api/files/00000000-0000-0000-0000-000000000000/content", headers=HEADERS)
-        anonymous = await client.get(f"/api/files/{fid}/content")
+        unknown = await client.post("/api/files/00000000-0000-0000-0000-000000000000/play", headers=HEADERS)
+        anonymous = await client.post(f"/api/files/{fid}/play")
     assert unknown.status_code == 404
     assert anonymous.status_code == 401
     assert transport.reads == []
@@ -164,5 +170,5 @@ async def test_damaged_chunk_fails_instead_of_returning_bad_bytes(vault):
     transport.blobs[1] = bytes(blob)
     async with client_for(conn, transport) as client:
         with pytest.raises(InvalidTag):
-            await client.get(f"/api/files/{fid}/content", headers={**HEADERS, "Range": "bytes=0-9"})
+            await client.get(await play_url(client, fid), headers={"Range": "bytes=0-9"})
     assert transport.disconnected == 1

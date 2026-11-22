@@ -20,13 +20,14 @@ import asyncio
 import base64
 import json
 import logging
+import secrets
 import sqlite3
+import time
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
 from pathlib import Path
-from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -60,6 +61,7 @@ TRIAL_KIND = "ריצת ניסיון"
 TRIAL_DONE_NOTICE = "ריצת הניסיון הסתיימה: הקבצים הראשונים נשמרו ואומתו מערוץ האחסון. אפשר להפעיל גיבוי מלא."
 TELEGRAM_TIMEOUT_MESSAGE = "טלגרם לא השלימה את הפעולה בזמן. יש לנסות שוב."
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
+PLAY_TICKET_TTL = 600.0  # seconds a play address stays valid; the viewer asks for a fresh one
 NO_SESSION_MESSAGE = "אין חיבור פעיל לטלגרם. יש להתחבר לטלגרם דרך אשף ההתחברות."
 
 
@@ -481,6 +483,8 @@ def create_app(
     telegram_lifespan: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     log_path: str | Path | None = None,
     thumbnail_dir: str | Path | None = None,
+    play_ttl: float = PLAY_TICKET_TTL,
+    clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     """Build the control API app.
 
@@ -756,9 +760,45 @@ def create_app(
         return Response(data, media_type="image/jpeg",
                         headers={"Cache-Control": "private, max-age=86400"})
 
+    # Play tickets live only in this process: a restart (a new session) voids all of them.
+    tickets: dict[str, tuple[str, float]] = {}
+
+    def playable(name: str) -> str | None:
+        mime = catalog_mod.media_type(name)
+        ok = mime.startswith(("image/", "video/", "audio/")) and "svg" not in mime
+        return mime if ok else None
+
+    @app.post("/api/files/{file_id}/play")
+    async def issue_play_address(file_id: str, _: None = Depends(check_token),
+                                 __: None = Depends(require_unlocked)) -> dict[str, Any]:
+        try:
+            row, _chunks = streaming_mod.load_file(conn, file_id)
+        except streaming_mod.UnknownFile as exc:
+            raise HTTPException(404, "הקובץ לא נמצא בארכיון") from exc
+        if playable(row["name"]) is None:
+            raise HTTPException(415, "אפשר לנגן או להציג רק תמונות, סרטונים ואודיו")
+        now = clock()
+        for stale in [t for t, (_f, exp) in tickets.items() if exp <= now]:
+            del tickets[stale]
+        ticket = secrets.token_urlsafe(32)
+        tickets[ticket] = (file_id, now + play_ttl)
+        return {"url": f"/api/play/{ticket}", "expires_in": play_ttl}
+
     @app.get("/api/files/{file_id}/content")
-    async def file_content(file_id: str, request: Request, _: None = Depends(check_token),
-                           __: None = Depends(require_unlocked)) -> Response:
+    async def file_content_refused(file_id: str, _: None = Depends(check_token)) -> Response:
+        raise HTTPException(403, "הורדת קבצים אינה נתמכת; הקבצים מתנגנים בתוך המוצר בלבד")
+
+    @app.get("/api/play/{ticket}")
+    async def play(ticket: str, request: Request,
+                   __: None = Depends(require_unlocked)) -> Response:
+        # The unguessable, expiring ticket is the credential: <video> cannot send a header.
+        if "download" in request.query_params or request.headers.get("sec-fetch-dest") == "document":
+            raise HTTPException(403, "הורדת קבצים אינה נתמכת; הקבצים מתנגנים בתוך המוצר בלבד")
+        entry = tickets.get(ticket)
+        if entry is None or entry[1] <= clock():
+            tickets.pop(ticket, None)
+            raise HTTPException(410, "כתובת הניגון פגה; יש לבקש כתובת חדשה")
+        file_id = entry[0]
         try:
             row, _chunks = streaming_mod.load_file(conn, file_id)
         except streaming_mod.UnknownFile as exc:
@@ -771,15 +811,13 @@ def create_app(
         except streaming_mod.RangeNotSatisfiable:
             return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
         start, end = span if span is not None else (0, size - 1)
-        mime = catalog_mod.media_type(row["name"])
-        inline = (mime.startswith(("image/", "video/", "audio/")) and "svg" not in mime) or mime == "application/pdf"
+        media = playable(row["name"]) or "application/octet-stream"
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(row['name'])}",
+            "Content-Disposition": "inline",
         }
-        media = mime if inline else "application/octet-stream"
         if size == 0:
             return Response(b"", media_type=media, headers=headers)
         if span is not None:
