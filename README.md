@@ -42,8 +42,8 @@ the Argon2id salt and parameters. You can also export a local copy with
 
 On a fresh machine, sign in with any Telegram account that can read both
 the index and chunk-storage channels. The restore command finds the latest
-manifest, derives the key from your passphrase, and reads the chunk channel
-named in the manifest. It does not need the original machine's database.
+manifest and checks your passphrase against its verifier before downloading
+any chunks. It does not need the original machine's database.
 
 ```bash
 tgvault restore --index-channel <index_channel_id> \
@@ -52,6 +52,13 @@ tgvault restore --index-channel <index_channel_id> \
 
 Use `--manifest manifest.json` in place of `--index-channel` to restore from
 a local manifest copy.
+
+If an older manifest lacks a verifier, export a fresh one with
+`tgvault manifest --out manifest.json` from the original database if it
+contains a verifier. For a vault whose database also lacks a verifier,
+preserve the original index and archive, use the previous version's restore
+command with the original passphrase, and archive the recovered files into a
+new vault.
 
 Each file is written to a `.part` path first and only renamed into place
 once its reassembled plaintext's sha256 matches the manifest, so a killed

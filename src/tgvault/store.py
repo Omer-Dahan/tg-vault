@@ -10,7 +10,9 @@ implementation in tests stands in for a real Telethon-backed one.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import os
 import sqlite3
 import time
 import uuid
@@ -116,6 +118,30 @@ def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
         (key, value),
     )
     conn.commit()
+
+
+class VaultAlreadyInitialized(ValueError):
+    """The vault's key metadata already exists."""
+
+
+def initialize_vault(conn: sqlite3.Connection, *, passphrase: str,
+                     target_channel: int, index_channel: int) -> bytes:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if meta_get(conn, "kdf_salt") is not None:
+            raise VaultAlreadyInitialized("הכספת כבר מאותחלת")
+        salt = os.urandom(16)
+        key = crypto.derive_master_key(passphrase, salt)
+        conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", (
+            ("kdf_salt", base64.b64encode(salt).decode("ascii")),
+            ("kdf_t", str(crypto.DEFAULT_KDF_T)),
+            ("kdf_m", str(crypto.DEFAULT_KDF_M)),
+            ("kdf_p", str(crypto.DEFAULT_KDF_P)),
+            ("target_channel", str(target_channel)),
+            ("index_channel", str(index_channel)),
+            ("kdf_check", crypto.passphrase_verifier(key)),
+        ))
+    return key
 
 
 def pinned_chunk_size(conn: sqlite3.Connection) -> int:

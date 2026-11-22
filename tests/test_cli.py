@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from tgvault import chunker, cli, limits, manifest, store
+from tgvault import api, chunker, cli, limits, manifest, store
 
 MASTER_KEY_ENV = "TGVAULT_TEST_PASSPHRASE"
 SOURCE_CHAT = 100
@@ -110,7 +110,9 @@ def test_init_then_archive_through_cli_fake_transport(
 
     [(channel, snapshot)] = transport.index_uploads
     assert channel == INDEX_CHANNEL
-    assert len(manifest.parse_manifest(snapshot)["files"]) == message_cap
+    mirrored = manifest.parse_manifest(snapshot)
+    assert mirrored["kdf"]["check"] == store.meta_get(conn, "kdf_check")
+    assert len(mirrored["files"]) == message_cap
 
     files = conn.execute("SELECT source_msg_id FROM files ORDER BY source_msg_id").fetchall()
     if message_cap == 1:
@@ -162,3 +164,56 @@ def test_scan_expect_count_mismatch_warns(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "warning" in out
+
+
+@pytest.mark.parametrize("command", ["archive", "serve", "restore", "verify"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cli_rejects_unverified_passphrase(
+    command, legacy, db_path, passphrase_env, tmp_path, monkeypatch, capsys,
+):
+    assert cli.main([
+        "init", "--db", db_path, "--target-channel", str(TARGET_CHANNEL),
+        "--index-channel", str(INDEX_CHANNEL), "--passphrase-env", passphrase_env,
+    ]) == 0
+    conn = store.connect(db_path)
+    if legacy:
+        with conn:
+            conn.execute("DELETE FROM meta WHERE key = 'kdf_check'")
+    else:
+        monkeypatch.setenv(passphrase_env, "wrong horse battery staple")
+
+    snapshot = tmp_path / "manifest.json"
+    out = tmp_path / "restored"
+    assert cli.main(["manifest", "--db", db_path, "--out", str(snapshot)]) == 0
+
+    def unexpected_work(*args, **kwargs):
+        pytest.fail("The command reached archive data or started the server")
+
+    monkeypatch.setattr(cli, "build_transport", unexpected_work)
+    monkeypatch.setattr(api, "serve", unexpected_work)
+
+    options = {
+        "archive": ["--db", db_path, "--source-chat", str(SOURCE_CHAT),
+                    "--min-id", "1", "--max-id", "1"],
+        "serve": ["--db", db_path],
+        "restore": ["--manifest", str(snapshot), "--out", str(out)],
+        "verify": ["--manifest", str(snapshot)],
+    }
+    assert cli.main([command, *options[command], "--passphrase-env", passphrase_env]) == 1
+    assert ("גרסה קודמת" if legacy else "סיסמה שגויה") in capsys.readouterr().err
+    assert not out.exists()
+    assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
+def test_cli_init_cannot_replace_existing_vault(db_path, passphrase_env, monkeypatch, capsys):
+    args = [
+        "init", "--db", db_path, "--target-channel", str(TARGET_CHANNEL),
+        "--index-channel", str(INDEX_CHANNEL), "--passphrase-env", passphrase_env,
+    ]
+    assert cli.main(args) == 0
+    conn = store.connect(db_path)
+    before = list(map(tuple, conn.execute("SELECT key, value FROM meta ORDER BY key")))
+    monkeypatch.setenv(passphrase_env, "wrong horse battery staple")
+    assert cli.main(args) == 1
+    assert "כבר מאותחלת" in capsys.readouterr().err
+    assert list(map(tuple, conn.execute("SELECT key, value FROM meta ORDER BY key"))) == before

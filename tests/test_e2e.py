@@ -4,7 +4,6 @@ with a different session (no shared local index DB, no shared account),
 and confirm every restored file's sha256 matches the original.
 """
 import asyncio
-import base64
 import hashlib
 import os
 from types import SimpleNamespace
@@ -123,19 +122,14 @@ async def test_archive_then_restore_with_different_session_matches_sha256(conn, 
 
 @pytest.mark.asyncio
 async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore(
-    conn, tmp_path, monkeypatch,
+    conn, tmp_path, monkeypatch, capsys,
 ):
     from tgvault import cli, telethon_io
 
     index_channel = -1002222222222
-    metadata = {
-        "index_channel": index_channel,
-        "target_channel": TARGET_CHANNEL,
-        "kdf_salt": base64.b64encode(KDF_SALT).decode(),
-        "kdf_t": KDF_T, "kdf_m": KDF_M, "kdf_p": KDF_P,
-    }
-    for key, value in metadata.items():
-        store.meta_set(conn, key, str(value))
+    key = store.initialize_vault(
+        conn, passphrase=PASSPHRASE, target_channel=TARGET_CHANNEL, index_channel=index_channel,
+    )
 
     originals = {i: os.urandom(4096) for i in range(1, 52)}
     source = [
@@ -188,7 +182,6 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
     writer = telethon_io.TelethonTransport(
         TelegramClient(writer=True), channel=TARGET_CHANNEL, chat=SOURCE_CHAT,
     )
-    key = crypto.derive_master_key(PASSPHRASE, KDF_SALT, KDF_T, KDF_M, KDF_P)
     job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
     result = await archive.run_job(
         conn, writer, job_id=job_id, source_chat=SOURCE_CHAT,
@@ -205,15 +198,25 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
     fresh = tmp_path / "fresh"
     fresh.mkdir()
     monkeypatch.chdir(fresh)
+    transport_channels = []
+
+    def reader_transport(args):
+        transport_channels.append(args.channel)
+        return telethon_io.TelethonTransport(TelegramClient(writer=False), channel=args.channel)
+
+    monkeypatch.setattr(cli, "build_transport", reader_transport)
+    restore_args = [
+        "restore", "--index-channel", str(index_channel), "--session", "reader",
+        "--out", "restored", "--passphrase-env", "TEST_VAULT_PASSPHRASE",
+    ]
+    monkeypatch.setenv("TEST_VAULT_PASSPHRASE", "wrong archive passphrase")
+    assert await asyncio.to_thread(cli.main, restore_args) == 1
+    assert "סיסמה שגויה" in capsys.readouterr().err
+    assert transport_channels == [index_channel]
+    assert not (fresh / "restored").exists()
+
     monkeypatch.setenv("TEST_VAULT_PASSPHRASE", PASSPHRASE)
-    monkeypatch.setattr(
-        cli, "build_transport",
-        lambda args: telethon_io.TelethonTransport(TelegramClient(writer=False), channel=args.channel),
-    )
-    status = await asyncio.to_thread(
-        cli.main, ["restore", "--index-channel", str(index_channel), "--session", "reader",
-                   "--out", "restored", "--passphrase-env", "TEST_VAULT_PASSPHRASE"],
-    )
+    status = await asyncio.to_thread(cli.main, restore_args)
     assert status == 0
     assert not (fresh / "tgvault.db").exists()
     assert {path.name: hashlib.sha256(path.read_bytes()).digest()

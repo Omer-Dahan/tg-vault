@@ -135,6 +135,7 @@ async def test_wrong_passphrase_is_401_and_installs_nothing(conn, client_factory
                 "/api/unlock", headers=auth_headers(), json={"passphrase": "totally wrong passphrase"},
             )
             assert resp.status_code == 401
+            assert resp.json()["detail"] == "סיסמה שגויה"
             assert restarted.state.master_key is None
 
             state = await restarted_client.get("/api/state", headers=auth_headers())
@@ -190,3 +191,17 @@ async def test_unlock_then_demo_reaches_fake_transport_with_source_chat(conn, cl
     assert [t.chat for t in holder] == [SOURCE_CHAT, None]
     [(channel, _)] = holder[0].index_uploads
     assert channel == INDEX_CHANNEL
+
+
+@pytest.mark.asyncio
+async def test_legacy_unlock_requires_recovery_and_leaves_verifier_missing(conn, client_factory):
+    store.meta_set(conn, "kdf_salt", "MDEyMzQ1Njc4OWFiY2RlZg==")
+    app = make_app(conn)
+    async with client_factory(app) as client:
+        response = await client.post(
+            "/api/unlock", headers=auth_headers(), json={"passphrase": PASSPHRASE},
+        )
+    assert response.status_code == 409
+    assert "גרסה קודמת" in response.json()["detail"]
+    assert app.state.master_key is None
+    assert store.meta_get(conn, "kdf_check") is None

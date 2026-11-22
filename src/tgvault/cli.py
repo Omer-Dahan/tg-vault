@@ -123,15 +123,15 @@ def _kdf_params(conn) -> tuple[bytes, int, int, int]:
     if salt_b64 is None:
         raise CliError("vault is not initialized; run `tgvault init` first")
     salt = base64.b64decode(salt_b64)
-    t = int(store.meta_get(conn, "kdf_t"))
-    m = int(store.meta_get(conn, "kdf_m"))
-    p = int(store.meta_get(conn, "kdf_p"))
+    t = int(store.meta_get(conn, "kdf_t") or crypto.DEFAULT_KDF_T)
+    m = int(store.meta_get(conn, "kdf_m") or crypto.DEFAULT_KDF_M)
+    p = int(store.meta_get(conn, "kdf_p") or crypto.DEFAULT_KDF_P)
     return salt, t, m, p
 
 
 def _master_key(conn, passphrase: str) -> bytes:
     salt, t, m, p = _kdf_params(conn)
-    return crypto.derive_master_key(passphrase, salt, t, m, p)
+    return crypto.unlock_key(passphrase, salt, t, m, p, store.meta_get(conn, "kdf_check"))
 
 
 def _target_channel(conn) -> int:
@@ -144,15 +144,10 @@ def _target_channel(conn) -> int:
 def cmd_init(args: argparse.Namespace) -> int:
     conn = store.connect(args.db)
     passphrase = _resolve_passphrase(args)
-    salt = os.urandom(16)
-    t, m, p = crypto.DEFAULT_KDF_T, crypto.DEFAULT_KDF_M, crypto.DEFAULT_KDF_P
-    crypto.derive_master_key(passphrase, salt, t, m, p)  # sanity-check it derives
-    store.meta_set(conn, "kdf_salt", base64.b64encode(salt).decode("ascii"))
-    store.meta_set(conn, "kdf_t", str(t))
-    store.meta_set(conn, "kdf_m", str(m))
-    store.meta_set(conn, "kdf_p", str(p))
-    store.meta_set(conn, "target_channel", str(args.target_channel))
-    store.meta_set(conn, "index_channel", str(args.index_channel))
+    store.initialize_vault(
+        conn, passphrase=passphrase,
+        target_channel=args.target_channel, index_channel=args.index_channel,
+    )
     print(f"initialized vault at {args.db}")
     return 0
 
@@ -253,6 +248,14 @@ def _read_manifest(path: str) -> dict:
         return manifest_mod.parse_manifest(f.read())
 
 
+def _manifest_key(manifest: dict, passphrase: str) -> bytes:
+    kdf = manifest["kdf"]
+    return crypto.unlock_key(
+        passphrase, manifest_mod.kdf_salt_bytes(manifest),
+        kdf["t"], kdf["m"], kdf["p"], kdf.get("check"),
+    )
+
+
 def cmd_restore(args: argparse.Namespace) -> int:
     _load_env_file(Path.cwd() / ENV_FILE_NAME)
     args.session = _resolve_session(args)
@@ -269,9 +272,7 @@ async def _restore(args: argparse.Namespace, passphrase: str) -> list[Path]:
         args.channel = args.index_channel
         index_transport = build_transport(args)
         manifest = await manifest_mod.fetch_latest_manifest(index_transport, args.index_channel)
-    salt = manifest_mod.kdf_salt_bytes(manifest)
-    kdf = manifest["kdf"]
-    master_key = crypto.derive_master_key(passphrase, salt, kdf["t"], kdf["m"], kdf["p"])
+    master_key = _manifest_key(manifest, passphrase)
     args.channel = manifest["target_channel"]
     transport = build_transport(args)
     return await restore_mod.restore(manifest, transport, master_key, args.out)
@@ -280,9 +281,7 @@ async def _restore(args: argparse.Namespace, passphrase: str) -> list[Path]:
 def cmd_verify(args: argparse.Namespace) -> int:
     manifest = _read_manifest(args.manifest)
     passphrase = _resolve_passphrase(args)
-    salt = manifest_mod.kdf_salt_bytes(manifest)
-    kdf = manifest["kdf"]
-    master_key = crypto.derive_master_key(passphrase, salt, kdf["t"], kdf["m"], kdf["p"])
+    master_key = _manifest_key(manifest, passphrase)
     args.channel = manifest["target_channel"]
     transport = build_transport(args)
     checked = asyncio.run(restore_mod.verify(manifest, transport, master_key, sample_size=args.sample))
@@ -452,7 +451,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (CliError, manifest_mod.ManifestError, restore_mod.RestoreError) as exc:
+    except (CliError, crypto.PassphraseError, store.VaultAlreadyInitialized,
+            manifest_mod.ManifestError, restore_mod.RestoreError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

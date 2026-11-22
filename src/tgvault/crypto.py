@@ -23,7 +23,9 @@ WIRE FORMAT (permanent — never change FRAME_SIZE for already-stored data):
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import math
 
 from argon2.low_level import Type, hash_secret_raw
@@ -65,6 +67,35 @@ def derive_master_key(passphrase: str, salt: bytes, t: int = DEFAULT_KDF_T,
         hash_len=_MASTER_KEY_LEN,
         type=Type.ID,
     )
+
+
+class PassphraseError(ValueError):
+    """A passphrase cannot be verified against the vault metadata."""
+
+
+class MissingVerifier(PassphraseError):
+    """The vault predates passphrase verification."""
+
+
+def passphrase_verifier(master_key: bytes) -> str:
+    # Preserve the verifier already written by web-created vaults.
+    return base64.b64encode(hmac.digest(master_key, b"tgvault", "sha256")).decode("ascii")
+
+
+def unlock_key(passphrase: str, salt: bytes, t: int, m: int, p: int,
+               verifier: str | None) -> bytes:
+    if verifier is None:
+        raise MissingVerifier(
+            "בנתוני הכספת מגרסה קודמת חסר מאמת סיסמה. אם יש אינדקס מקומי עם מאמת, "
+            "יש לייצא ממנו מניפסט חדש. אחרת, יש לשמור את האינדקס והארכיון הקיימים, "
+            "לשחזר את הקבצים בגרסה הקודמת עם הסיסמה המקורית ולארכב אותם בכספת חדשה."
+        )
+    key = derive_master_key(passphrase, salt, t, m, p)
+    if not isinstance(verifier, str) or not verifier.isascii() or not hmac.compare_digest(
+        passphrase_verifier(key), verifier,
+    ):
+        raise PassphraseError("סיסמה שגויה")
+    return key
 
 
 def derive_chunk_key(master_key: bytes, content_hash: bytes) -> bytes:

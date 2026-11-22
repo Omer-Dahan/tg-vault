@@ -18,10 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
-import hmac
 import json
-import os
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, replace
@@ -310,9 +307,6 @@ def create_app(
         if app.state.master_key is None:
             raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
 
-    def _kdf_check(key: bytes) -> str:
-        return base64.b64encode(hmac.new(key, b"tgvault", hashlib.sha256).digest()).decode("ascii")
-
     @app.get("/api/state")
     async def get_state(_: None = Depends(check_token)) -> dict[str, Any]:
         return {
@@ -367,19 +361,17 @@ def create_app(
         passphrase = body.get("passphrase") or ""
         target_channel = body.get("target_channel")
         index_channel = body.get("index_channel")
-        if len(passphrase) < MIN_PASSPHRASE_LEN:
+        if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE_LEN:
             raise HTTPException(400, "הסיסמה חייבת להיות לפחות 12 תווים")
         if target_channel is None or index_channel is None:
             raise HTTPException(400, "יש לבחור ערוץ מטרה וערוץ אינדקס")
-        salt = os.urandom(16)
-        key = crypto_mod.derive_master_key(passphrase, salt)
-        store_mod.meta_set(conn, "kdf_salt", base64.b64encode(salt).decode("ascii"))
-        store_mod.meta_set(conn, "kdf_t", str(crypto_mod.DEFAULT_KDF_T))
-        store_mod.meta_set(conn, "kdf_m", str(crypto_mod.DEFAULT_KDF_M))
-        store_mod.meta_set(conn, "kdf_p", str(crypto_mod.DEFAULT_KDF_P))
-        store_mod.meta_set(conn, "target_channel", str(int(target_channel)))
-        store_mod.meta_set(conn, "index_channel", str(int(index_channel)))
-        store_mod.meta_set(conn, "kdf_check", _kdf_check(key))
+        try:
+            key = store_mod.initialize_vault(
+                conn, passphrase=passphrase,
+                target_channel=int(target_channel), index_channel=int(index_channel),
+            )
+        except store_mod.VaultAlreadyInitialized as exc:
+            raise HTTPException(409, str(exc)) from exc
         manager.set_master_key(key)
         app.state.master_key = key
         return {"ok": True}
@@ -395,13 +387,16 @@ def create_app(
         t = int(store_mod.meta_get(conn, "kdf_t") or crypto_mod.DEFAULT_KDF_T)
         m = int(store_mod.meta_get(conn, "kdf_m") or crypto_mod.DEFAULT_KDF_M)
         p = int(store_mod.meta_get(conn, "kdf_p") or crypto_mod.DEFAULT_KDF_P)
-        key = crypto_mod.derive_master_key(passphrase, salt, t, m, p)
-        check = _kdf_check(key)
-        stored_check = store_mod.meta_get(conn, "kdf_check")
-        if stored_check is None:
-            store_mod.meta_set(conn, "kdf_check", check)
-        elif not hmac.compare_digest(check, stored_check):
+        if not isinstance(passphrase, str):
             raise HTTPException(401, "סיסמה שגויה")
+        try:
+            key = crypto_mod.unlock_key(
+                passphrase, salt, t, m, p, store_mod.meta_get(conn, "kdf_check"),
+            )
+        except crypto_mod.MissingVerifier as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except crypto_mod.PassphraseError as exc:
+            raise HTTPException(401, str(exc)) from exc
         manager.set_master_key(key)
         app.state.master_key = key
         return {"ok": True}

@@ -46,6 +46,10 @@ def build_manifest(conn: sqlite3.Connection, *, kdf_salt: bytes, kdf_t: int, kdf
         "files": [],
     }
 
+    verifier = store.meta_get(conn, "kdf_check")
+    if verifier is not None:
+        manifest["kdf"]["check"] = verifier
+
     files = conn.execute(
         "SELECT * FROM files ORDER BY created_at, id"
     ).fetchall()
