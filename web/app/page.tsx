@@ -9,6 +9,7 @@ import LiveState from "@/components/LiveState";
 export default function Home() {
   const [config] = useState(() => readApiConfig());
   const [job, setJob] = useState<JobRecord | null>(null);
+  const [sourceChat, setSourceChat] = useState("");
 
   useEffect(() => {
     getState(config)
@@ -22,9 +23,15 @@ export default function Home() {
 
   return (
     <div className="flex h-screen overflow-hidden">
-      <Sidebar config={config} />
+      <Sidebar config={config} onPick={(dialog) => setSourceChat(String(dialog.id))} />
       <main className="flex min-w-0 flex-1 flex-col">
-        <JobPanel config={config} job={job} onJobChange={setJob} />
+        <JobPanel
+          config={config}
+          job={job}
+          onJobChange={setJob}
+          sourceChat={sourceChat}
+          onSourceChatChange={setSourceChat}
+        />
         <div className="flex-1" />
         <LiveState config={config} onSnapshot={handleSnapshot} />
       </main>

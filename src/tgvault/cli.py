@@ -294,6 +294,7 @@ def _lan_ip() -> str:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     from . import api as api_mod
+    from . import dialogs as dialogs_mod
     from . import login as login_mod
     from . import telethon_io
 
@@ -317,12 +318,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
         ))
         if session_name else None
     )
+    dialogs_provider = None
+    if session_name:
+        session_path = login_mod.SESSIONS_DIR / f"{session_name}.session"
+        dialogs_cache = dialogs_mod.DialogsCache(
+            lambda: telethon_io.client_from_session_file(str(session_path)),
+        )
+        dialogs_cache.start()
+        dialogs_provider = dialogs_cache.provider
     app = api_mod.create_app(
         conn=conn,
         token=token,
         static_dir=WEB_OUT_DIR if WEB_OUT_DIR.is_dir() else None,
         approve=args.approve,
         transport_factory=transport_factory,
+        dialogs_provider=dialogs_provider,
         master_key=master_key,
         login_client_factory=telethon_io.TelethonLoginClient,
         sessions_dir=login_mod.SESSIONS_DIR,

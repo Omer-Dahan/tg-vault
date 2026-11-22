@@ -54,7 +54,13 @@ function DialogBadge({ dialog }: { dialog: DialogInfo }) {
   return null;
 }
 
-export default function Sidebar({ config }: { config: ApiConfig }) {
+export default function Sidebar({
+  config,
+  onPick,
+}: {
+  config: ApiConfig;
+  onPick?: (dialog: DialogInfo) => void;
+}) {
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [dialogs, setDialogs] = useState<DialogInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -108,14 +114,17 @@ export default function Sidebar({ config }: { config: ApiConfig }) {
           </h2>
           <ul className="flex flex-col gap-1">
             {dialogs.map((dialog) => (
-              <li
-                key={dialog.id}
-                className="flex items-center justify-between gap-2 rounded-md px-2 py-2 transition-colors hover:bg-[var(--panel-raised)]"
-              >
-                <span className="truncate text-sm text-[var(--text)]">
-                  {dialog.title}
-                </span>
-                <DialogBadge dialog={dialog} />
+              <li key={dialog.id}>
+                <button
+                  type="button"
+                  onClick={() => onPick?.(dialog)}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)]"
+                >
+                  <span className="truncate text-sm text-[var(--text)]">
+                    {dialog.title}
+                  </span>
+                  <DialogBadge dialog={dialog} />
+                </button>
               </li>
             ))}
             {dialogs.length === 0 && !error && (

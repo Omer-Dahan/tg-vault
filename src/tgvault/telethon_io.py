@@ -72,6 +72,17 @@ class TelethonLoginClient:
         await self._client.disconnect()
 
 
+def client_from_session_file(session_path: str) -> TelegramClient:
+    """Builds a bare, not-yet-connected `TelegramClient` from a saved session
+    file. Shared by `TelethonTransport` and anything else (e.g. the dialogs
+    cache) that needs a client bound to the same account without the
+    transport's `channel`/`chat` bookkeeping."""
+    api_id, api_hash = _api_credentials()
+    with open(session_path, "r") as f:
+        session_string = f.read()
+    return TelegramClient(StringSession(session_string), api_id, api_hash)
+
+
 class TelethonTransport:
     """Wraps an already-authorized `TelegramClient` for archive/scan/restore.
 
@@ -102,8 +113,7 @@ class TelethonTransport:
     @classmethod
     def from_session_file(cls, session_path: str, *, channel: int | str | None = None,
                            chat: int | str | None = None) -> "TelethonTransport":
-        with open(session_path, "r") as f:
-            return cls.from_session_string(f.read(), channel=channel, chat=chat)
+        return cls(client_from_session_file(session_path), channel=channel, chat=chat)
 
     def _require_channel(self) -> int | str:
         if self._channel is None:
