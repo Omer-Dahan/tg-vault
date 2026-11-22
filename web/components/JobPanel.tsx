@@ -95,7 +95,7 @@ export default function JobPanel({
           <label className="flex w-full flex-col gap-1 text-xs text-[var(--text-muted)]">
             צ׳אט מקור
             <input
-              className="w-full rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              className="w-full min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={sourceChat}
               onChange={(e) => onSourceChatChange(e.target.value)}
               placeholder="-100123456789"
@@ -106,7 +106,7 @@ export default function JobPanel({
           <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
             ערוץ יעד
             <input
-              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={targetChannel}
               onChange={(e) => setTargetChannel(e.target.value)}
               placeholder="-100987654321"
@@ -117,7 +117,7 @@ export default function JobPanel({
           <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
             ID מזערי
             <input
-              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={minId}
               onChange={(e) => setMinId(e.target.value)}
               placeholder="0"
@@ -128,7 +128,7 @@ export default function JobPanel({
           <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
             ID מרבי
             <input
-              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={maxId}
               onChange={(e) => setMaxId(e.target.value)}
               placeholder="999999999"
@@ -139,7 +139,7 @@ export default function JobPanel({
           <label className="col-span-1 flex w-full flex-col gap-1 text-xs text-[var(--text-muted)] sm:col-span-2">
             שולח ספציפי (אופציונלי)
             <input
-              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={senderId}
               onChange={(e) => setSenderId(e.target.value)}
               placeholder="ID משתמש"
@@ -187,7 +187,7 @@ export default function JobPanel({
               type="button"
               disabled={busy || !demoPassed}
               onClick={handleStart}
-              className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               הפעל
             </button>
@@ -203,7 +203,7 @@ export default function JobPanel({
             type="button"
             disabled={busy}
             onClick={() => run(() => pauseJob(config))}
-            className="rounded-md border border-[var(--warn)] px-4 py-2 text-sm font-medium text-[var(--warn)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-11 rounded-md border border-[var(--warn)] px-4 py-2 text-sm font-medium text-[var(--warn)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             השהה
           </button>
@@ -213,7 +213,7 @@ export default function JobPanel({
             type="button"
             disabled={busy}
             onClick={() => run(() => resumeJob(config))}
-            className="rounded-md border border-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-11 rounded-md border border-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             המשך
           </button>
@@ -223,7 +223,7 @@ export default function JobPanel({
             type="button"
             disabled={busy}
             onClick={() => run(() => stopJob(config))}
-            className="rounded-md border border-[var(--danger)] px-4 py-2 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-hover)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-11 rounded-md border border-[var(--danger)] px-4 py-2 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-hover)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             עצור
           </button>

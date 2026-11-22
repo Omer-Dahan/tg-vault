@@ -86,22 +86,23 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
       {step === "phone" && (
         <div className="flex flex-col gap-2">
           <input
-            className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="שם לחשבון"
           />
           <input
-            className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
             placeholder="+972500000000"
+            dir="ltr"
           />
           <button
             type="button"
             disabled={busy || !name || !phone}
             onClick={handleStart}
-            className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             שלח קוד
           </button>
@@ -111,7 +112,7 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
       {step === "code" && (
         <div className="flex flex-col gap-2">
           <input
-            className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
             value={code}
             onChange={(e) => setCode(e.target.value)}
             placeholder="קוד מטלגרם"
@@ -120,7 +121,7 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
             type="button"
             disabled={busy || !code}
             onClick={handleCode}
-            className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             אשר קוד
           </button>
@@ -131,7 +132,7 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
         <div className="flex flex-col gap-2">
           <input
             type="password"
-            className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="סיסמת אימות דו-שלבי"
@@ -140,7 +141,7 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
             type="button"
             disabled={busy || !password}
             onClick={handlePassword}
-            className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             אשר סיסמה
           </button>
@@ -153,7 +154,7 @@ export default function LoginPanel({ config }: { config: ApiConfig }) {
           <button
             type="button"
             onClick={reset}
-            className="rounded-md border border-[var(--border)] px-4 py-2 text-sm font-medium text-[var(--text)] transition-colors hover:bg-[var(--panel-raised)]"
+            className="min-h-11 rounded-md border border-[var(--border)] px-4 py-2 text-sm font-medium text-[var(--text)] transition-colors hover:bg-[var(--panel-raised)]"
           >
             הוסף חשבון נוסף
           </button>
