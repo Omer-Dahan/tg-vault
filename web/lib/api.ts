@@ -22,7 +22,6 @@ export interface JobRecord {
   done_ranges: number;
   total_ranges: number;
   error: string | null;
-  trial?: boolean;
   notice?: string | null;
 }
 
@@ -35,7 +34,7 @@ export interface ActivityFile {
 }
 
 export interface Activity {
-  kind: "job" | "trial";
+  kind: "job";
   step: string;
   step_label: string;
   file: ActivityFile | null;
@@ -101,7 +100,6 @@ export interface JobStartRequest {
   min_id: number;
   max_id: number;
   sender_id?: number;
-  trial?: boolean;
 }
 
 export interface ApiConfig {

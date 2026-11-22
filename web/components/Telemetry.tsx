@@ -11,7 +11,6 @@ const STEPS: { key: string; label: string }[] = [
   { key: "manifest", label: "מניפסט" },
 ];
 
-const TRIAL_FILES = 3; // archive.TRIAL_FILE_LIMIT on the server
 const MAX_SEGMENTS = 40;
 
 /** Segments for a done/total meter; long totals are bucketed so the row never overflows. */
@@ -132,7 +131,6 @@ export function NumbersPanel({ activity, job, rate }: { activity: Activity | und
       </section>
     );
   }
-  const trial = activity.kind === "trial";
   const [movedValue, movedUnit] = bytesParts(activity.bytes_archived + (activity.file?.bytes_done ?? 0));
   const [archivedValue, archivedUnit] = bytesParts(activity.bytes_archived);
   const [rateValue, rateUnit] = rate === null ? ["-", ""] : bytesParts(Math.max(0, Math.round(rate)));
@@ -140,7 +138,7 @@ export function NumbersPanel({ activity, job, rate }: { activity: Activity | und
   return (
     <section className="panel flex flex-col gap-[var(--s-4)]" aria-labelledby="num-h">
       <div className="ph !mb-0">
-        <h2 id="num-h">{trial ? "התקדמות ריצת הניסיון" : "התקדמות הגיבוי"}</h2>
+        <h2 id="num-h">התקדמות הגיבוי</h2>
         <span className="ltr mono text-[length:var(--t-sm)] text-[var(--ink-2)]">{percent}%</span>
       </div>
       <div className="well meter" role="img" aria-label={`${percent} אחוז`}>
@@ -152,8 +150,7 @@ export function NumbersPanel({ activity, job, rate }: { activity: Activity | und
         <Readout
           label="קבצים שנשמרו"
           value={count(activity.files_done)}
-          unit={trial ? `/ ${TRIAL_FILES}` : undefined}
-          note={!trial && job && job.total_ranges > 0 ? <>קטעי טווח <span className="ltr mono">{job.done_ranges}/{job.total_ranges}</span></> : undefined}
+          note={job && job.total_ranges > 0 ? <>קטעי טווח <span className="ltr mono">{job.done_ranges}/{job.total_ranges}</span></> : undefined}
         />
         <Readout label="הועבר בריצה" value={movedValue} unit={movedUnit} note={<>מתוכם הושלמו <span className="ltr mono">{archivedValue} {archivedUnit}</span></>} />
         <Readout label="קצב העלאה" value={rateValue} unit={rateUnit ? `${rateUnit}/s` : undefined} note="ממוצע 10 השניות האחרונות" />
