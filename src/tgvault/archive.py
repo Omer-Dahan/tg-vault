@@ -270,7 +270,9 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           sender_id: int | None,
                           settings: limits_mod.Settings, publisher: ManifestPublisher,
                           progress: ProgressTracker | None = None,
-                          plan: RunPlan | None = None) -> None:
+                          plan: RunPlan | None = None) -> int:
+    """Process one range; returns how many messages were skipped as already archived."""
+    skipped = 0
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     if progress is not None:
         progress.range_started(start_id, end_id)
@@ -280,7 +282,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
     if last_done is not None and last_done >= start_id:
         start_id = last_done + 1
         if start_id > end_id:
-            return
+            return skipped
     kinds = settings.media_kinds
     # media_kinds lets Telegram skip unwanted history server-side; _is_wanted
     # re-checks every message so an unwanted one is never downloaded.
@@ -297,6 +299,14 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             (job_id, message.id),
         ).fetchone()
         if already is not None:
+            continue
+
+        # Already in the index (any job): never download it again, and it costs no quota.
+        if conn.execute("SELECT 1 FROM files WHERE source_chat = ? AND source_msg_id = ?",
+                        (source_chat, message.id)).fetchone() is not None:
+            skipped += 1
+            if progress is not None:
+                progress.file_skipped()
             continue
 
         if plan is not None and plan.exhausted:
@@ -340,6 +350,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             progress.file_done(size)
             progress.step("manifest")
         await publisher.publish()
+    return skipped
 
 
 async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_chat: int,
@@ -370,11 +381,12 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     last_done = last_completed_id(conn, job_id)
     resumed_from = last_done + 1 if last_done is not None else None
 
+    skipped_total = 0
     settings = settings if settings is not None else limits_mod.Settings.load(conn)
     try:
         limits_mod.check_window(conn, settings)
     except limits_mod.OutsideWindow as exc:
-        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)
+        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
 
     try:
         _set_job_status(conn, job_id, "running")
@@ -384,7 +396,7 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
             if range_row is None:
                 break
             try:
-                await _process_range(
+                skipped_total += await _process_range(
                     conn, transport, job_id, range_row,
                     source_chat=source_chat, target_channel=target_channel,
                     master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
@@ -398,14 +410,14 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
 
         await publisher.publish(final=True)
         _set_job_status(conn, job_id, "done")
-        return {"job_id": job_id, "status": "done", "reason": None}|_resumed(resumed_from)
+        return {"job_id": job_id, "status": "done", "reason": None}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
     except limits_mod.OutsideWindow as exc:
-        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)
+        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
     except limits_mod.QuotaExceeded as exc:
-        return {"job_id": job_id, "status": "quota", "reason": str(exc)}|_resumed(resumed_from)
+        return {"job_id": job_id, "status": "quota", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
     except limits_mod.Blocked as exc:
         _set_job_status(conn, job_id, "blocked")
-        return {"job_id": job_id, "status": "blocked", "reason": str(exc)}|_resumed(resumed_from)
+        return {"job_id": job_id, "status": "blocked", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
 
 
 def _resumed(resumed_from: int | None) -> dict[str, int]:

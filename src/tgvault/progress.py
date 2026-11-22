@@ -40,6 +40,7 @@ class ProgressTracker:
         self.step_name = ""
         self.file: dict[str, Any] | None = None
         self.files_done = 0
+        self.files_skipped = 0
         self.bytes_archived = 0
         self.total_files: int | None = None
         self.total_ranges = 0
@@ -109,6 +110,10 @@ class ProgressTracker:
         self.bytes_archived += size
         self._publish()
 
+    def file_skipped(self) -> None:
+        self.files_skipped += 1
+        self._publish()
+
     def overall_percent(self) -> float:
         if self.total_files:
             done = self.files_done
@@ -139,12 +144,15 @@ class ProgressTracker:
             parts.append(f"התקדמות כוללת {percent:g}%")
         else:
             parts.append(f"הועלו {self.files_done} קבצים ({_format_bytes(self.bytes_archived)})")
+        if self.files_skipped:
+            parts.append(f"דולגו {self.files_skipped} קבצים שכבר בארכיון")
         return {
             "kind": self.kind,
             "step": self.step_name,
             "step_label": step_label,
             "file": file,
             "files_done": self.files_done,
+            "files_skipped": self.files_skipped,
             "bytes_archived": self.bytes_archived,
             "overall_percent": percent,
             "text": " · ".join(parts),

@@ -125,7 +125,7 @@ async def test_cli_archive_blocks_when_final_manifest_is_flooded(tmp_path, monke
             master_key=b"x" * 32, min_id=1, max_id=1,
             settings=limits.Settings(window_enabled=False),
         )
-        assert result == {"job_id": job_id, "status": "blocked", "reason": "טלגרם הגבילה את הפעילות"}
+        assert result == {"job_id": job_id, "status": "blocked", "reason": "טלגרם הגבילה את הפעילות", "skipped_archived": 0}
         assert conn.execute("SELECT status FROM jobs").fetchone()["status"] == "blocked"
 
 
