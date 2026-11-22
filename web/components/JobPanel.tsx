@@ -9,6 +9,7 @@ import {
   startJob,
   stopJob,
 } from "@/lib/api";
+import DemoPanel from "@/components/DemoPanel";
 
 function statusLabel(status: JobRecord["status"]): string {
   switch (status) {
@@ -43,8 +44,10 @@ export default function JobPanel({
   const [senderId, setSenderId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [demoPassedChat, setDemoPassedChat] = useState<string | null>(null);
 
   const hasActiveJob = job !== null && (job.status === "running" || job.status === "paused");
+  const demoPassed = sourceChat !== "" && demoPassedChat === sourceChat;
 
   async function run(action: () => Promise<{ job: JobRecord | null }>) {
     setBusy(true);
@@ -93,6 +96,8 @@ export default function JobPanel({
               value={sourceChat}
               onChange={(e) => setSourceChat(e.target.value)}
               placeholder="-100123456789"
+              dir="ltr"
+              inputMode="numeric"
             />
           </label>
           <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
@@ -102,6 +107,8 @@ export default function JobPanel({
               value={targetChannel}
               onChange={(e) => setTargetChannel(e.target.value)}
               placeholder="-100987654321"
+              dir="ltr"
+              inputMode="numeric"
             />
           </label>
           <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
@@ -111,6 +118,8 @@ export default function JobPanel({
               value={minId}
               onChange={(e) => setMinId(e.target.value)}
               placeholder="0"
+              dir="ltr"
+              inputMode="numeric"
             />
           </label>
           <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
@@ -120,6 +129,8 @@ export default function JobPanel({
               value={maxId}
               onChange={(e) => setMaxId(e.target.value)}
               placeholder="999999999"
+              dir="ltr"
+              inputMode="numeric"
             />
           </label>
           <label className="col-span-2 flex flex-col gap-1 text-xs text-[var(--text-muted)]">
@@ -129,6 +140,8 @@ export default function JobPanel({
               value={senderId}
               onChange={(e) => setSenderId(e.target.value)}
               placeholder="ID משתמש"
+              dir="ltr"
+              inputMode="numeric"
             />
           </label>
         </div>
@@ -152,16 +165,35 @@ export default function JobPanel({
         <p className="text-sm text-[var(--danger)]">{job.error}</p>
       )}
 
-      <div className="flex gap-2">
+      {!hasActiveJob && (
+        <DemoPanel
+          config={config}
+          sourceChat={sourceChat}
+          targetChannel={targetChannel}
+          minId={minId}
+          maxId={maxId}
+          senderId={senderId}
+          onResult={(passed, chat) => setDemoPassedChat(passed ? chat : null)}
+        />
+      )}
+
+      <div className="flex flex-col gap-2">
         {!hasActiveJob && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleStart}
-            className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            הפעל
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={busy || !demoPassed}
+              onClick={handleStart}
+              className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              הפעל
+            </button>
+            {!demoPassed && (
+              <span className="text-xs text-[var(--text-muted)]">
+                יש להריץ דמו מוצלח עבור צ׳אט המקור הזה לפני ההפעלה
+              </span>
+            )}
+          </>
         )}
         {job?.status === "running" && (
           <button

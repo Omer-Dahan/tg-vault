@@ -10,6 +10,7 @@ export default function DemoPanel({
   minId,
   maxId,
   senderId,
+  onResult,
 }: {
   config: ApiConfig;
   sourceChat: string;
@@ -17,6 +18,7 @@ export default function DemoPanel({
   minId: string;
   maxId: string;
   senderId?: string;
+  onResult?: (passed: boolean, sourceChat: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -34,6 +36,7 @@ export default function DemoPanel({
         ...(senderId ? { sender_id: Number(senderId) } : {}),
       });
       setResult(res);
+      onResult?.(res.passed, sourceChat);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
