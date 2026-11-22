@@ -40,6 +40,56 @@ def _resolve_passphrase(args: argparse.Namespace) -> str:
     return getpass.getpass("Passphrase: ")
 
 
+ENV_FILE_NAME = "telegram.env"
+
+
+def _load_env_file(path: Path) -> None:
+    """Load `KEY=VALUE` lines from an env file into `os.environ`.
+
+    Never overrides a variable that is already set, so an operator can still
+    override the file at the shell. Missing file is not an error: `serve` is
+    meant to run unattended across restarts, and a first run has no file yet.
+    """
+    if not path.is_file():
+        return
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def _resolve_session(args: argparse.Namespace) -> str | None:
+    """Pick a saved login session without requiring `--session` every run.
+
+    Falls back to `TGVAULT_SESSION` (settable via `telegram.env`) and, failing
+    that, to the one saved session on disk if there is exactly one — this is
+    what lets `tgvault serve` restart unattended after the first login.
+    """
+    from . import login as login_mod
+
+    session = getattr(args, "session", None) or os.environ.get("TGVAULT_SESSION")
+    if session:
+        return session
+    sessions_dir = login_mod.SESSIONS_DIR
+    if not sessions_dir.is_dir():
+        return None
+    candidates = sorted(sessions_dir.glob("*.session"))
+    if len(candidates) == 1:
+        return candidates[0].stem
+    if len(candidates) == 0:
+        return None
+    names = ", ".join(c.stem for c in candidates)
+    raise CliError(
+        f"multiple saved sessions found ({names}); pass --session <name> or "
+        f"set TGVAULT_SESSION in {ENV_FILE_NAME}"
+    )
+
+
 def build_transport(args: argparse.Namespace) -> Any:
     """Build the real Telethon-backed transport from a saved login session.
 
@@ -247,19 +297,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from . import login as login_mod
     from . import telethon_io
 
+    _load_env_file(Path(args.db).resolve().parent / ENV_FILE_NAME)
+    _load_env_file(Path.cwd() / ENV_FILE_NAME)
+
     conn = store.connect(args.db)
-    token = args.token or secrets.token_urlsafe(24)
+    token = args.token or os.environ.get("TGVAULT_TOKEN") or secrets.token_urlsafe(24)
+    if not args.passphrase_env:
+        args.passphrase_env = os.environ.get("TGVAULT_PASSPHRASE_ENV")
     master_key = None
     if args.passphrase_env:
         master_key = _master_key(conn, _resolve_passphrase(args))
     target_channel = None
     if store.meta_get(conn, "target_channel") is not None:
         target_channel = _target_channel(conn)
+    session_name = _resolve_session(args)
     transport_factory = (
         (lambda chat=None: telethon_io.TelethonTransport.from_session_file(
-            str(login_mod.SESSIONS_DIR / f"{args.session}.session"), channel=target_channel, chat=chat,
+            str(login_mod.SESSIONS_DIR / f"{session_name}.session"), channel=target_channel, chat=chat,
         ))
-        if args.session else None
+        if session_name else None
     )
     app = api_mod.create_app(
         conn=conn,
