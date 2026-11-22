@@ -360,3 +360,12 @@ export function eventsUrl(config: ApiConfig): string {
   const token = encodeURIComponent(config.token);
   return `${config.baseUrl}/api/events?token=${token}`;
 }
+
+export interface LogResponse {
+  available: boolean;
+  lines: string[];
+}
+
+export function getLog(config: ApiConfig, lines = 200): Promise<LogResponse> {
+  return request<LogResponse>(config, `/api/log?lines=${lines}`);
+}

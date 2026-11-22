@@ -31,6 +31,7 @@ from telethon.sessions import StringSession
 from telethon.tl.alltlobjects import LAYER
 
 from . import limits
+from .oplog import operation
 from .limits import Blocked, FloodPolicy, Settings
 from .login import SessionExpired, SessionBusy, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
@@ -437,22 +438,23 @@ class TelethonTransport:
     async def connect(self) -> None:
         if self._connected:
             return
-        if self._session_pool is not None:
-            assert self._session_path is not None
-            self._saved_session, self._wait_at_connect = await self._session_pool.connect(
-                self._session_path, self._settings,
-            )
-            self._client = self._saved_session.client
-            self._session_guard = self._saved_session.guard
-        elif self._saved_session is not None:
-            await self._saved_session.connect()
-        else:
-            try:
-                await self._client.connect()
-            except BaseException:
-                with suppress(Exception):
-                    await _disconnect(self._client)
-                raise
+        with operation("telegram.connect"):
+            if self._session_pool is not None:
+                assert self._session_path is not None
+                self._saved_session, self._wait_at_connect = await self._session_pool.connect(
+                    self._session_path, self._settings,
+                )
+                self._client = self._saved_session.client
+                self._session_guard = self._saved_session.guard
+            elif self._saved_session is not None:
+                await self._saved_session.connect()
+            else:
+                try:
+                    await self._client.connect()
+                except BaseException:
+                    with suppress(Exception):
+                        await _disconnect(self._client)
+                    raise
         self._connected = True
 
     async def disconnect(self) -> None:
@@ -508,14 +510,16 @@ class TelethonTransport:
     async def send_file(self, data: bytes, filename: str, caption: str, *,
                         channel: int | None = None) -> int:
         await self.connect()
-        async with self._session_guard():
-            buf = BytesIO(data)
-            buf.name = filename
-            message = await self._client.send_file(
-                await self._resolve_peer(self._require_channel() if channel is None else channel),
-                buf, caption=caption, force_document=True,
-            )
-            return message.id
+        target = self._require_channel() if channel is None else channel
+        with operation("telegram.send_file", channel=target, filename=filename, bytes=len(data)):
+            async with self._session_guard():
+                buf = BytesIO(data)
+                buf.name = filename
+                message = await self._client.send_file(
+                    await self._resolve_peer(target),
+                    buf, caption=caption, force_document=True,
+                )
+                return message.id
 
     async def download_media(self, message_id: int) -> bytes:
         target = self._chat if self._chat is not None else self._require_channel()
@@ -523,25 +527,27 @@ class TelethonTransport:
 
     async def _download_media(self, target: int | str, message_id: int) -> bytes:
         await self.connect()
-        async with self._session_guard():
-            peer = await self._resolve_peer(target)
-            message = await self._client.get_messages(peer, ids=message_id)
-            return await self._client.download_media(message, file=bytes)
+        with operation("telegram.download_media", chat=target, message_id=message_id):
+            async with self._session_guard():
+                peer = await self._resolve_peer(target)
+                message = await self._client.get_messages(peer, ids=message_id)
+                return await self._client.download_media(message, file=bytes)
 
     async def iter_messages(self, chat: int, min_id: int | None = None,
                              max_id: int | None = None, **kwargs: Any) -> AsyncIterator:
         await self.connect()
-        async with self._session_guard():
-            # Telethon uses exclusive bounds. At the ID ceiling, omit the upper
-            # bound because its exclusive offset would overflow a signed int.
-            call_kwargs = dict(
-                min_id=max(0, min_id - 1) if min_id is not None else 0,
-                max_id=(max_id + 1) if max_id is not None and max_id != MAX_MESSAGE_ID else 0,
-                **kwargs,
-            )
-            call_kwargs.setdefault("wait_time", 0)
-            peer = await self._resolve_peer(chat)
-            async for message in self._client.iter_messages(peer, **call_kwargs):
-                file = getattr(message, "file", None)
-                message.filename = getattr(file, "name", None) if file is not None else None
-                yield message
+        with operation("telegram.iter_messages", chat=chat, min_id=min_id, max_id=max_id):
+            async with self._session_guard():
+                # Telethon uses exclusive bounds. At the ID ceiling, omit the upper
+                # bound because its exclusive offset would overflow a signed int.
+                call_kwargs = dict(
+                    min_id=max(0, min_id - 1) if min_id is not None else 0,
+                    max_id=(max_id + 1) if max_id is not None and max_id != MAX_MESSAGE_ID else 0,
+                    **kwargs,
+                )
+                call_kwargs.setdefault("wait_time", 0)
+                peer = await self._resolve_peer(chat)
+                async for message in self._client.iter_messages(peer, **call_kwargs):
+                    file = getattr(message, "file", None)
+                    message.filename = getattr(file, "name", None) if file is not None else None
+                    yield message

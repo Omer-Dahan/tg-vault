@@ -6,6 +6,7 @@ import Sidebar from "@/components/Sidebar";
 import JobPanel from "@/components/JobPanel";
 import SettingsPanel from "@/components/SettingsPanel";
 import LiveState from "@/components/LiveState";
+import LogPanel from "@/components/LogPanel";
 import InitPanel from "@/components/InitPanel";
 import UnlockPanel from "@/components/UnlockPanel";
 import LoginPanel from "@/components/LoginPanel";
@@ -123,6 +124,7 @@ export default function Home() {
           onTargetChannelChange={setTargetChannel}
         />
         <SettingsPanel config={config} />
+        <LogPanel config={config} />
         <div className="flex-1" />
         <LiveState config={config} onSnapshot={handleSnapshot} />
       </main>

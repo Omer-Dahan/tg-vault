@@ -38,6 +38,7 @@ from . import crypto as crypto_mod
 from . import demo as demo_mod
 from . import limits as limits_mod
 from . import login as login_mod
+from . import oplog as oplog_mod
 from . import store as store_mod
 from .api_requests import (
     ArchiveBody, InitBody, LoginCodeBody, LoginPasswordBody, LoginStartBody,
@@ -45,12 +46,17 @@ from .api_requests import (
 )
 from .manifest import ManifestPublisher
 from .message_range import validate_scan_range
-from .progress import ProgressTracker
+from .progress import STEP_LABELS, ProgressTracker
+from .runs import SourceBusy, SourceRuns
 
 logger = logging.getLogger(__name__)
 DEMO_IDLE_TIMEOUT_SECONDS = 45
+JOB_IDLE_TIMEOUT_SECONDS = 60
+JOB_CLEANUP_TIMEOUT_SECONDS = 5
 DEMO_LOG_INTERVAL_SECONDS = 30
 DEMO_CLEANUP_TIMEOUT_SECONDS = 4
+JOB_KIND = "גיבוי"
+DEMO_KIND = "הדגמה"
 DEMO_STEPS = {
     "setup": "הכנת החיבור לטלגרם",
     "scan": "סריקת הודעות המקור",
@@ -175,6 +181,8 @@ class JobManager:
         self._pause_event.set()
         self._stop_requested = False
         self._subscribers: list[asyncio.Queue] = []
+        self._beat: Callable[[float], None] | None = None
+        self.runs = SourceRuns()
         self.progress = ProgressTracker(self._publish)
 
     def _recover_job(self) -> JobRecord | None:
@@ -234,6 +242,9 @@ class JobManager:
             self._subscribers.remove(queue)
 
     def _publish(self) -> None:
+        # Any visible progress (a step, a chunk) proves the run is alive.
+        if self._beat is not None:
+            self._beat(0)
         snap = self.snapshot()
         for queue in self._subscribers:
             queue.put_nowait(snap)
@@ -253,14 +264,19 @@ class JobManager:
         except limits_mod.OutsideWindow as exc:
             raise HTTPException(409, str(exc)) from exc
         transport = self._transport_factory(chat=source_chat)
-        archive_mod._ensure_schema(self._conn)
-        job_id = archive_mod.create_job(
-            self._conn, source_chat=source_chat, target_channel=target_channel,
-            api_range=(min_id, max_id), sender_id=sender_id,
-        )
-        total = self._conn.execute(
-            "SELECT COUNT(*) AS c FROM job_ranges WHERE job_id = ?", (job_id,)
-        ).fetchone()["c"]
+        self.runs.claim(source_chat, JOB_KIND)
+        try:
+            archive_mod._ensure_schema(self._conn)
+            job_id = archive_mod.create_job(
+                self._conn, source_chat=source_chat, target_channel=target_channel,
+                api_range=(min_id, max_id), sender_id=sender_id,
+            )
+            total = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM job_ranges WHERE job_id = ?", (job_id,)
+            ).fetchone()["c"]
+        except BaseException:
+            self.runs.release(source_chat)
+            raise
         self._job = JobRecord(
             id=job_id, source_chat=source_chat, target_channel=target_channel,
             min_id=min_id, max_id=max_id, sender_id=sender_id, total_ranges=total,
@@ -272,10 +288,46 @@ class JobManager:
         self._publish()
         return self.snapshot()
 
+    async def _watch(self, work: Any) -> Any:
+        """Await `work`, failing with TimeoutError when Telegram makes no progress for too long."""
+        loop = asyncio.get_running_loop()
+        deadline = asyncio.timeout(None)
+        active = False
+
+        def beat(wait: float = 0) -> None:
+            if active and not deadline.expired():
+                deadline.reschedule(loop.time() + JOB_IDLE_TIMEOUT_SECONDS + wait)
+
+        token = limits_mod.telegram_progress.set(beat)
+        self._beat = beat
+        try:
+            async with deadline:
+                active = True
+                beat()
+                return await work
+        finally:
+            active = False
+            self._beat = None
+            limits_mod.telegram_progress.reset(token)
+
+    def _stall_message(self) -> str:
+        label = STEP_LABELS.get(self.progress.step_name)
+        if label is None:
+            return TELEGRAM_TIMEOUT_MESSAGE
+        message = (f"המשימה נעצרה בשלב {label} כי טלגרם לא הגיבה "
+                   f"{JOB_IDLE_TIMEOUT_SECONDS:g} שניות.")
+        file = self.progress.file
+        if file and file.get("name"):
+            message += f' הקובץ שנתקע: "{file["name"]}".'
+        return message + " אפשר להפעיל משימה חדשה והיא תמשיך מהנקודה שנשמרה."
+
     async def _run(self, transport: Any) -> None:
         job = self._job
         assert job is not None
         status, reason = "done", None
+        started = asyncio.get_running_loop().time()
+        oplog_mod.ops_logger.info("job start job_id=%s source_chat=%s target_channel=%s ranges=%s",
+                                  job.id, job.source_chat, job.target_channel, job.total_ranges)
         self.progress.start("job", total_ranges=job.total_ranges, done_ranges=job.done_ranges)
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
@@ -289,22 +341,22 @@ class JobManager:
                 if range_row is None:
                     break
                 try:
-                    await archive_mod._process_range(
+                    await self._watch(archive_mod._process_range(
                         self._conn, transport, job.id, range_row,
                         source_chat=job.source_chat, target_channel=job.target_channel,
                         master_key=self._master_key, sender_id=job.sender_id,
                         settings=settings, publisher=publisher,
                         progress=self.progress,
-                    )
+                    ))
                 except limits_mod.QuotaExceeded:
                     # A smaller manifest may still fit after a file hits the byte cap.
                     with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
-                        await publisher.publish(final=True)
+                        await self._watch(publisher.publish(final=True))
                     raise
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
                 job.done_ranges += 1
                 self.progress.range_done()
-            await publisher.publish(final=True)
+            await self._watch(publisher.publish(final=True))
         except limits_mod.OutsideWindow as exc:
             status, reason = "waiting", str(exc)
         except limits_mod.QuotaExceeded as exc:
@@ -315,23 +367,32 @@ class JobManager:
         except limits_mod.Blocked as exc:
             status, reason = "blocked", str(exc)
         except TimeoutError:
-            status, reason = "error", TELEGRAM_TIMEOUT_MESSAGE
+            archive_mod._requeue_stale_claims(self._conn, job.id)
+            status, reason = "error", self._stall_message()
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
+            logger.exception("Job %s failed", job.id)
             status, reason = "error", str(exc)
         finally:
             try:
-                await store_mod.disconnect_transport(transport)
+                async with asyncio.timeout(JOB_CLEANUP_TIMEOUT_SECONDS):
+                    await store_mod.disconnect_transport(transport)
             except Exception as exc:
+                logger.exception("Job transport cleanup failed")
                 if reason is None:
-                    status, reason = "error", str(exc)
+                    status, reason = "error", str(exc) or TELEGRAM_TIMEOUT_MESSAGE
             job.flood_wait_seconds += getattr(transport, "flood_wait_seconds", 0)
             self._transport = None
+            self.runs.release(job.source_chat)
             self.progress.finish()
         if self._stop_requested:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             status, reason = "stopped", None
         archive_mod._set_job_status(self._conn, job.id, status)
         job.status, job.error = status, reason
+        level = logging.ERROR if status == "error" else logging.INFO
+        oplog_mod.ops_logger.log(level, "job end job_id=%s status=%s after %.1fs%s", job.id, status,
+                                 asyncio.get_running_loop().time() - started,
+                                 f" reason={reason}" if reason else "")
         self._publish()
 
     def _require_job(self) -> JobRecord:
@@ -365,6 +426,7 @@ class JobManager:
             if self._master_key is None:
                 raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
             transport = self._transport_factory(chat=job.source_chat)
+            self.runs.claim(job.source_chat, JOB_KIND)
             archive_mod._set_job_status(self._conn, job.id, "running")
             job.status = "running"
             job.error = None
@@ -409,6 +471,7 @@ def create_app(
     sessions_dir: str | Path | None = None,
     session_provider: Callable[[], Path] | None = None,
     telegram_lifespan: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+    log_path: str | Path | None = None,
 ) -> FastAPI:
     """Build the control API app.
 
@@ -470,6 +533,12 @@ def create_app(
     async def telegram_timeout(request: Request, exc: TimeoutError) -> JSONResponse:
         logger.error("TimeoutError serving %s %s", request.method, request.url.path, exc_info=exc)
         return JSONResponse(status_code=504, content={"detail": TELEGRAM_TIMEOUT_MESSAGE})
+
+    @app.exception_handler(SourceBusy)
+    async def source_busy(request: Request, exc: SourceBusy) -> JSONResponse:
+        oplog_mod.ops_logger.warning("refused %s %s: %s already running on source_chat=%s",
+                                     request.method, request.url.path, exc.kind, exc.source_chat)
+        return JSONResponse(status_code=409, content={"code": "source_busy", "detail": str(exc)})
 
     @app.exception_handler(login_mod.SessionExpired)
     async def session_expired(_request, exc: login_mod.SessionExpired) -> JSONResponse:
@@ -642,6 +711,11 @@ def create_app(
             "job": {"status": job["status"] if job else None},
         }
 
+    @app.get("/api/log")
+    async def get_log(lines: int = Query(default=200, ge=1, le=2000),
+                      _: None = Depends(check_token)) -> dict[str, Any]:
+        return {"available": log_path is not None, "lines": oplog_mod.tail(log_path, lines)}
+
     @app.get("/api/dialogs")
     async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
         provider = app.state.dialogs_provider
@@ -774,6 +848,7 @@ def create_app(
                 logger.exception("Demo transport cleanup failed")
 
         # A running job owns the live state; a demo launched beside it stays silent.
+        manager.runs.claim(body.source_chat, DEMO_KIND)
         tracker = manager.progress if not manager.progress.active else ProgressTracker(lambda: None)
         tracker.start("demo", total_files=demo_mod.DEMO_FILE_LIMIT)
         slow_log = loop.call_later(DEMO_LOG_INTERVAL_SECONDS, log_slow_demo)
@@ -799,12 +874,15 @@ def create_app(
                     async with deadline:
                         active = True
                         progress()
-                        return await demo_mod.run_demo(
-                            conn, transport, source_chat=body.source_chat, target_channel=body.target_channel,
-                            master_key=app.state.master_key, min_id=min_id, max_id=max_id,
-                            sender_id=body.sender_id, verify_transport_factory=verification_transport,
-                            on_step=step, progress=tracker,
-                        )
+                        with oplog_mod.operation("demo", source_chat=body.source_chat,
+                                                 target_channel=body.target_channel):
+                            return await demo_mod.run_demo(
+                                conn, transport, source_chat=body.source_chat,
+                                target_channel=body.target_channel,
+                                master_key=app.state.master_key, min_id=min_id, max_id=max_id,
+                                sender_id=body.sender_id, verify_transport_factory=verification_transport,
+                                on_step=step, progress=tracker,
+                            )
                 finally:
                     active = False
                     limits_mod.telegram_progress.reset(token)
@@ -835,6 +913,7 @@ def create_app(
             raise HTTPException(500, f"ההדגמה נכשלה בשלב {label}. פרטי התקלה נרשמו ביומן השרת.") from exc
         finally:
             slow_log.cancel()
+            manager.runs.release(body.source_chat)
             tracker.finish()
 
     @app.post("/api/job/start")

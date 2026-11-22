@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import archive as archive_mod
-from . import crypto, limits as limits_mod, manifest as manifest_mod, restore as restore_mod, store
+from . import crypto, limits as limits_mod, manifest as manifest_mod, oplog, restore as restore_mod, store
 from .login import SessionBusy, SessionExpired
 
 
@@ -355,6 +355,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     for path in env_files:
         _load_env_file(path, exclude="TGVAULT_SESSION")
 
+    log_path = oplog.setup_file_log(Path(args.db).resolve().parent / oplog.LOG_FILE_NAME)
     conn = store.connect(args.db)
     token = args.token or os.environ.get("TGVAULT_TOKEN") or secrets.token_urlsafe(24)
     if not args.passphrase_env:
@@ -413,6 +414,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         sessions_dir=login_mod.SESSIONS_DIR,
         session_provider=current_session,
         telegram_lifespan=telegram_lifespan,
+        log_path=log_path,
     )
     print(f"http://{_lan_ip()}:{args.port}/?token={token}")
     api_mod.serve(app, host=args.host, port=args.port)
