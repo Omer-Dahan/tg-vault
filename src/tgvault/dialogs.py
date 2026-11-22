@@ -74,6 +74,38 @@ async def fetch_dialogs(client: DialogsClient) -> list[dict[str, Any]]:
     return dialogs
 
 
+DESTINATION_KINDS = ("channel", "saved", "user")
+
+
+def manifest_destinations(dialogs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The chats the sealed manifest can be sent to, from a dialogs snapshot.
+
+    A channel, the account's own Saved Messages, or a one-to-one chat with a
+    regular user. Bots and groups are not offered. `kind` tells the screen what
+    to say about who can see the message; `shared` is true when another person
+    is in the chat. Channels come first, then Saved Messages, then people.
+    """
+    kinds = {"channel": 0, "saved": 1, "user": 2}
+    found: list[dict[str, Any]] = []
+    for dialog in dialogs:
+        if dialog.get("is_bot") or dialog.get("type") in ("bot", "group"):
+            continue
+        if dialog.get("type") == "channel":
+            kind = "channel"
+        elif dialog.get("type") == "user":
+            kind = "saved" if dialog.get("is_mine") else "user"
+        else:
+            continue
+        found.append({
+            "id": dialog["id"],
+            "title": dialog.get("title") or str(dialog["id"]),
+            "kind": kind,
+            "shared": kind == "user",
+        })
+    found.sort(key=lambda d: kinds[d["kind"]])
+    return found
+
+
 class DialogsCache:
     """Serves the last fetched dialogs list synchronously while fetches run
     as tasks on the server's own event loop. Telethon clients are loop-bound

@@ -1,7 +1,21 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { type ApiConfig, type DialogInfo, getDialogs, initVault } from "@/lib/api";
+import {
+  type ApiConfig,
+  type DestinationKind,
+  type DialogInfo,
+  type ManifestDestination,
+  getDialogs,
+  getManifestDestinations,
+  initVault,
+} from "@/lib/api";
+
+const KIND_LABEL: Record<DestinationKind, string> = {
+  channel: "ערוץ",
+  saved: "ההודעות השמורות שלי",
+  user: "שיחה אישית",
+};
 
 export default function InitPanel({
   config,
@@ -15,6 +29,7 @@ export default function InitPanel({
   const [targetChannel, setTargetChannel] = useState("");
   const [indexChannel, setIndexChannel] = useState("");
   const [channels, setChannels] = useState<DialogInfo[]>([]);
+  const [destinations, setDestinations] = useState<ManifestDestination[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -22,7 +37,13 @@ export default function InitPanel({
     getDialogs(config)
       .then((res) => setChannels(res.dialogs.filter((d) => d.type === "channel")))
       .catch(() => undefined);
+    getManifestDestinations(config)
+      .then((res) => setDestinations(res.destinations))
+      .catch(() => undefined);
   }, [config]);
+
+  const target = channels.find((c) => String(c.id) === targetChannel);
+  const index = destinations.find((d) => String(d.id) === indexChannel);
 
   async function handleCreate() {
     setError(null);
@@ -95,13 +116,31 @@ export default function InitPanel({
         value={indexChannel}
         onChange={(e) => setIndexChannel(e.target.value)}
       >
-        <option value="">ערוץ אינדקס (מניפסט)</option>
-        {channels.map((c) => (
-          <option key={c.id} value={c.id}>
-            {c.title}
+        <option value="">יעד המניפסט (האינדקס המוצפן)</option>
+        {destinations.map((d) => (
+          <option key={d.id} value={d.id}>
+            {d.title} · {KIND_LABEL[d.kind]}
           </option>
         ))}
       </select>
+
+      {target && index && (
+        <div className="well flex flex-col gap-1 p-3 text-sm text-[var(--text)]">
+          <p>
+            קבצי המדיה המוצפנים יישלחו אל <strong>{target.title}</strong>.
+          </p>
+          <p>
+            המניפסט המוצפן (שמות, גדלים ומזהי הודעות) יישלח אל <strong>{index.title}</strong>
+            {" "}({KIND_LABEL[index.kind]}). השחזור יעבוד מכל אחד מהיעדים האלה, ומקובץ מניפסט מקומי.
+          </p>
+          {index.shared && (
+            <p className="text-[var(--danger)]">
+              זו שיחה עם אדם נוסף: הוא יראה שהתקבל קובץ מוצפן ויוכל להעתיק אותו, אבל בלי הסיסמה אי אפשר
+              לקרוא אותו. אם תמחקו את השיחה, המניפסט יאבד משם.
+            </p>
+          )}
+        </div>
+      )}
 
       <button
         type="button"

@@ -156,6 +156,21 @@ export function getDialogs(config: ApiConfig): Promise<DialogsResponse> {
   return request<DialogsResponse>(config, "/api/dialogs");
 }
 
+export type DestinationKind = "channel" | "saved" | "user";
+
+export interface ManifestDestination {
+  id: number;
+  title: string;
+  kind: DestinationKind;
+  shared: boolean;
+}
+
+export function getManifestDestinations(
+  config: ApiConfig,
+): Promise<{ destinations: ManifestDestination[] }> {
+  return request<{ destinations: ManifestDestination[] }>(config, "/api/manifest-destinations");
+}
+
 export function refreshDialogs(config: ApiConfig): Promise<DialogsResponse> {
   return request<DialogsResponse>(config, "/api/dialogs/refresh", {
     method: "POST",

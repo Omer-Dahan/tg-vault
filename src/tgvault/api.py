@@ -37,6 +37,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import archive as archive_mod
 from . import catalog as catalog_mod
 from . import crypto as crypto_mod
+from . import dialogs as dialogs_mod
 from . import limits as limits_mod
 from . import login as login_mod
 from . import oplog as oplog_mod
@@ -683,6 +684,11 @@ def create_app(
     async def init_vault(body: InitBody, _: None = Depends(check_token)) -> dict[str, Any]:
         if store_mod.meta_get(conn, "kdf_salt") is not None:
             raise HTTPException(409, "הכספת כבר מאותחלת")
+        provider = app.state.dialogs_provider
+        dialogs = provider() if provider else []
+        allowed = {d["id"] for d in dialogs_mod.manifest_destinations(dialogs)}
+        if body.index_channel not in allowed and any(d["id"] == body.index_channel for d in dialogs):
+            raise HTTPException(400, "אי אפשר לשלוח את המניפסט לבוט או לקבוצה")
         try:
             key = store_mod.initialize_vault(
                 conn, passphrase=body.passphrase,
@@ -874,6 +880,11 @@ def create_app(
     async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
         provider = app.state.dialogs_provider
         return {"dialogs": provider() if provider else []}
+
+    @app.get("/api/manifest-destinations")
+    async def get_manifest_destinations(_: None = Depends(check_token)) -> dict[str, Any]:
+        provider = app.state.dialogs_provider
+        return {"destinations": dialogs_mod.manifest_destinations(provider() if provider else [])}
 
     @app.post("/api/dialogs/refresh")
     async def refresh_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
