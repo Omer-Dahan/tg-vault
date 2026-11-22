@@ -80,7 +80,7 @@ export default function JobPanel({
   const progress = job && job.total_ranges > 0 ? job.done_ranges / job.total_ranges : 0;
 
   return (
-    <section className="flex flex-col gap-5 border-b border-[var(--border)] bg-[var(--panel)] p-6">
+    <section className="flex w-full flex-col gap-5 border-b border-[var(--border)] bg-[var(--panel)] p-4 md:p-6">
       <div className="flex items-center justify-between">
         <h1 className="text-lg font-semibold text-[var(--text)]">ארכוב</h1>
         {job && (
@@ -91,11 +91,11 @@ export default function JobPanel({
       </div>
 
       {!hasActiveJob && (
-        <div className="grid grid-cols-2 gap-3">
-          <label className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label className="flex w-full flex-col gap-1 text-xs text-[var(--text-muted)]">
             צ׳אט מקור
             <input
-              className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={sourceChat}
               onChange={(e) => onSourceChatChange(e.target.value)}
               placeholder="-100123456789"
@@ -136,7 +136,7 @@ export default function JobPanel({
               inputMode="numeric"
             />
           </label>
-          <label className="col-span-2 flex flex-col gap-1 text-xs text-[var(--text-muted)]">
+          <label className="col-span-1 flex w-full flex-col gap-1 text-xs text-[var(--text-muted)] sm:col-span-2">
             שולח ספציפי (אופציונלי)
             <input
               className="rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"

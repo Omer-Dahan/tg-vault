@@ -22,9 +22,9 @@ export default function Home() {
   }
 
   return (
-    <div className="flex h-screen overflow-hidden">
+    <div className="flex h-screen flex-col overflow-y-auto md:flex-row md:overflow-hidden">
       <Sidebar config={config} onPick={(dialog) => setSourceChat(String(dialog.id))} />
-      <main className="flex min-w-0 flex-1 flex-col">
+      <main className="flex min-w-0 w-full flex-1 flex-col">
         <JobPanel
           config={config}
           job={job}

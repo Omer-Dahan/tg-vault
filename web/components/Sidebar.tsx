@@ -90,7 +90,7 @@ export default function Sidebar({
   }, [config]);
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--panel)]">
+    <aside className="flex h-64 w-full shrink-0 flex-col border-b border-[var(--border)] bg-[var(--panel)] md:h-full md:w-80 md:border-b-0 md:border-l">
       <div className="flex-1 overflow-y-auto scrollbar-thin">
         <LoginPanel config={config} />
 
