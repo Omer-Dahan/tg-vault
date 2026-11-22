@@ -234,3 +234,44 @@ async def test_session_pool_rejects_another_loop_before_waiting_for_its_lock(tmp
 
     async with pool._lock:
         await asyncio.wait_for(asyncio.to_thread(connect_from_thread), 1)
+
+
+@pytest.mark.asyncio
+async def test_multi_part_transfer_paces_only_message_level_requests():
+    from telethon import types
+
+    paced = []
+    sent = []
+    policy = limits.FloodPolicy(limits.Settings(delay_min_s=0, delay_max_s=0))
+    real_pace = policy.pace
+
+    async def counting_pace():
+        paced.append(1)
+        await real_pace()
+
+    policy.pace = counting_pace
+
+    def send(request, *, ordered=False):
+        sent.append(request)
+
+        def reply():
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(True)
+            return future
+
+        return [reply() for _ in request] if isinstance(request, list) else reply()
+
+    sender = telethon_io._PacedSender(send, policy)
+    location = types.InputDocumentFileLocation(id=1, access_hash=1, file_reference=b"", thumb_size="")
+    parts = [functions.upload.SaveBigFilePartRequest(file_id=1, file_part=i, file_total_parts=20, bytes=b"x")
+             for i in range(20)]
+    parts += [functions.upload.GetFileRequest(location=location, offset=i * 4096, limit=4096) for i in range(20)]
+    for part in parts:
+        await sender.send(part)
+    assert paced == []
+
+    await sender.send(functions.messages.SendMessageRequest(peer=types.InputPeerSelf(), message="done"))
+    for reply in sender.send(parts[:3]):  # an all-parts batch is not paced either
+        await reply
+    assert len(paced) == 1
+    assert len(sent) == len(parts) + 1 + 1

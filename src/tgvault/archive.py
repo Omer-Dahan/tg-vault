@@ -177,6 +177,17 @@ def announced_size(message: Any) -> int:
     return size if isinstance(size, int) else 0
 
 
+async def download_source(transport, message_id: int, path: Path) -> int:
+    """Fetch a source message's media into `path` (streamed when the transport can)
+    and return its size in bytes."""
+    to_disk = getattr(transport, "download_media_to", None)
+    if to_disk is not None:
+        await to_disk(message_id, path)
+    else:
+        path.write_bytes(await transport.download_media(message_id))
+    return path.stat().st_size
+
+
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
@@ -205,20 +216,19 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         if progress is not None:
             progress.step("download", message.id)
             progress.file_info(filename, announced_size(message))
-        data = await transport.download_media(message.id)
-        if progress is not None:
-            progress.file_info(filename, len(data))
-
-        def checkpoint(file_id: str) -> None:
-            conn.execute(
-                "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
-                "VALUES (?, ?, ?, ?)",
-                (job_id, message.id, file_id, int(time.time())),
-            )
-
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
-            path.write_bytes(data)
+            size = await download_source(transport, message.id, path)
+            if progress is not None:
+                progress.file_info(filename, size)
+
+            def checkpoint(file_id: str) -> None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (job_id, message.id, file_id, int(time.time())),
+                )
+
             if progress is not None:
                 progress.step("archive")
             await _store_locked(
@@ -228,7 +238,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 on_progress=progress.chunk if progress is not None else None,
             )
         if progress is not None:
-            progress.file_done(len(data))
+            progress.file_done(size)
             progress.step("manifest")
         await publisher.publish()
 

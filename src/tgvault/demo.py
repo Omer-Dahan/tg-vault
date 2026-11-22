@@ -111,21 +111,23 @@ async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_c
     publisher = ManifestPublisher(conn, transport, target_channel, settings)
     results: list[dict[str, Any]] = []
     step("scan")
-    async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
-        if not archive_mod._is_wanted(message, sender_id):
-            continue
-
+    candidates = [
+        message async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id)
+        if archive_mod._is_wanted(message, sender_id)
+    ]
+    # Small files first keep the demo quick; unknown sizes go last, ties keep message order.
+    candidates.sort(key=lambda m: (archive_mod.announced_size(m) == 0, archive_mod.announced_size(m)))
+    for message in candidates:
         started = time.monotonic()
         filename = getattr(message, "filename", None) or f"{message.id}.bin"
         step("download", message.id)
         if progress is not None:
             progress.file_info(filename, archive_mod.announced_size(message))
-        data = await transport.download_media(message.id)
-        if progress is not None:
-            progress.file_info(filename, len(data))
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
-            path.write_bytes(data)
+            size = await archive_mod.download_source(transport, message.id, path)
+            if progress is not None:
+                progress.file_info(filename, size)
             step("archive", message.id)
             row = await archive_mod._store_locked(
                 conn, transport, path, master_key, target_channel,
@@ -176,7 +178,6 @@ async def _run_files(conn, transport, *, job_id: str, source_chat: int, target_c
             progress.file_done(row["size"])
         if len(results) == DEMO_FILE_LIMIT:
             break
-        step("scan")
 
     step("manifest")
     await publisher.publish(final=True)

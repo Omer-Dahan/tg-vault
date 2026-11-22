@@ -227,7 +227,10 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
             return FakeMessage(ids, data=b"partial")
 
         async def download_media(self, message, *, file):
-            return b"partial"
+            if file is bytes:
+                return b"partial"
+            Path(file).write_bytes(b"partial")
+            return file
 
         async def send_file(self, *args, **kwargs):
             return SimpleNamespace(id=100)
@@ -413,7 +416,10 @@ async def test_browser_operations_share_one_connection(served_vault, monkeypatch
             return uploads[ids]
 
         async def download_media(self, message, *, file):
-            return message
+            if file is bytes:
+                return message
+            Path(file).write_bytes(message)
+            return file
 
         async def send_file(self, channel, buf, **kwargs):
             assert self.connected

@@ -140,3 +140,39 @@ async def test_demo_does_not_pass_with_fewer_than_three_files(conn):
             conn, transport, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL,
             master_key=MASTER_KEY, min_id=1, max_id=1,
         )
+
+
+class SizedMessage(FakeMessage):
+    def __init__(self, id, size, **kwargs):
+        super().__init__(id, out=True, data=os.urandom(size), **kwargs)
+        self.file_size = size
+
+
+@pytest.mark.asyncio
+async def test_demo_picks_small_files_first_and_streams_downloads_to_disk(conn):
+    chunk_size = store.pinned_chunk_size(conn)
+    messages = [
+        SizedMessage(1, chunk_size * 4, filename="huge.bin"),
+        SizedMessage(2, 300, filename="small2.bin"),
+        SizedMessage(3, chunk_size * 2, filename="mid.bin"),
+        SizedMessage(4, 100, filename="small1.bin"),
+        SizedMessage(5, 500, filename="small3.bin"),
+    ]
+    transport = FakeTransport(messages)
+    streamed = []
+
+    async def download_media_to(message_id, path):
+        streamed.append(message_id)
+        path.write_bytes(transport._messages[message_id].data)
+
+    transport.download_media_to = download_media_to
+
+    report = await demo.run_demo(
+        conn, transport, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL,
+        master_key=MASTER_KEY, min_id=1, max_id=5,
+    )
+
+    assert [f["name"] for f in report["files"]] == ["small1.bin", "small2.bin", "small3.bin"]
+    assert streamed == [4, 2, 5]
+    assert 1 not in transport.downloaded_ids and 3 not in transport.downloaded_ids
+    assert report["passed"] is True

@@ -49,6 +49,19 @@ def _observe_reply(reply: asyncio.Task) -> None:
         reply.exception()
 
 
+# File parts move at connection speed; only message-level requests are paced.
+_TRANSFER_PARTS = (
+    functions.upload.SaveFilePartRequest, functions.upload.SaveBigFilePartRequest,
+    functions.upload.GetFileRequest, functions.upload.GetCdnFileRequest,
+)
+
+
+def _needs_pacing(request) -> bool:
+    if utils.is_list_like(request):
+        return any(_needs_pacing(item) for item in request)
+    return not isinstance(request, _TRANSFER_PARTS)
+
+
 class _PacedSender:
     """Preserve Telethon's single and batched sender return shapes."""
 
@@ -58,6 +71,8 @@ class _PacedSender:
 
     def send(self, request, *, ordered=False):
         async def submit():
+            if not _needs_pacing(request):
+                return self._send(request, ordered=ordered)
             settings = self._policy.settings
             pacing_budget = settings.flood_wait_max_s + settings.delay_max_s + RPC_TIMEOUT_SECONDS
             try:
@@ -506,6 +521,17 @@ class TelethonTransport:
 
     async def download_storage_media(self, message_id: int) -> bytes:
         return await self._download_media(self._require_channel(), message_id)
+
+    async def download_media_to(self, message_id: int, path: Path) -> None:
+        """Stream a source message's media straight to `path` without holding it in memory."""
+        target = self._chat if self._chat is not None else self._require_channel()
+        await self.connect()
+        with operation("telegram.download_media", chat=target, message_id=message_id, to_disk=True):
+            async with self._session_guard():
+                peer = await self._resolve_peer(target)
+                message = await self._client.get_messages(peer, ids=message_id)
+                if await self._client.download_media(message, file=str(path)) is None:
+                    raise RuntimeError(f"message {message_id} has no downloadable media")
 
     async def send_file(self, data: bytes, filename: str, caption: str, *,
                         channel: int | None = None) -> int:
