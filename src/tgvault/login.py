@@ -20,6 +20,8 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any, Callable, Protocol
 
+from .limits import Blocked
+
 _session_lock = Lock()
 
 SESSIONS_DIR = Path.home() / ".tgvault" / "sessions"
@@ -100,9 +102,12 @@ class LoginManager:
         login_id = secrets.token_urlsafe(16)
         session_path = self._sessions_dir / f"{name}.session"
         client = self._client_factory(str(session_path))
-        await client.connect()
         try:
+            await client.connect()
             await client.send_code_request(phone)
+        except Blocked:
+            await client.disconnect()
+            raise
         except Exception as exc:
             await client.disconnect()
             raise LoginError("failed to send login code") from exc
@@ -120,6 +125,9 @@ class LoginManager:
             await client.sign_in(phone=pending["phone"], code=code)
         except SessionPasswordNeededError:
             return {"login_id": login_id, "status": "password_needed"}
+        except Blocked:
+            await self._abort(login_id)
+            raise
         except Exception as exc:
             await self._abort(login_id)
             raise LoginError("invalid code") from exc
@@ -131,6 +139,9 @@ class LoginManager:
         client = pending["client"]
         try:
             await client.sign_in(password=password)
+        except Blocked:
+            await self._abort(login_id)
+            raise
         except Exception as exc:
             await self._abort(login_id)
             raise LoginError("invalid password") from exc

@@ -20,6 +20,7 @@ import os
 import secrets
 import socket
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -122,7 +123,13 @@ def build_transport(args: argparse.Namespace) -> Any:
         raise CliError(f"no saved session named {session_name!r} at {session_path}")
     channel = getattr(args, "channel", None)
     chat = getattr(args, "source_chat", None)
-    return telethon_io.TelethonTransport.from_session_file(str(session_path), channel=channel, chat=chat)
+    settings = None
+    if getattr(args, "db", None) is not None:
+        with closing(store.connect(args.db)) as conn:
+            settings = limits_mod.Settings.load(conn)
+    return telethon_io.TelethonTransport.from_session_file(
+        str(session_path), channel=channel, chat=chat, settings=settings,
+    )
 
 
 def _kdf_params(conn) -> tuple[bytes, int, int, int]:
@@ -208,6 +215,9 @@ def cmd_archive(args: argparse.Namespace) -> int:
         settings=limits_mod.Settings.load(conn),
     ))
     print(f"job {job_id} {result['status']}" + (f": {result['reason']}" if result["reason"] else ""))
+    waited = getattr(transport, "flood_wait_seconds", 0)
+    if waited:
+        print(f"זמן המתנה בעקבות הגבלות טלגרם: {waited:g} שניות")
     return 0
 
 
@@ -350,6 +360,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         try:
             return telethon_io.TelethonTransport.from_session_file(
                 str(session_path), channel=_current_target_channel(), chat=chat,
+                settings=limits_mod.Settings.load(conn),
             )
         except FileNotFoundError as exc:
             raise HTTPException(409, api_mod.NO_SESSION_MESSAGE) from exc
@@ -359,7 +370,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return int(value) if value is not None else None
 
     def _dialogs_client_factory() -> Any:
-        return telethon_io.SavedSessionClient(str(current_session()))
+        session = current_session()
+        # The dialog cache runs on a separate thread.
+        with closing(store.connect(args.db)) as dialogs_conn:
+            settings = limits_mod.Settings.load(dialogs_conn)
+        return telethon_io.SavedSessionClient(str(session), settings=settings)
+
+    def login_client_factory(session_path: str) -> Any:
+        return telethon_io.TelethonLoginClient(session_path, settings=limits_mod.Settings.load(conn))
 
     dialogs_cache = dialogs_mod.DialogsCache(_dialogs_client_factory)
     dialogs_cache.start()
@@ -372,7 +390,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         dialogs_provider=dialogs_cache.provider,
         dialogs_refresh=dialogs_cache.refresh_now,
         master_key=master_key,
-        login_client_factory=telethon_io.TelethonLoginClient,
+        login_client_factory=login_client_factory,
         sessions_dir=login_mod.SESSIONS_DIR,
         session_provider=current_session,
     )
@@ -467,7 +485,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (CliError, crypto.PassphraseError, store.VaultAlreadyInitialized,
-            manifest_mod.ManifestError, restore_mod.RestoreError, SessionExpired) as exc:
+            manifest_mod.ManifestError, restore_mod.RestoreError, SessionExpired,
+            limits_mod.Blocked) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

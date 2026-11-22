@@ -74,7 +74,7 @@ def served_vault(tmp_path, monkeypatch):
     monkeypatch.setattr(login, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(dialogs, "DEFAULT_STORAGE_PATH", tmp_path / "dialogs.json")
     monkeypatch.setattr(dialogs.DialogsCache, "start", lambda self: None)
-    monkeypatch.setattr(telethon_io, "TelethonLoginClient", FakeLoginClient)
+    monkeypatch.setattr(telethon_io, "TelethonLoginClient", lambda path, **kwargs: FakeLoginClient(path))
     monkeypatch.setattr(cli, "_lan_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
 
@@ -88,7 +88,7 @@ def served_vault(tmp_path, monkeypatch):
     used_sessions = []
     uploads = {}
 
-    def from_session_file(path, *, channel, chat):
+    def from_session_file(path, *, channel, chat, settings):
         session = Path(path)
         assert session.is_file()
         used_sessions.append(session.stem)
@@ -230,7 +230,7 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
         monkeypatch.setenv("TGVAULT_API_ID", "1")
         monkeypatch.setenv("TGVAULT_API_HASH", "fake")
         # A real transport with an in-memory Telegram client, no network or credentials.
-        monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args: DeadClient())
+        monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: DeadClient())
         monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
         monkeypatch.setattr(real_transport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
         start = await client.post("/api/job/start", json=SCAN)
@@ -287,7 +287,7 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
             pass
 
     client, _ = served_vault()
-    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args: Client())
+    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: Client())
     monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
     monkeypatch.setattr(telethon_io.TelethonTransport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
     async with client:
@@ -332,7 +332,7 @@ async def test_dialogs_refresh_retires_unauthorized_session(served_vault, monkey
         async def disconnect(self):
             first_fetch_done.set()
 
-    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args: Client())
+    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: Client())
     monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
     client, _ = served_vault()
     async with client:

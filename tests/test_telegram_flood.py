@@ -1,0 +1,154 @@
+from collections import deque
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from telethon import errors, functions
+from telethon.client import users
+from telethon.sessions import StringSession
+
+from tgvault import archive, limits, store, telethon_io
+from tgvault.api import JobManager
+
+
+class Sender:
+    """Feed real Telethon RPC handling without opening a connection."""
+
+    def __init__(self, outcomes):
+        self.outcomes = deque(outcomes)
+        self.requests = []
+
+    async def send(self, request, *, ordered=False):
+        self.requests.append(request)
+        outcome = self.outcomes.popleft()
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def wait(seconds):
+    return errors.FloodWaitError(request=None, capture=seconds)
+
+
+@pytest.fixture
+def sleep(monkeypatch):
+    now = 0
+
+    async def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    mock = AsyncMock(side_effect=advance)
+    monkeypatch.setattr(users, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(limits, "asyncio", SimpleNamespace(sleep=mock))
+    return mock
+
+
+@pytest.mark.asyncio
+async def test_telethon_retries_two_waits_on_the_same_rpc(sleep):
+    client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
+    request = functions.help.GetConfigRequest()
+    reply = object()
+    sender = Sender([wait(2), wait(3), reply])
+
+    assert client.flood_sleep_threshold == 0
+    assert await client._call(sender, request) is reply
+    assert sender.requests == [request, request, request]
+    assert [call.args for call in sleep.await_args_list] == [(2,), (3,)]
+    assert client.flood_policy.wait_seconds == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcomes, expected_wait", [
+    ([wait(301)], 0),
+    ([wait(200), wait(101)], 200),
+    ([errors.PeerFloodError(request=None)], 0),
+])
+async def test_listing_blocks_job_and_retains_its_checkpoint(tmp_path, sleep, outcomes, expected_wait):
+    with store.connect(tmp_path / "vault.db") as conn:
+        settings = limits.Settings(window_enabled=False)
+        settings.save(conn)
+        sender = Sender([*outcomes, []])
+
+        def factory(*, chat):
+            client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
+            client.flood_sleep_threshold = 0
+            client.connect = AsyncMock()
+            client.get_dialogs = AsyncMock(return_value=[])
+
+            async def iter_messages(*args, **kwargs):
+                for message in await client._call(sender, functions.help.GetConfigRequest()):
+                    yield message
+
+            client.iter_messages = iter_messages
+            return telethon_io.TelethonTransport(client, chat=chat)
+
+        manager = JobManager(conn, transport_factory=factory, master_key=b"x" * 32)
+        started = manager.start(source_chat=4, target_channel=5, min_id=1, max_id=1)["job"]
+        await manager._task
+        blocked = manager.snapshot()["job"]
+        assert blocked["status"] == "blocked"
+        assert blocked["done_ranges"] == 0
+        assert "טלגרם" in blocked["error"]
+        assert blocked["flood_wait_seconds"] == expected_wait
+        assert sum(call.args[0] for call in sleep.await_args_list) == expected_wait
+        assert conn.execute("SELECT status FROM jobs").fetchone()["status"] == "blocked"
+
+        assert manager.resume()["job"]["id"] == started["id"]
+        await manager._task
+        done = manager.snapshot()["job"]
+        assert done["status"] == "done"
+        assert done["done_ranges"] == 1
+        assert done["flood_wait_seconds"] == expected_wait
+
+
+@pytest.mark.asyncio
+async def test_cli_archive_blocks_when_final_manifest_is_flooded(tmp_path, monkeypatch):
+    async def publish(self, *, final=False):
+        if final:
+            raise limits.Blocked("טלגרם הגבילה את הפעילות")
+
+    monkeypatch.setattr(archive.ManifestPublisher, "publish", publish)
+    with store.connect(tmp_path / "vault.db") as conn:
+        job_id = archive.create_job(conn, source_chat=4, target_channel=5)
+
+        class Transport:
+            async def iter_messages(self, *args, **kwargs):
+                for message in []:
+                    yield message
+
+        result = await archive.run_job(
+            conn, Transport(), job_id=job_id, source_chat=4, target_channel=5,
+            master_key=b"x" * 32, min_id=1, max_id=1,
+            settings=limits.Settings(window_enabled=False),
+        )
+        assert result == {"job_id": job_id, "status": "blocked", "reason": "טלגרם הגבילה את הפעילות"}
+        assert conn.execute("SELECT status FROM jobs").fetchone()["status"] == "blocked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["send_file", "download_media"])
+async def test_file_transfer_retries_only_the_failed_rpc(method, sleep):
+    client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
+    client.flood_sleep_threshold = 0
+    client.connect = AsyncMock()
+    client.get_dialogs = AsyncMock(return_value=[])
+    client.get_messages = AsyncMock(return_value=object())
+    result = SimpleNamespace(id=77) if method == "send_file" else b"payload"
+    sender = Sender([None, wait(2), result])
+    first = functions.help.GetConfigRequest()
+    second = functions.help.GetNearestDcRequest()
+
+    async def transfer(*args, **kwargs):
+        await client._call(sender, first)
+        return await client._call(sender, second)
+
+    setattr(client, method, transfer)
+    transport = telethon_io.TelethonTransport(client, channel=5)
+    if method == "send_file":
+        assert await transport.send_file(b"payload", "file.bin", "") == 77
+    else:
+        assert await transport.download_media(77) == b"payload"
+    assert sender.requests == [first, second, second]
+    assert transport.flood_wait_seconds == 2
+    sleep.assert_awaited_once_with(2)

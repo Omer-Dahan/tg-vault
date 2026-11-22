@@ -16,18 +16,74 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from telethon import TelegramClient
+from telethon import TelegramClient as BaseTelegramClient
 from telethon.errors import (
     AuthKeyDuplicatedError, AuthKeyInvalidError, AuthKeyUnregisteredError,
-    FloodWaitError, PeerFloodError, SessionExpiredError, SessionRevokedError,
+    FloodError, MultiError, PeerFloodError, SessionExpiredError, SessionRevokedError,
     UserDeactivatedBanError, UserDeactivatedError,
 )
 from telethon.errors import SessionPasswordNeededError as TelethonSessionPasswordNeededError
 from telethon.sessions import StringSession
 
 from . import accounts as accounts_mod
+from .limits import Blocked, FloodPolicy, Settings
 from .login import SessionExpired, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
+
+
+_FLOOD_ERRORS = (FloodError, PeerFloodError)
+
+
+class TelegramClient(BaseTelegramClient):
+    def __init__(self, session: StringSession, api_id: int, api_hash: str, *,
+                 settings: Settings | None = None) -> None:
+        super().__init__(session, api_id, api_hash, flood_sleep_threshold=0)
+        self.flood_policy = FloodPolicy(settings if settings is not None else Settings())
+
+    async def _with_flood_policy(self, operation):
+        async def request():
+            try:
+                return await operation()
+            except PeerFloodError as exc:
+                raise accounts_mod.PeerFloodError() from exc
+            except FloodError as exc:
+                seconds = getattr(exc, "seconds", None)
+                if seconds is not None:
+                    raise accounts_mod.FloodWait(seconds) from exc
+                raise Blocked("טלגרם הגבילה את הפעילות וסירבה לבקשה. יש לבדוק את מצב החשבון.") from exc
+            except MultiError as exc:
+                # Some requests in a batch may already have succeeded.
+                if any(isinstance(error, _FLOOD_ERRORS) for error in exc.exceptions):
+                    raise Blocked("טלגרם הגבילה אוסף בקשות. הריצה נעצרה לאחר ביצוע חלקי.") from exc
+                raise
+
+        return await self.flood_policy.call(request)
+
+    async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        # Retry the same RPC, preserving upload IDs, pagination and download offsets.
+        call = super()._call
+        return await self._with_flood_policy(
+            lambda: call(sender, request, ordered=ordered, flood_sleep_threshold=0)
+        )
+
+    async def connect(self):
+        # The initial layer negotiation goes directly through the sender.
+        connect = super().connect
+
+        async def negotiate():
+            try:
+                return await connect()
+            except (*_FLOOD_ERRORS, Blocked):
+                with suppress(Exception):
+                    await self.disconnect()
+                raise
+
+        return await self._with_flood_policy(negotiate)
+
+    async def _create_exported_sender(self, dc_id):
+        # Authorization import for cross-DC downloads also bypasses _call.
+        create = super()._create_exported_sender
+        return await self._with_flood_policy(lambda: create(dc_id))
 
 
 class ConfigError(Exception):
@@ -54,9 +110,9 @@ class TelethonLoginClient:
     `session_string()` for the manager to persist to disk.
     """
 
-    def __init__(self, session_path: str) -> None:
+    def __init__(self, session_path: str, *, settings: Settings | None = None) -> None:
         api_id, api_hash = _api_credentials()
-        self._client = TelegramClient(StringSession(), api_id, api_hash)
+        self._client = TelegramClient(StringSession(), api_id, api_hash, settings=settings)
 
     async def connect(self) -> None:
         await self._client.connect()
@@ -82,11 +138,11 @@ class TelethonLoginClient:
 
 
 class SavedSessionClient:
-    def __init__(self, session_path: str) -> None:
+    def __init__(self, session_path: str, *, settings: Settings | None = None) -> None:
         api_id, api_hash = _api_credentials()
         self._path = Path(session_path)
         self._session_string = self._path.read_text()
-        self.client = TelegramClient(StringSession(self._session_string), api_id, api_hash)
+        self.client = TelegramClient(StringSession(self._session_string), api_id, api_hash, settings=settings)
 
     @asynccontextmanager
     async def guard(self) -> AsyncIterator[None]:
@@ -147,16 +203,23 @@ class TelethonTransport:
 
     @classmethod
     def from_session_string(cls, session_string: str, *, channel: int | str | None = None,
-                             chat: int | str | None = None) -> "TelethonTransport":
+                             chat: int | str | None = None,
+                             settings: Settings | None = None) -> "TelethonTransport":
         api_id, api_hash = _api_credentials()
-        client = TelegramClient(StringSession(session_string), api_id, api_hash)
+        client = TelegramClient(StringSession(session_string), api_id, api_hash, settings=settings)
         return cls(client, channel=channel, chat=chat)
 
     @classmethod
     def from_session_file(cls, session_path: str, *, channel: int | str | None = None,
-                           chat: int | str | None = None) -> "TelethonTransport":
-        saved = SavedSessionClient(session_path)
+                           chat: int | str | None = None,
+                           settings: Settings | None = None) -> "TelethonTransport":
+        saved = SavedSessionClient(session_path, settings=settings)
         return cls(saved.client, channel=channel, chat=chat, saved_session=saved)
+
+    @property
+    def flood_wait_seconds(self) -> float:
+        policy = getattr(self._client, "flood_policy", None)
+        return policy.wait_seconds if policy is not None else 0.0
 
     def _require_channel(self) -> int | str:
         if self._channel is None:
@@ -194,15 +257,10 @@ class TelethonTransport:
         async with self._session_guard():
             buf = BytesIO(data)
             buf.name = filename
-            try:
-                message = await self._client.send_file(
-                    self._require_channel() if channel is None else channel,
-                    buf, caption=caption, force_document=True,
-                )
-            except FloodWaitError as exc:
-                raise accounts_mod.FloodWait(exc.seconds) from exc
-            except PeerFloodError as exc:
-                raise accounts_mod.PeerFloodError(str(exc)) from exc
+            message = await self._client.send_file(
+                self._require_channel() if channel is None else channel,
+                buf, caption=caption, force_document=True,
+            )
             return message.id
 
     async def download_media(self, message_id: int) -> bytes:

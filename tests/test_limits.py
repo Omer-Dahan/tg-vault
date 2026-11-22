@@ -11,10 +11,9 @@ from tgvault.api import JobManager
 
 
 def _patch_sleep(monkeypatch, fake_sleep):
-    """Replace archive.py's own `asyncio` reference with a stub exposing
+    """Replace limits.py's own `asyncio` reference with a stub exposing
     just `sleep`, so patching never touches the real asyncio module (which
     other concurrently-running code, e.g. background threads, also uses)."""
-    monkeypatch.setattr(archive, "asyncio", types.SimpleNamespace(sleep=fake_sleep))
     monkeypatch.setattr(limits, "asyncio", types.SimpleNamespace(sleep=fake_sleep))
 
 MASTER_KEY = b"\x11" * 32
@@ -230,12 +229,12 @@ async def test_flood_wait_under_max_is_slept_and_retried(conn, monkeypatch):
 
     assert result["status"] == "done"
     assert conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"] == 1
-    # Each send attempt is paced around the flood wait (2s + 5-10s jitter).
+    # Each send attempt is paced around the flood wait.
     assert len(slept) == 4
     assert transport.send_count == 3
     assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
     flood_sleep = slept[2]
-    assert 7.0 <= flood_sleep <= 12.0
+    assert flood_sleep == 2.0
 
 
 @pytest.mark.asyncio
@@ -277,7 +276,7 @@ async def test_peer_flood_blocks_job(conn, monkeypatch):
     )
 
     assert result["status"] == "blocked"
-    assert "peer flood" in result["reason"]
+    assert "טלגרם הגבילה" in result["reason"]
 
 
 async def _noop():

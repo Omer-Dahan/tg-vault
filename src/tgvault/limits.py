@@ -16,7 +16,9 @@ import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, time as dt_time, timedelta
-from typing import Any
+from typing import Any, Awaitable, Callable, TypeVar
+
+from .accounts import FloodWait, PeerFloodError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_daily (
@@ -102,6 +104,41 @@ class Settings:
 
         for f in fields(self):
             store_mod.meta_set(conn, f"settings.{f.name}", _encode(getattr(self, f.name)))
+
+
+T = TypeVar("T")
+
+
+class FloodPolicy:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.wait_seconds = 0.0
+
+    async def call(self, operation: Callable[[], Awaitable[T]]) -> T:
+        waited = 0.0
+        while True:
+            try:
+                return await operation()
+            except FloodWait as exc:
+                seconds = max(1, exc.seconds)
+                ceiling = self.settings.flood_wait_max_s
+                if waited + seconds > ceiling:
+                    raise Blocked(
+                        f"טלגרם דורשת המתנה של {seconds:g} שניות. "
+                        f"סך ההמתנה לבקשה יחרוג מהמגבלה של {ceiling} שניות. "
+                        "הריצה נעצרה. אפשר לנסות להמשיך לאחר ההמתנה."
+                    ) from exc
+                await asyncio.sleep(seconds)
+                waited += seconds
+                self.wait_seconds += seconds
+            except PeerFloodError as exc:
+                if self.settings.on_peer_flood == "park":
+                    action = "יש להמתין ולבדוק את החשבון לפני שממשיכים ידנית."
+                else:
+                    action = "יש לבדוק את מצב החשבון לפני שמנסים להמשיך."
+                raise Blocked(
+                    f"טלגרם הגבילה את הפעילות מול יעד (PeerFlood). הריצה נעצרה. {action}"
+                ) from exc
 
 
 def _parse_time(value: str) -> dt_time:

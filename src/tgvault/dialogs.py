@@ -19,6 +19,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 
+from .limits import Blocked
 from .login import SessionExpired
 
 DEFAULT_STORAGE_PATH = Path.home() / ".tgvault" / "dialogs.json"
@@ -125,7 +126,7 @@ class DialogsCache:
             return
         try:
             await self._do_fetch(client)
-        except SessionExpired:
+        except (SessionExpired, Blocked):
             if report_expired:
                 raise
 
@@ -139,7 +140,7 @@ class DialogsCache:
             with self._lock:
                 self._dialogs = dialogs
             self._save_snapshot(dialogs)
-        except SessionExpired:
+        except (SessionExpired, Blocked):
             raise
         except Exception:  # noqa: BLE001 - keep serving the last good snapshot
             pass

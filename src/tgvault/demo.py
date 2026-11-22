@@ -92,7 +92,7 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)
-            row = await archive_mod._store_with_flood_handling(
+            row = await archive_mod._store_locked(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id, settings=settings,
             )
@@ -116,7 +116,7 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
                     verify_transport, master_key,
                     {"message_id": chunk["message_id"], "hash": chunk["chunk_hash"]},
                 )
-            except SessionExpired:
+            except (SessionExpired, limits_mod.Blocked):
                 raise
             except Exception as exc:
                 raise DemoVerifyError(row["name"], exc) from exc

@@ -21,6 +21,7 @@ import base64
 import json
 import sqlite3
 import time
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
@@ -70,6 +71,7 @@ class JobRecord:
     done_ranges: int = 0
     total_ranges: int = 0
     error: str | None = None
+    flood_wait_seconds: float = 0.0
 
 
 class JobManager:
@@ -87,6 +89,7 @@ class JobManager:
         self._master_key = master_key
         self._job: JobRecord | None = None
         self._task: asyncio.Task | None = None
+        self._transport: Any = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._stop_requested = False
@@ -105,6 +108,7 @@ class JobManager:
                 "min_id": j.min_id, "max_id": j.max_id, "sender_id": j.sender_id,
                 "status": j.status, "done_ranges": j.done_ranges, "total_ranges": j.total_ranges,
                 "error": j.error,
+                "flood_wait_seconds": j.flood_wait_seconds + getattr(self._transport, "flood_wait_seconds", 0),
             }
         }
 
@@ -125,7 +129,7 @@ class JobManager:
 
     def start(self, *, source_chat: int, target_channel: int, min_id: int, max_id: int,
                sender_id: int | None = None) -> dict[str, Any]:
-        if self._job is not None and self._job.status in ("running", "paused", "session_expired"):
+        if self._job is not None and self._job.status in ("running", "paused", "blocked", "session_expired"):
             raise HTTPException(409, "a job is already active")
         if self._transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
@@ -149,6 +153,7 @@ class JobManager:
         )
         self._stop_requested = False
         self._pause_event.set()
+        self._transport = transport
         self._task = asyncio.ensure_future(self._run(transport))
         self._publish()
         return self.snapshot()
@@ -159,6 +164,7 @@ class JobManager:
         archive_mod._requeue_stale_claims(self._conn, job.id)
         settings = limits_mod.Settings.load(self._conn)
         try:
+            archive_mod._set_job_status(self._conn, job.id, "running")
             publisher = ManifestPublisher(self._conn, transport, job.target_channel)
             status, reason = "done", None
             while not self._stop_requested:
@@ -187,20 +193,24 @@ class JobManager:
             await publisher.publish(final=True)
             if self._stop_requested:
                 status, reason = "stopped", None
-            if status == "done":
-                self._conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job.id,))
-                self._conn.commit()
+            archive_mod._set_job_status(self._conn, job.id, status)
             job.status, job.error = status, reason
         except login_mod.SessionExpired as exc:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             job.status, job.error = "session_expired", str(exc)
         except limits_mod.Blocked as exc:
-            job.status = "blocked"
-            job.error = str(exc)
+            disconnect = getattr(transport, "disconnect", None)
+            if disconnect is not None:
+                with suppress(Exception):
+                    await disconnect()
+            archive_mod._set_job_status(self._conn, job.id, "blocked")
+            job.status, job.error = "blocked", str(exc)
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             job.status = "error"
             job.error = str(exc)
         finally:
+            job.flood_wait_seconds += getattr(transport, "flood_wait_seconds", 0)
+            self._transport = None
             self._publish()
 
     def _require_job(self) -> JobRecord:
@@ -230,6 +240,7 @@ class JobManager:
             job.error = None
             self._stop_requested = False
             self._pause_event.set()
+            self._transport = transport
             self._task = asyncio.ensure_future(self._run(transport))
             self._publish()
             return self.snapshot()
@@ -238,6 +249,7 @@ class JobManager:
     def stop(self) -> dict[str, Any]:
         job = self._require_job()
         if job.status in ("waiting", "quota", "blocked", "session_expired"):
+            archive_mod._set_job_status(self._conn, job.id, "stopped")
             job.status = "stopped"
             self._publish()
             return self.snapshot()
@@ -280,6 +292,10 @@ def create_app(
     @app.exception_handler(login_mod.SessionExpired)
     async def session_expired(_request, exc: login_mod.SessionExpired) -> JSONResponse:
         return JSONResponse(status_code=409, content={"code": "session_expired", "detail": str(exc)})
+
+    @app.exception_handler(limits_mod.Blocked)
+    async def telegram_blocked(_request, exc: limits_mod.Blocked) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"code": "blocked", "detail": str(exc)})
 
     manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key)
     app.state.manager = manager
@@ -593,7 +609,7 @@ def create_app(
             if _is_entity_not_found(exc):
                 raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
             raise
-        except (limits_mod.OutsideWindow, limits_mod.QuotaExceeded, limits_mod.Blocked) as exc:
+        except (limits_mod.OutsideWindow, limits_mod.QuotaExceeded) as exc:
             raise HTTPException(409, str(exc)) from exc
         except demo_mod.DemoVerifyError as exc:
             raise HTTPException(400, f"אימות הקובץ \"{exc.filename}\" נכשל") from exc

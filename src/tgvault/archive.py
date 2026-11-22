@@ -17,8 +17,6 @@ never downloaded, not just skipped after download.
 """
 from __future__ import annotations
 
-import asyncio
-import random
 import sqlite3
 import tempfile
 import time
@@ -26,7 +24,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import accounts as accounts_mod
 from . import limits as limits_mod
 from . import store as store_mod
 from .manifest import ManifestPublisher
@@ -148,29 +145,15 @@ def _is_wanted(message: Any, sender_id: int | None) -> bool:
     return getattr(message, "document", None) is not None
 
 
-async def _store_with_flood_handling(conn: sqlite3.Connection, transport, path: Path,
-                                      master_key: bytes, target_channel: int, *, name: str,
-                                      source_chat: int, source_msg_id: int,
-                                      settings: limits_mod.Settings) -> dict[str, Any]:
-    """Wraps `store.store_file`, converting a transport `FloodWait`/`PeerFloodError`
-    into either a slept-and-retried send or a `limits.Blocked` that stops the job."""
+async def _store_locked(conn: sqlite3.Connection, transport, path: Path,
+                        master_key: bytes, target_channel: int, *, name: str,
+                        source_chat: int, source_msg_id: int,
+                        settings: limits_mod.Settings) -> dict[str, Any]:
     async with limits_mod.upload_lock(conn):
-        for attempt in range(2):
-            try:
-                return await store_mod.store_file(
-                    conn, transport, path, master_key, target_channel, name=name,
-                    source_chat=source_chat, source_msg_id=source_msg_id, settings=settings,
-                )
-            except accounts_mod.FloodWait as exc:
-                if attempt or exc.seconds > settings.flood_wait_max_s:
-                    raise limits_mod.Blocked(
-                        f"flood wait of {exc.seconds}s; pause this account and retry manually later"
-                    ) from exc
-                await asyncio.sleep(exc.seconds + random.uniform(5.0, 10.0))
-            except accounts_mod.PeerFloodError as exc:
-                raise limits_mod.Blocked(
-                    "peer flood detected; stop sending to this chat and verify the account manually"
-                ) from exc
+        return await store_mod.store_file(
+            conn, transport, path, master_key, target_channel, name=name,
+            source_chat=source_chat, source_msg_id=source_msg_id, settings=settings,
+        )
 
 
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
@@ -199,7 +182,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)
-            row = await _store_with_flood_handling(
+            row = await _store_locked(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id,
                 settings=settings,
@@ -246,28 +229,35 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     except limits_mod.OutsideWindow as exc:
         return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
 
-    publisher = ManifestPublisher(conn, transport, target_channel)
-    while True:
-        range_row = claim_range(conn, job_id, worker_id)
-        if range_row is None:
-            break
-        try:
-            await _process_range(
-                conn, transport, job_id, range_row,
-                source_chat=source_chat, target_channel=target_channel,
-                master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
-            )
-        except limits_mod.OutsideWindow as exc:
-            await publisher.publish(final=True)
-            return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
-        except limits_mod.QuotaExceeded as exc:
-            await publisher.publish(final=True)
-            return {"job_id": job_id, "status": "quota", "reason": str(exc)}
-        except limits_mod.Blocked as exc:
-            return {"job_id": job_id, "status": "blocked", "reason": str(exc)}
-        complete_range(conn, job_id, range_row["start_id"])
+    try:
+        _set_job_status(conn, job_id, "running")
+        publisher = ManifestPublisher(conn, transport, target_channel)
+        while True:
+            range_row = claim_range(conn, job_id, worker_id)
+            if range_row is None:
+                break
+            try:
+                await _process_range(
+                    conn, transport, job_id, range_row,
+                    source_chat=source_chat, target_channel=target_channel,
+                    master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
+                )
+            except limits_mod.OutsideWindow as exc:
+                await publisher.publish(final=True)
+                return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
+            except limits_mod.QuotaExceeded as exc:
+                await publisher.publish(final=True)
+                return {"job_id": job_id, "status": "quota", "reason": str(exc)}
+            complete_range(conn, job_id, range_row["start_id"])
 
-    await publisher.publish(final=True)
-    conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job_id,))
+        await publisher.publish(final=True)
+        _set_job_status(conn, job_id, "done")
+        return {"job_id": job_id, "status": "done", "reason": None}
+    except limits_mod.Blocked as exc:
+        _set_job_status(conn, job_id, "blocked")
+        return {"job_id": job_id, "status": "blocked", "reason": str(exc)}
+
+
+def _set_job_status(conn: sqlite3.Connection, job_id: str, status: str) -> None:
+    conn.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, job_id))
     conn.commit()
-    return {"job_id": job_id, "status": "done", "reason": None}

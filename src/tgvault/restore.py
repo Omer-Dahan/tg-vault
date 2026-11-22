@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import crypto
+from .limits import Blocked
 
 
 class RestoreError(Exception):
@@ -108,6 +109,8 @@ async def verify(manifest: dict, transport: Any, master_key: bytes, *,
     for chunk in sampled:
         try:
             plaintext = await _download_chunk_plaintext(transport, master_key, chunk)
+        except Blocked:
+            raise
         except Exception as exc:
             raise VerifyError(f"chunk message_id={chunk['message_id']} failed to decrypt: {exc}") from exc
         if hashlib.sha256(plaintext).hexdigest() != chunk["hash"]:
