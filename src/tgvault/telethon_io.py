@@ -75,28 +75,35 @@ class TelethonLoginClient:
 class TelethonTransport:
     """Wraps an already-authorized `TelegramClient` for archive/scan/restore.
 
-    `send_file`/`download_media` act on the single `channel` this instance is
-    bound to (the vault's chunk-storage channel); `iter_messages` takes its
-    chat explicitly, since archiving/scanning reads from a *source* chat that
-    is generally not the storage channel. Every method connects the
-    underlying client first — `connect()` is a no-op once already connected —
-    so building a transport never needs its own event loop.
+    `send_file` always acts on the `channel` this instance is bound to (the
+    vault's chunk-storage channel). `download_media` acts on `chat` when one
+    is bound — the *source* chat archiving/scanning read from, which is
+    generally not the storage channel — falling back to `channel` when it
+    isn't, which is the restore/verify path's download of its own
+    previously-sent chunks. `iter_messages` takes its chat explicitly for the
+    same reason. Every method connects the underlying client first —
+    `connect()` is a no-op once already connected — so building a transport
+    never needs its own event loop.
     """
 
-    def __init__(self, client: TelegramClient, *, channel: int | str | None = None) -> None:
+    def __init__(self, client: TelegramClient, *, channel: int | str | None = None,
+                 chat: int | str | None = None) -> None:
         self._client = client
         self._channel = channel
+        self._chat = chat
 
     @classmethod
-    def from_session_string(cls, session_string: str, *, channel: int | str | None = None) -> "TelethonTransport":
+    def from_session_string(cls, session_string: str, *, channel: int | str | None = None,
+                             chat: int | str | None = None) -> "TelethonTransport":
         api_id, api_hash = _api_credentials()
         client = TelegramClient(StringSession(session_string), api_id, api_hash)
-        return cls(client, channel=channel)
+        return cls(client, channel=channel, chat=chat)
 
     @classmethod
-    def from_session_file(cls, session_path: str, *, channel: int | str | None = None) -> "TelethonTransport":
+    def from_session_file(cls, session_path: str, *, channel: int | str | None = None,
+                           chat: int | str | None = None) -> "TelethonTransport":
         with open(session_path, "r") as f:
-            return cls.from_session_string(f.read(), channel=channel)
+            return cls.from_session_string(f.read(), channel=channel, chat=chat)
 
     def _require_channel(self) -> int | str:
         if self._channel is None:
@@ -120,7 +127,8 @@ class TelethonTransport:
 
     async def download_media(self, message_id: int) -> bytes:
         await self.connect()
-        message = await self._client.get_messages(self._require_channel(), ids=message_id)
+        target_chat = self._chat if self._chat is not None else self._require_channel()
+        message = await self._client.get_messages(target_chat, ids=message_id)
         data = await self._client.download_media(message, file=bytes)
         return data
 
@@ -133,4 +141,6 @@ class TelethonTransport:
             max_id=max_id if max_id is not None else 0,
             **kwargs,
         ):
+            file = getattr(message, "file", None)
+            message.filename = getattr(file, "name", None) if file is not None else None
             yield message

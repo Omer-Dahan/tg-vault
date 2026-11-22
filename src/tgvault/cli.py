@@ -43,9 +43,13 @@ def _resolve_passphrase(args: argparse.Namespace) -> str:
 def build_transport(args: argparse.Namespace) -> Any:
     """Build the real Telethon-backed transport from a saved login session.
 
-    Overridden by tests. Callers that need `send_file`/`download_media` bound
-    to a chat (the vault's storage channel) stash it on `args.channel` first;
-    commands (`scan`) that only ever call `iter_messages` leave it unset.
+    Overridden by tests. Callers that need `send_file` (and, for restore, its
+    paired `download_media`) bound to the vault's storage channel stash it on
+    `args.channel` first; callers archiving/scanning a source chat also stash
+    it on `args.source_chat` so `download_media` binds there instead — a
+    message downloaded while archiving lives in the source chat, not the
+    storage channel. Commands (`scan`) that only ever call `iter_messages`
+    leave `args.channel` unset.
     """
     from . import login as login_mod
     from . import telethon_io
@@ -60,7 +64,8 @@ def build_transport(args: argparse.Namespace) -> Any:
     if not session_path.exists():
         raise CliError(f"no saved session named {session_name!r} at {session_path}")
     channel = getattr(args, "channel", None)
-    return telethon_io.TelethonTransport.from_session_file(str(session_path), channel=channel)
+    chat = getattr(args, "source_chat", None)
+    return telethon_io.TelethonTransport.from_session_file(str(session_path), channel=channel, chat=chat)
 
 
 def _kdf_params(conn) -> tuple[bytes, int, int, int]:
