@@ -27,6 +27,9 @@ import base64
 import hashlib
 import hmac
 import math
+import os
+
+from cryptography.exceptions import InvalidTag
 
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -43,7 +46,16 @@ NONCE_LEN = 12
 # Changing it would fork the ciphertext layout of every existing chunk.
 FRAME_SIZE = 256 * 1024
 
-DEFAULT_KDF_T, DEFAULT_KDF_M, DEFAULT_KDF_P = 3, 65536, 4
+# New vaults: argon2id at 256 MiB, 4 passes. Raising these only affects vaults
+# created (or upgraded) afterwards, because every vault stores its own params.
+DEFAULT_KDF_T, DEFAULT_KDF_M, DEFAULT_KDF_P = 4, 262144, 4
+# What vaults created before the raise were given. Only a fallback for a
+# database that somehow lacks its stored params; never used for new vaults.
+LEGACY_KDF_T, LEGACY_KDF_M, LEGACY_KDF_P = 3, 65536, 4
+
+MIN_PASSPHRASE_LEN = 15
+MIN_PASSPHRASE_DISTINCT = 8
+_COMMON_FRAGMENTS = ("password", "qwerty", "123456", "letmein", "iloveyou", "abcdef")
 
 _HKDF_SALT = b"tgvault-chunk-v1"
 _MASTER_KEY_LEN = 32
@@ -77,13 +89,56 @@ class MissingVerifier(PassphraseError):
     """The vault predates passphrase verification."""
 
 
+class WeakPassphrase(PassphraseError):
+    """A new passphrase is too easy to guess to protect a vault."""
+
+
+def check_passphrase_strength(passphrase: str) -> None:
+    """Refuse a passphrase an offline guesser could plausibly reach.
+
+    The KDF only multiplies the cost of each guess; it cannot save a short or
+    patterned passphrase. Long, varied phrases pass ("correct horse battery
+    staple"); short words, repeats and keyboard runs do not.
+    """
+    if len(passphrase) < MIN_PASSPHRASE_LEN:
+        raise WeakPassphrase(f"הסיסמה חייבת להיות לפחות {MIN_PASSPHRASE_LEN} תווים")
+    if len(set(passphrase)) < MIN_PASSPHRASE_DISTINCT:
+        raise WeakPassphrase(f"הסיסמה חייבת לכלול לפחות {MIN_PASSPHRASE_DISTINCT} תווים שונים")
+    if max(passphrase.count(c) for c in set(passphrase)) * 3 > len(passphrase):
+        raise WeakPassphrase("תו אחד חוזר בסיסמה יותר מדי פעמים")
+    lowered = passphrase.lower()
+    if any(fragment in lowered for fragment in _COMMON_FRAGMENTS):
+        raise WeakPassphrase("הסיסמה מכילה רצף נפוץ שקל לנחש")
+
+
+_WRAP_AAD = b"tgvault-wrapped-key-v1"
+
+
+def wrap_key(kek: bytes, master_key: bytes) -> str:
+    """Seal `master_key` under a passphrase-derived key.
+
+    Upgrading an old vault keeps its master key (every stored chunk is keyed
+    off it) but moves the passphrase onto stronger KDF params by wrapping.
+    """
+    nonce = os.urandom(NONCE_LEN)
+    return base64.b64encode(nonce + AESGCM(kek).encrypt(nonce, master_key, _WRAP_AAD)).decode("ascii")
+
+
+def unwrap_key(kek: bytes, wrapped: str) -> bytes:
+    try:
+        raw = base64.b64decode(wrapped, validate=True)
+        return AESGCM(kek).decrypt(raw[:NONCE_LEN], raw[NONCE_LEN:], _WRAP_AAD)
+    except (InvalidTag, ValueError) as exc:
+        raise PassphraseError("סיסמה שגויה") from exc
+
+
 def passphrase_verifier(master_key: bytes) -> str:
     # Preserve the verifier already written by web-created vaults.
     return base64.b64encode(hmac.digest(master_key, b"tgvault", "sha256")).decode("ascii")
 
 
 def unlock_key(passphrase: str, salt: bytes, t: int, m: int, p: int,
-               verifier: str | None) -> bytes:
+               verifier: str | None, wrapped: str | None = None) -> bytes:
     if verifier is None:
         raise MissingVerifier(
             "בנתוני הכספת מגרסה קודמת חסר מאמת סיסמה. אם יש אינדקס מקומי עם מאמת, "
@@ -95,7 +150,24 @@ def unlock_key(passphrase: str, salt: bytes, t: int, m: int, p: int,
         passphrase_verifier(key), verifier,
     ):
         raise PassphraseError("סיסמה שגויה")
-    return key
+    return unwrap_key(key, wrapped) if wrapped is not None else key
+
+
+def chunk_tag(master_key: bytes, chunk_hash: str) -> str:
+    """Opaque, per-vault name for a stored chunk message.
+
+    Deterministic so an interrupted upload can still be found by caption
+    search, but keyed so it says nothing about the chunk's plaintext: without
+    the passphrase it cannot be linked to a known file's hash.
+    """
+    tag_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=_HKDF_SALT,
+                   info=b"tgvault-chunk-tag-v1").derive(master_key)
+    return hmac.digest(tag_key, bytes.fromhex(chunk_hash), "sha256").hex()[:32]
+
+
+def manifest_key(master_key: bytes) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"tgvault-manifest-v2",
+                info=b"manifest").derive(master_key)
 
 
 def derive_chunk_key(master_key: bytes, content_hash: bytes) -> bytes:

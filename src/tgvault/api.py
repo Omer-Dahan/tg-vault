@@ -17,7 +17,6 @@ both `127.0.0.1` and the LAN interface — see `serve()`.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import secrets
@@ -355,7 +354,8 @@ class JobManager:
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             settings = limits_mod.Settings.load(self._conn)
-            publisher = ManifestPublisher(self._conn, transport, job.target_channel, settings)
+            publisher = ManifestPublisher(self._conn, transport, job.target_channel, settings,
+                                          self._master_key)
             while not self._stop_requested:
                 await self._pause_event.wait()
                 if self._stop_requested:
@@ -690,6 +690,8 @@ def create_app(
             )
         except store_mod.VaultAlreadyInitialized as exc:
             raise HTTPException(409, str(exc)) from exc
+        except crypto_mod.WeakPassphrase as exc:
+            raise HTTPException(400, str(exc)) from exc
         manager.set_master_key(key)
         app.state.master_key = key
         return {"ok": True}
@@ -697,17 +699,10 @@ def create_app(
     @app.post("/api/unlock")
     async def unlock_vault(body: UnlockBody, _: None = Depends(check_token)) -> dict[str, Any]:
         """Install the master key after a restart; see check_token for why /api/unlock needs no `approve`."""
-        salt_b64 = store_mod.meta_get(conn, "kdf_salt")
-        if salt_b64 is None:
+        if store_mod.meta_get(conn, "kdf_salt") is None:
             raise HTTPException(409, "הכספת אינה מאותחלת")
-        salt = base64.b64decode(salt_b64)
-        t = int(store_mod.meta_get(conn, "kdf_t") or crypto_mod.DEFAULT_KDF_T)
-        m = int(store_mod.meta_get(conn, "kdf_m") or crypto_mod.DEFAULT_KDF_M)
-        p = int(store_mod.meta_get(conn, "kdf_p") or crypto_mod.DEFAULT_KDF_P)
         try:
-            key = crypto_mod.unlock_key(
-                body.passphrase, salt, t, m, p, store_mod.meta_get(conn, "kdf_check"),
-            )
+            key = store_mod.unlock(conn, body.passphrase)
         except crypto_mod.MissingVerifier as exc:
             raise HTTPException(409, str(exc)) from exc
         except crypto_mod.PassphraseError as exc:

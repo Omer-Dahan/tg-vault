@@ -623,6 +623,13 @@ class TelethonTransport:
                 )
                 return message.id
 
+    async def delete_messages(self, message_ids: list[int], *, channel: int | None = None) -> None:
+        await self.connect()
+        target = self._require_channel() if channel is None else channel
+        with operation("telegram.delete_messages", channel=target, count=len(message_ids)):
+            async with self._session_guard():
+                await self._client.delete_messages(await self._resolve_peer(target), message_ids)
+
     async def download_media(self, message_id: int) -> bytes:
         target = self._chat if self._chat is not None else self._require_channel()
         return await self._download_media(target, message_id)

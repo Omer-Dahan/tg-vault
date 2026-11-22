@@ -26,8 +26,9 @@ export default function InitPanel({
 
   async function handleCreate() {
     setError(null);
-    if (passphrase.length < 12) {
-      setError("הסיסמה חייבת להיות לפחות 12 תווים");
+    // The server also rejects repeats and common sequences; this is the quick check.
+    if (passphrase.length < 15) {
+      setError("הסיסמה חייבת להיות לפחות 15 תווים");
       return;
     }
     if (passphrase !== confirm) {
@@ -66,7 +67,7 @@ export default function InitPanel({
         className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
         value={passphrase}
         onChange={(e) => setPassphrase(e.target.value)}
-        placeholder="סיסמת הכספת (12 תווים לפחות)"
+        placeholder="סיסמת הכספת (15 תווים לפחות)"
       />
       <input
         type="password"

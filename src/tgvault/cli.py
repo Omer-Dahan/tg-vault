@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import getpass
 import os
 import secrets
@@ -26,6 +25,7 @@ from typing import Any, Iterator
 
 from . import archive as archive_mod
 from . import crypto, limits as limits_mod, manifest as manifest_mod, oplog, restore as restore_mod, store
+from . import upgrade as upgrade_mod
 from .login import SessionBusy, SessionExpired
 
 
@@ -133,19 +133,15 @@ def build_transport(args: argparse.Namespace) -> Any:
 
 
 def _kdf_params(conn) -> tuple[bytes, int, int, int]:
-    salt_b64 = store.meta_get(conn, "kdf_salt")
-    if salt_b64 is None:
+    params = store.kdf_params(conn)
+    if params is None:
         raise CliError("vault is not initialized; run `tgvault init` first")
-    salt = base64.b64decode(salt_b64)
-    t = int(store.meta_get(conn, "kdf_t") or crypto.DEFAULT_KDF_T)
-    m = int(store.meta_get(conn, "kdf_m") or crypto.DEFAULT_KDF_M)
-    p = int(store.meta_get(conn, "kdf_p") or crypto.DEFAULT_KDF_P)
-    return salt, t, m, p
+    return params
 
 
 def _master_key(conn, passphrase: str) -> bytes:
-    salt, t, m, p = _kdf_params(conn)
-    return crypto.unlock_key(passphrase, salt, t, m, p, store.meta_get(conn, "kdf_check"))
+    _kdf_params(conn)
+    return store.unlock(conn, passphrase)
 
 
 def _target_channel(conn) -> int:
@@ -264,20 +260,40 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"job {job['id']}: status={job['status']} ranges=[{range_summary}]")
     if not jobs:
         print("no jobs found")
+    if store.upgrade_needed(conn):
+        print("this vault was created by an older version: run `tgvault upgrade`")
     return 0
 
 
-def _read_manifest(path: str) -> dict:
+def cmd_upgrade(args: argparse.Namespace) -> int:
+    conn = store.connect(args.db)
+    passphrase = _resolve_passphrase(args)
+    master_key = _master_key(conn, passphrase)
+    if args.new_passphrase_env:
+        new_passphrase = os.environ.get(args.new_passphrase_env)
+        if not new_passphrase:
+            raise CliError(f"environment variable {args.new_passphrase_env!r} is not set")
+    else:
+        new_passphrase = passphrase
+    # Refuse a weak passphrase before connecting to anything.
+    crypto.check_passphrase_strength(new_passphrase)
+    if not store.upgrade_needed(conn) and new_passphrase == passphrase:
+        print("vault is already current")
+        return 0
+    args.channel = _target_channel(conn)
+    transport = build_transport(args)
+    result = asyncio.run(_with_transport(transport, upgrade_mod.upgrade_vault(
+        conn, transport, master_key, new_passphrase, log=print,
+    )))
+    print(f"upgraded: kdf={'raised' if result['kdf'] else 'kept'}, "
+          f"chunks renamed={result['chunks']}, "
+          f"plaintext manifests deleted={result['legacy_manifests']}")
+    return 0
+
+
+def _open_manifest_file(path: str, passphrase: str) -> tuple[dict, bytes]:
     with open(path, "rb") as f:
-        return manifest_mod.parse_manifest(f.read())
-
-
-def _manifest_key(manifest: dict, passphrase: str) -> bytes:
-    kdf = manifest["kdf"]
-    return crypto.unlock_key(
-        passphrase, manifest_mod.kdf_salt_bytes(manifest),
-        kdf["t"], kdf["m"], kdf["p"], kdf.get("check"),
-    )
+        return manifest_mod.open_manifest(f.read(), passphrase)
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -294,17 +310,17 @@ async def _restore(args: argparse.Namespace, passphrase: str) -> list[Path]:
         args.channel = args.index_channel
         transport = build_transport(args)
         try:
-            manifest = await manifest_mod.fetch_latest_manifest(transport, args.index_channel)
+            manifest, master_key = manifest_mod.open_manifest(
+                await manifest_mod.fetch_latest_manifest(transport, args.index_channel), passphrase,
+            )
             if hasattr(transport, "set_storage_channel"):
-                master_key = _manifest_key(manifest, passphrase)
                 transport.set_storage_channel(manifest["target_channel"])
                 return await restore_mod.restore(manifest, transport, master_key, args.out)
         finally:
             await store.disconnect_transport(transport)
     else:
-        manifest = _read_manifest(args.manifest)
+        manifest, master_key = _open_manifest_file(args.manifest, passphrase)
 
-    master_key = _manifest_key(manifest, passphrase)
     args.channel = manifest["target_channel"]
     transport = build_transport(args)
     return await _with_transport(
@@ -313,9 +329,8 @@ async def _restore(args: argparse.Namespace, passphrase: str) -> list[Path]:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    manifest = _read_manifest(args.manifest)
     passphrase = _resolve_passphrase(args)
-    master_key = _manifest_key(manifest, passphrase)
+    manifest, master_key = _open_manifest_file(args.manifest, passphrase)
     args.channel = manifest["target_channel"]
     transport = build_transport(args)
     checked = asyncio.run(_with_transport(
@@ -472,6 +487,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--job-id", default=None)
     p_status.set_defaults(func=cmd_status)
 
+    p_upgrade = sub.add_parser(
+        "upgrade", help="move an older vault to sealed manifests, opaque chunk names and the raised KDF",
+    )
+    p_upgrade.add_argument("--db", default="tgvault.db")
+    p_upgrade.add_argument("--session", default=None, help="name of a saved login session to upgrade with")
+    p_upgrade.add_argument(
+        "--new-passphrase-env", default=None,
+        help="environment variable holding a new passphrase (required if the current one is weak)",
+    )
+    add_passphrase_arg(p_upgrade)
+    p_upgrade.set_defaults(func=cmd_upgrade)
+
     p_restore = sub.add_parser("restore", help="restore every file in a manifest from the archive")
     manifest_source = p_restore.add_mutually_exclusive_group(required=True)
     manifest_source.add_argument("--manifest", help="path to a manifest file")
@@ -509,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (CliError, crypto.PassphraseError, store.VaultAlreadyInitialized,
             manifest_mod.ManifestError, restore_mod.RestoreError, SessionBusy, SessionExpired,
-            limits_mod.Blocked) as exc:
+            limits_mod.Blocked, upgrade_mod.UpgradeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

@@ -90,7 +90,7 @@ async def test_manifest_written_at_50_file_intervals_is_byte_stable(conn, tmp_pa
         await store.store_file(conn, transport, path, MASTER_KEY, channel_id=1)
         built = _build(conn)
         mirrored_id = await manifest.mirror_manifest_if_due(conn, transport, index_channel=-1,
-                                                              manifest=built)
+                                                              manifest=built, master_key=MASTER_KEY)
         if i == 49:
             assert mirrored_id is not None
             first_mirrored_bytes = transport.messages[mirrored_id]
@@ -101,14 +101,14 @@ async def test_manifest_written_at_50_file_intervals_is_byte_stable(conn, tmp_pa
     # Rebuilding from the same (unchanged) DB state must serialize to the
     # exact same bytes: the mirror is byte-stable, not just equal-ish.
     rebuilt = _build(conn)
-    assert manifest.serialize_manifest(rebuilt) == first_mirrored_bytes
+    assert manifest.seal_manifest(rebuilt, MASTER_KEY) == first_mirrored_bytes
 
     # One more file: not yet due for another mirror at 51.
     path = _write(tmp_path, "f50.bin", os.urandom(chunk_size))
     await store.store_file(conn, transport, path, MASTER_KEY, channel_id=1)
     built_51 = _build(conn)
     not_due = await manifest.mirror_manifest_if_due(conn, transport, index_channel=-1,
-                                                      manifest=built_51)
+                                                      manifest=built_51, master_key=MASTER_KEY)
     assert not_due is None
 
     # The 50-file snapshot already mirrored stays byte-identical even though

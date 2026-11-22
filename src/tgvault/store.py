@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS chunk_store (
     message_id  INTEGER NOT NULL,
     size        INTEGER NOT NULL,
     refcount    INTEGER NOT NULL DEFAULT 0,
+    -- 1 once the stored message is named by its keyed tag; 0 for messages
+    -- named and captioned by the plaintext hash, as older versions sent them.
+    opaque      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chunk_hash, channel_id)
 );
 
@@ -121,12 +124,20 @@ def _add_missing_file_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE files ADD COLUMN {column} {kind}")
 
 
+def _add_missing_chunk_columns(conn: sqlite3.Connection) -> None:
+    have = {row["name"] for row in conn.execute("PRAGMA table_info(chunk_store)")}
+    if "opaque" not in have:
+        # Every row an older version wrote is named by its plaintext hash.
+        conn.execute("ALTER TABLE chunk_store ADD COLUMN opaque INTEGER NOT NULL DEFAULT 0")
+
+
 def connect(db_path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     _add_missing_file_columns(conn)
+    _add_missing_chunk_columns(conn)
     conn.commit()
 
     limits.ensure_schema(conn)
@@ -151,8 +162,14 @@ class VaultAlreadyInitialized(ValueError):
     """The vault's key metadata already exists."""
 
 
+# Format 2: sealed manifests and opaque chunk names. A vault without this mark
+# was created by an older version and may still hold revealing messages.
+VAULT_FORMAT = "2"
+
+
 def initialize_vault(conn: sqlite3.Connection, *, passphrase: str,
                      target_channel: int, index_channel: int) -> bytes:
+    crypto.check_passphrase_strength(passphrase)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         if meta_get(conn, "kdf_salt") is not None:
@@ -167,8 +184,75 @@ def initialize_vault(conn: sqlite3.Connection, *, passphrase: str,
             ("target_channel", str(target_channel)),
             ("index_channel", str(index_channel)),
             ("kdf_check", crypto.passphrase_verifier(key)),
+            ("vault_format", VAULT_FORMAT),
         ))
     return key
+
+
+def kdf_params(conn: sqlite3.Connection) -> tuple[bytes, int, int, int] | None:
+    """The vault's stored salt and argon2 params, or None before init."""
+    salt_b64 = meta_get(conn, "kdf_salt")
+    if salt_b64 is None:
+        return None
+    return (
+        base64.b64decode(salt_b64),
+        int(meta_get(conn, "kdf_t") or crypto.LEGACY_KDF_T),
+        int(meta_get(conn, "kdf_m") or crypto.LEGACY_KDF_M),
+        int(meta_get(conn, "kdf_p") or crypto.LEGACY_KDF_P),
+    )
+
+
+def unlock(conn: sqlite3.Connection, passphrase: str) -> bytes:
+    """The vault's master key, from its own stored params (old vaults included)."""
+    params = kdf_params(conn)
+    if params is None:
+        raise crypto.PassphraseError("הכספת אינה מאותחלת")
+    return crypto.unlock_key(passphrase, *params, meta_get(conn, "kdf_check"),
+                             meta_get(conn, "kdf_wrapped"))
+
+
+def kdf_is_current(conn: sqlite3.Connection) -> bool:
+    params = kdf_params(conn)
+    wanted = (crypto.DEFAULT_KDF_T, crypto.DEFAULT_KDF_M, crypto.DEFAULT_KDF_P)
+    return params is not None and all(have >= want for have, want in zip(params[1:], wanted))
+
+
+def upgrade_kdf(conn: sqlite3.Connection, master_key: bytes, passphrase: str) -> None:
+    """Move the passphrase onto the current KDF params without touching chunks.
+
+    The master key stays (every stored chunk is keyed off it); a fresh salt
+    and the raised params derive a key that wraps it. `passphrase` may be a
+    new one, which is how a vault with a weak passphrase gets a strong one.
+    """
+    crypto.check_passphrase_strength(passphrase)
+    salt = os.urandom(16)
+    kek = crypto.derive_master_key(passphrase, salt)
+    with conn:
+        conn.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (
+                ("kdf_salt", base64.b64encode(salt).decode("ascii")),
+                ("kdf_t", str(crypto.DEFAULT_KDF_T)),
+                ("kdf_m", str(crypto.DEFAULT_KDF_M)),
+                ("kdf_p", str(crypto.DEFAULT_KDF_P)),
+                ("kdf_check", crypto.passphrase_verifier(kek)),
+                ("kdf_wrapped", crypto.wrap_key(kek, master_key)),
+            ),
+        )
+
+
+def upgrade_needed(conn: sqlite3.Connection) -> list[str]:
+    """What still reveals or weakens an older vault; empty when it is current."""
+    if meta_get(conn, "kdf_salt") is None:
+        return []
+    reasons = []
+    if not kdf_is_current(conn):
+        reasons.append("kdf")
+    if conn.execute("SELECT 1 FROM chunk_store WHERE opaque = 0 LIMIT 1").fetchone():
+        reasons.append("chunk_names")
+    if meta_get(conn, "vault_format") != VAULT_FORMAT:
+        reasons.append("index_channel")
+    return reasons
 
 
 def pinned_chunk_size(conn: sqlite3.Connection) -> int:
@@ -210,19 +294,19 @@ class Transport(Protocol):
         ...
 
 
-async def _find_orphan_upload(transport, channel_id: int, chunk_hash: str,
-                              payload_size: int) -> int | None:
+async def find_orphan_upload(transport, channel_id: int, caption: str,
+                             payload_size: int) -> int | None:
     """Message id of a chunk that reached the channel but was never indexed.
 
     A kill or a dropped connection between Telegram accepting the upload and
-    the local index recording it leaves exactly this orphan. The chunk's hash is
-    its caption, so a caption search finds it without downloading anything.
+    the local index recording it leaves exactly this orphan. The chunk's keyed
+    tag is its caption, so a caption search finds it without downloading anything.
     """
     iter_messages = getattr(transport, "iter_messages", None)
     if iter_messages is None:
         return None
-    async for message in iter_messages(channel_id, search=chunk_hash, limit=20):
-        if getattr(message, "raw_text", None) != chunk_hash:
+    async for message in iter_messages(channel_id, search=caption, limit=20):
+        if getattr(message, "raw_text", None) != caption:
             continue
         if getattr(message, "document", None) is None:
             continue
@@ -302,21 +386,27 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
                         "INSERT INTO pending_uploads (chunk_hash, channel_id, started_at) "
                         "VALUES (?, ?, ?)", (chunk_hash, channel_id, int(time.time())),
                     )
-            recovered = (await _find_orphan_upload(transport, channel_id, chunk_hash, len(payload))
+            tag = crypto.chunk_tag(master_key, chunk_hash)
+            opaque = 1
+            recovered = (await find_orphan_upload(transport, channel_id, tag, len(payload))
                          if interrupted else None)
+            if recovered is None and interrupted:
+                # Left pending by a version that captioned chunks with their hash.
+                recovered = await find_orphan_upload(transport, channel_id, chunk_hash, len(payload))
+                opaque = 0 if recovered is not None else 1
             if recovered is not None:
                 message_id = recovered
             else:
-                message_id = await transport.send_file(payload, f"{chunk_hash}.bin", chunk_hash)
+                message_id = await transport.send_file(payload, f"{tag}.bin", tag)
             with conn:
                 conn.execute(
                     "DELETE FROM pending_uploads WHERE chunk_hash = ? AND channel_id = ?",
                     (chunk_hash, channel_id),
                 )
                 conn.execute(
-                    "INSERT INTO chunk_store (chunk_hash, channel_id, message_id, size, refcount) "
-                    "VALUES (?, ?, ?, ?, 0)",
-                    (chunk_hash, channel_id, message_id, len(plain_chunk)),
+                    "INSERT INTO chunk_store (chunk_hash, channel_id, message_id, size, refcount, opaque) "
+                    "VALUES (?, ?, ?, ?, 0, ?)",
+                    (chunk_hash, channel_id, message_id, len(plain_chunk), opaque),
                 )
                 if settings is not None and recovered is None:
                     limits.charge(conn, nbytes=len(payload))

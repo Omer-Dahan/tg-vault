@@ -119,7 +119,7 @@ def test_init_then_archive_through_cli_fake_transport(
 
     [(channel, snapshot)] = transport.index_uploads
     assert channel == INDEX_CHANNEL
-    mirrored = manifest.parse_manifest(snapshot)
+    mirrored, _ = manifest.open_manifest(snapshot, "correct horse battery staple")
     assert mirrored["kdf"]["check"] == store.meta_get(conn, "kdf_check")
     assert len(mirrored["files"]) == 2
     assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)) + len(snapshot), 3)

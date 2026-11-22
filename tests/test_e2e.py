@@ -201,7 +201,7 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
     )
     assert result["status"] == "done"
     snapshots = [payload for _, payload in channels[index_channel].values()]
-    assert [len(manifest_mod.parse_manifest(payload)["files"]) for payload in snapshots] == [50, 51]
+    assert [len(manifest_mod.open_manifest(payload, PASSPHRASE)[0]["files"]) for payload in snapshots] == [50, 51]
     assert len(snapshots[-1]) < sum(map(len, originals.values())) / 10
 
     # The restore process has a different account and an empty working directory.

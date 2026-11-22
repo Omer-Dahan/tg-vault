@@ -364,7 +364,7 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
 
     try:
         _set_job_status(conn, job_id, "running")
-        publisher = ManifestPublisher(conn, transport, target_channel, settings)
+        publisher = ManifestPublisher(conn, transport, target_channel, settings, master_key)
         while True:
             range_row = claim_range(conn, job_id, worker_id)
             if range_row is None:

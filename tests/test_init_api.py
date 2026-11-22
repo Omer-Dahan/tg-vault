@@ -134,7 +134,7 @@ async def test_init_writes_meta_and_lets_a_job_start(conn, client_factory):
     assert manager.snapshot()["job"]["status"] == "done"
     [(channel, snapshot)] = transport.index_uploads
     assert channel == INDEX_CHANNEL
-    assert len(manifest.parse_manifest(snapshot)["files"]) == 1
+    assert len(manifest.open_manifest(snapshot, PASSPHRASE)[0]["files"]) == 1
 
 
 @pytest.mark.asyncio
