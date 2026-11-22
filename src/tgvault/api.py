@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -40,6 +41,7 @@ from . import limits as limits_mod
 from . import login as login_mod
 from . import oplog as oplog_mod
 from . import store as store_mod
+from . import streaming as streaming_mod
 from . import verify as verify_mod
 from .api_requests import (
     InitBody, JobStartBody, LoginCodeBody, LoginPasswordBody, LoginStartBody,
@@ -747,6 +749,61 @@ def create_app(
             raise HTTPException(404, "אין תמונה ממוזערת לקובץ הזה")
         return Response(data, media_type="image/jpeg",
                         headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.get("/api/files/{file_id}/content")
+    async def file_content(file_id: str, request: Request, _: None = Depends(check_token),
+                           __: None = Depends(require_unlocked)) -> Response:
+        try:
+            row, _chunks = streaming_mod.load_file(conn, file_id)
+        except streaming_mod.UnknownFile as exc:
+            raise HTTPException(404, "הקובץ לא נמצא בארכיון") from exc
+        if transport_factory is None:
+            raise HTTPException(409, NO_SESSION_MESSAGE)
+        size = row["size"]
+        try:
+            span = streaming_mod.parse_range(request.headers.get("range"), size)
+        except streaming_mod.RangeNotSatisfiable:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+        start, end = span if span is not None else (0, size - 1)
+        mime = catalog_mod.media_type(row["name"])
+        inline = (mime.startswith(("image/", "video/", "audio/")) and "svg" not in mime) or mime == "application/pdf"
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(row['name'])}",
+        }
+        media = mime if inline else "application/octet-stream"
+        if size == 0:
+            return Response(b"", media_type=media, headers=headers)
+        if span is not None:
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        headers["Content-Length"] = str(end - start + 1)
+        transport = transport_factory()
+        pieces = streaming_mod.stream_range(conn, transport, app.state.master_key, file_id, start, end)
+
+        async def close() -> None:
+            await pieces.aclose()
+            disconnect = getattr(transport, "disconnect", None)
+            if disconnect is not None:
+                await disconnect()
+
+        try:
+            first = await anext(pieces)  # a failure here still gets a proper error status
+        except BaseException:
+            await close()
+            raise
+
+        async def body() -> Any:
+            try:
+                yield first
+                async for piece in pieces:
+                    yield piece
+            finally:
+                await close()
+
+        return StreamingResponse(body(), status_code=206 if span is not None else 200,
+                                 media_type=media, headers=headers)
 
     @app.get("/api/dialogs")
     async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:

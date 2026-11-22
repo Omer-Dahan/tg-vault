@@ -546,6 +546,20 @@ class TelethonTransport:
     async def download_storage_media(self, message_id: int) -> bytes:
         return await self._download_media(self._require_channel(), message_id)
 
+    async def download_storage_range(self, message_id: int, offset: int, length: int) -> bytes:
+        """Only bytes [offset, offset+length) of a stored chunk, fetched in aligned parts."""
+        await self.connect()
+        with operation("telegram.download_range", message_id=message_id, offset=offset, bytes=length):
+            async with self._session_guard():
+                peer = await self._resolve_peer(self._require_channel())
+                message = await self._client.get_messages(peer, ids=message_id)
+                first, last = offset // PART_SIZE, (offset + length - 1) // PART_SIZE
+                parts = [piece async for piece in self._client.iter_download(
+                    message.document, offset=first * PART_SIZE, limit=last - first + 1,
+                    request_size=PART_SIZE, file_size=message.file.size)]
+                skip = offset - first * PART_SIZE
+                return b"".join(parts)[skip: skip + length]
+
     async def download_media_to(self, message_id: int, path: Path) -> None:
         """Stream a source message's media straight to `path` without holding it in memory."""
         target = self._chat if self._chat is not None else self._require_channel()

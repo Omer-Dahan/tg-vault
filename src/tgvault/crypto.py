@@ -151,6 +151,16 @@ def encrypt_chunk(plaintext: bytes, master_key: bytes, frame_size: int = FRAME_S
     return bytes(out)
 
 
+def chunk_aead(master_key: bytes, content_hash: bytes) -> AESGCM:
+    """The AEAD for one chunk; reuse it across that chunk's frames."""
+    return AESGCM(derive_chunk_key(master_key, content_hash))
+
+
+def decrypt_frame(aead: AESGCM, content_hash: bytes, index: int, frame_ct: bytes) -> bytes:
+    """Decrypt frame `index` of a chunk on its own (what a byte-range read needs)."""
+    return aead.decrypt(_nonce(index), frame_ct, content_hash)
+
+
 def decrypt_chunk(stored: bytes, master_key: bytes, content_hash: bytes) -> bytes:
     """Inverse of `encrypt_chunk`. `content_hash` is the plaintext's sha256
     digest, already known from the chunk's content-addressed identity.
