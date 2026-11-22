@@ -54,6 +54,7 @@ class FakeClient:
 
     async def iter_messages(self, chat, min_id=0, max_id=0, **kwargs):
         self.iter_messages_calls.append(chat)
+        self.iter_kwargs = kwargs
         struct.pack("<i", max_id)  # Telethon sends this bound as a signed offset.
         for message in self._messages_by_chat.get(chat, []):
             if message.id > min_id and (not max_id or message.id < max_id):
@@ -118,3 +119,13 @@ async def test_iter_messages_includes_the_last_id(last_id):
     assert seen == [edge]
     assert seen[0].filename == "edge.bin"
     assert client.iter_messages_calls == [SOURCE_CHAT]
+
+
+@pytest.mark.asyncio
+async def test_iter_messages_asks_telegram_for_oldest_first():
+    client = FakeClient({SOURCE_CHAT: [FakeMessage(5)]})
+    transport = telethon_io.TelethonTransport(client, chat=SOURCE_CHAT)
+
+    [m async for m in transport.iter_messages(SOURCE_CHAT, min_id=1, max_id=10)]
+
+    assert client.iter_kwargs["reverse"] is True

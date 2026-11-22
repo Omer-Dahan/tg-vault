@@ -664,6 +664,8 @@ class TelethonTransport:
                     **kwargs,
                 )
                 call_kwargs.setdefault("wait_time", 0)
+                # Oldest first, so a run moves forward from the id the owner gave.
+                call_kwargs.setdefault("reverse", True)
                 server_filter = _server_filter(call_kwargs.pop("media_kinds", None))
                 if server_filter is not None:
                     # Server-side filter: messages of other kinds are never sent.

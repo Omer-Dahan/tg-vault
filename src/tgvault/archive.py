@@ -138,10 +138,10 @@ def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str) -> None:
 
 
 def claim_range(conn: sqlite3.Connection, job_id: str, worker_id: str) -> dict[str, Any] | None:
-    """Atomically claim the NEWEST pending range of `job_id`.
+    """Atomically claim the LOWEST pending range of `job_id`.
 
-    Newest first, so a run reaches recent media in its first request instead of
-    walking old history before it.
+    A run starts at the id the owner gave and moves forward through the range;
+    the media filter keeps empty early stretches cheap.
 
     Returns the claimed row as a dict, or None once nothing is left to claim.
     The UPDATE's WHERE re-checks status = 'pending', so if another claimer
@@ -150,7 +150,7 @@ def claim_range(conn: sqlite3.Connection, job_id: str, worker_id: str) -> dict[s
     """
     row = conn.execute(
         "SELECT * FROM job_ranges WHERE job_id = ? AND status = 'pending' "
-        "ORDER BY start_id DESC LIMIT 1",
+        "ORDER BY start_id ASC LIMIT 1",
         (job_id,),
     ).fetchone()
     if row is None:

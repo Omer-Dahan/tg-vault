@@ -440,8 +440,8 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
         assert response.status_code == 200
         job_id = response.json()["job"]["id"]
         await asyncio.wait_for(in_flight.wait(), timeout=3)
-    assert transport.downloads == [201]  # newest range first
-    assert len(transport.sent_payloads) == 1
+    assert transport.downloads == [1, 201]  # lowest range first, moving forward
+    assert len(transport.sent_payloads) == 2
 
     transport.interrupt = False
     reopened = store.connect(db_path)
@@ -453,7 +453,7 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
             assert job["status"] == "interrupted"
             assert job["id"] == job_id
             assert {key: job[key] for key in params} == params
-            assert (job["done_ranges"], job["total_ranges"]) == (0, 2)
+            assert (job["done_ranges"], job["total_ranges"]) == (1, 2)
             assert reopened.execute(
                 "SELECT status, claimed_by FROM job_ranges WHERE job_id = ? AND start_id = 201",
                 (job_id,),
@@ -466,8 +466,8 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
                 response = await client.post("/api/job/stop", headers=auth_headers())
                 assert response.json()["job"]["status"] == "stopped"
                 assert (await client.post("/api/job/resume", headers=auth_headers())).status_code == 409
-                assert transport.downloads == [201]
-                assert len(transport.sent_payloads) == 1
+                assert transport.downloads == [1, 201]
+                assert len(transport.sent_payloads) == 2
             else:
                 response = await client.post("/api/job/resume", headers=auth_headers())
                 assert response.status_code == 200
@@ -479,8 +479,8 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
                             break
                         await asyncio.sleep(0.01)
                 assert state.json()["job"]["status"] == "done"
-                assert transport.ranges == [(201, 203), (201, 203), (1, 200)]
-                assert transport.downloads == [201, 203, 1]
+                assert transport.ranges == [(1, 200), (201, 203), (201, 203)]
+                assert transport.downloads == [1, 201, 203]
                 assert len(transport.sent_payloads) == 3
                 assert {row["channel_id"] for row in reopened.execute("SELECT channel_id FROM chunks")} == {
                     TARGET_CHANNEL,

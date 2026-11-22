@@ -70,10 +70,10 @@ def documents(count):
     return [Doc(i, os.urandom(CHUNK + 10)) for i in range(1, count + 1)]  # two chunks each
 
 
-def start(conn, transport, *, trial, max_id=6):
+def start(conn, transport, *, trial, min_id=1, max_id=6):
     manager = JobManager(conn, transport_factory=lambda chat=None: transport, master_key=MASTER_KEY)
     manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL,
-                  min_id=1, max_id=max_id, trial=trial)
+                  min_id=min_id, max_id=max_id, trial=trial)
     return manager
 
 
@@ -151,10 +151,9 @@ async def test_the_demo_endpoint_is_gone_and_a_job_starts_without_it(conn):
     assert app.state.manager.snapshot()["job"]["status"] == "done"
 
 
-class NewestEndTransport(StorageTransport):
-    """Media only in the newest range of a wide span; everything older is empty
-    history. Honours `media_kinds` like the real filter and counts every
-    message the archive ever pulls so the test can see old history untouched."""
+class RangeRecordingTransport(StorageTransport):
+    """Honours `media_kinds` like the real filter and records every range the
+    archive asks for, so a test can see where a run starts and how it moves."""
 
     def __init__(self, messages):
         super().__init__(messages)
@@ -165,7 +164,7 @@ class NewestEndTransport(StorageTransport):
         assert kwargs.get("media_kinds")
         self.ranges_asked.append((min_id, max_id))
         found = [m async for m in super().iter_messages(chat, min_id=min_id, max_id=max_id)]
-        for m in sorted(found, key=lambda m: m.id, reverse=True):  # Telegram is newest first
+        for m in sorted(found, key=lambda m: m.id):  # a run reads oldest first
             yield m
 
     async def download_media(self, message_id):
@@ -175,17 +174,30 @@ class NewestEndTransport(StorageTransport):
 
 
 @pytest.mark.asyncio
-async def test_media_at_the_newest_end_is_reached_without_scanning_older_history(conn):
-    docs = [Doc(i, os.urandom(CHUNK + 10)) for i in (99_997, 99_998, 99_999, 100_000)]
-    transport = NewestEndTransport(docs)
-    manager = start(conn, transport, trial=True, max_id=100_000)
+async def test_a_run_starts_at_the_owners_id_and_moves_forward(conn):
+    docs = [Doc(i, os.urandom(CHUNK + 10)) for i in (450, 650, 850)]
+    transport = RangeRecordingTransport(docs)
+    manager = start(conn, transport, trial=False, min_id=401, max_id=1000)
     await manager._task
 
-    assert transport.first_download_after_ranges == 1  # the newest range was the first one read
-    assert transport.ranges_asked == [(99_801, 100_000)]  # trial stopped before any older range
-    assert stored_names(conn) == ["f100000.bin", "f99998.bin", "f99999.bin"]
-    job = manager.snapshot()["job"]
-    assert job["status"] == "done"
+    assert transport.ranges_asked == [(401, 600), (601, 800), (801, 1000)]
+    assert all(low >= 401 for low, _ in transport.ranges_asked)
+    assert stored_names(conn) == ["f450.bin", "f650.bin", "f850.bin"]
+    assert manager.snapshot()["job"]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_early_range_is_passed_through_without_downloads(conn):
+    docs = [Doc(i, os.urandom(CHUNK + 10)) for i in (99_997, 99_998, 99_999, 100_000)]
+    transport = RangeRecordingTransport(docs)
+    manager = start(conn, transport, trial=False, max_id=100_000)
+    await manager._task
+
+    assert len(transport.ranges_asked) == 500
+    assert transport.ranges_asked[0] == (1, 200)
+    assert transport.first_download_after_ranges == 500  # nothing downloaded before the last range
+    assert stored_names(conn) == ["f100000.bin", "f99997.bin", "f99998.bin", "f99999.bin"]
+    assert manager.snapshot()["job"]["status"] == "done"
 
 
 @pytest.mark.asyncio
