@@ -157,7 +157,7 @@ export default function SettingsPanel({
                 <button
                   key={choice.value}
                   type="button"
-                  className="key min-h-[var(--key-m)]"
+                  className="key choice min-h-[var(--key-m)]"
                   aria-pressed={form.media_types.includes(choice.value)}
                   onClick={() => toggleMedia(choice.value)}
                 >

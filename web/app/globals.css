@@ -297,10 +297,50 @@ h3 {
   background: var(--key-hover);
 }
 
-.seg button[aria-pressed="true"] {
+.seg button[aria-pressed="true"],
+.key.choice[aria-pressed="true"] {
   background: var(--well);
   border-top-color: transparent;
   box-shadow: inset 0 2px 0 var(--edge-lo);
+  font-weight: 700;
+}
+
+/* state marker: shape and fill, never colour alone, so it survives grayscale */
+.seg button::before,
+.key.choice::before {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  background: transparent;
+}
+
+.key.choice {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.key.choice::before {
+  border-radius: var(--r-xs);
+}
+
+.seg button[aria-pressed="true"]::before,
+.key.choice[aria-pressed="true"]::before {
+  background: currentColor;
+  box-shadow: inset 0 0 0 2px var(--well);
+}
+
+@media (forced-colors: active) {
+  .seg button[aria-pressed="true"],
+  .key.choice[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
 }
 
 /* ---------- fields ---------- */
@@ -421,6 +461,7 @@ select.input {
 }
 
 .tile {
+  position: relative;
   display: flex;
   flex-direction: column;
   text-align: start;
@@ -444,8 +485,24 @@ select.input {
 }
 
 .tile[aria-pressed="true"] {
-  outline: 2px solid var(--accent);
+  outline: 3px solid var(--accent);
   outline-offset: 2px;
+}
+
+.tile[aria-pressed="true"]::after {
+  content: "\2713" / "";
+  position: absolute;
+  top: var(--s-2);
+  inset-inline-end: var(--s-2);
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--ink);
+  color: var(--well);
+  font-weight: 700;
+  font-size: var(--t-sm);
 }
 
 .tag {
