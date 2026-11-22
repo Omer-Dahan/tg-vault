@@ -35,6 +35,7 @@ from .oplog import operation
 from .limits import Blocked, FloodPolicy, Settings
 from .login import SessionExpired, SessionBusy, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
+from .parallel_download import PART_SIZE, download_ranges
 
 
 _FLOOD_ERRORS = (FloodError, PeerFloodError)
@@ -530,8 +531,20 @@ class TelethonTransport:
             async with self._session_guard():
                 peer = await self._resolve_peer(target)
                 message = await self._client.get_messages(peer, ids=message_id)
-                if await self._client.download_media(message, file=str(path)) is None:
+                size = getattr(getattr(message, "file", None), "size", None)
+                if isinstance(size, int) and size > PART_SIZE and getattr(message, "document", None):
+                    await download_ranges(self._segment_fetcher(message), size, path,
+                                          label=f"message_id={message_id}")
+                elif await self._client.download_media(message, file=str(path)) is None:
                     raise RuntimeError(f"message {message_id} has no downloadable media")
+
+    def _segment_fetcher(self, message: Any):
+        size = message.file.size
+
+        def fetch(offset: int, parts: int):
+            return self._client.iter_download(message.document, offset=offset, limit=parts,
+                                              request_size=PART_SIZE, file_size=size)
+        return fetch
 
     async def send_file(self, data: bytes, filename: str, caption: str, *,
                         channel: int | None = None) -> int:

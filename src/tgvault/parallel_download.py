@@ -1,0 +1,76 @@
+"""
+parallel_download.py - fetch one file as several ranges at once.
+
+A single sequential request stream leaves most of the connection idle, so the
+file is cut into aligned segments and a small pool of workers pulls them
+concurrently, writing each part to its offset the moment it arrives. Memory is
+bounded by `workers * part_size`: nothing is buffered beyond the part in hand.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from pathlib import Path
+from typing import AsyncIterator, Awaitable, Callable
+
+PART_SIZE = 512 * 1024
+PARTS_PER_SEGMENT = 8
+WORKERS = 4
+
+log = logging.getLogger("tgvault.ops")
+
+# (offset, parts) -> the consecutive parts starting at offset, one bytes object each
+FetchSegment = Callable[[int, int], AsyncIterator[bytes]]
+
+
+async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
+                          part_size: int = PART_SIZE, parts_per_segment: int = PARTS_PER_SEGMENT,
+                          workers: int = WORKERS, label: str = "") -> float:
+    """Write `size` bytes to `path` using concurrent segment fetches; return bytes/second."""
+    segment_size = part_size * parts_per_segment
+    offsets = list(range(0, size, segment_size))
+    queue: asyncio.Queue[int] = asyncio.Queue()
+    for offset in offsets:
+        queue.put_nowait(offset)
+    received = 0
+    started = time.monotonic()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+    async def worker() -> None:
+        nonlocal received
+        while True:
+            try:
+                offset = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            end = min(offset + segment_size, size)
+            position = offset
+            parts = -(-(end - offset) // part_size)
+            async for chunk in fetch(offset, parts):
+                chunk = chunk[: end - position]
+                if not chunk:
+                    break
+                os.pwrite(fd, chunk, position)
+                position += len(chunk)
+                received += len(chunk)
+            if position != end:
+                raise RuntimeError(f"short download: segment at {offset} ended at {position}, expected {end}")
+
+    try:
+        tasks = [asyncio.create_task(worker()) for _ in range(max(1, min(workers, len(offsets))))]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+    finally:
+        os.close(fd)
+    elapsed = max(time.monotonic() - started, 1e-6)
+    rate = received / elapsed
+    log.info("download %s bytes=%d seconds=%.2f bytes_per_second=%d workers=%d",
+             label, received, elapsed, rate, workers)
+    return rate
