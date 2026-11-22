@@ -43,8 +43,8 @@ class FakeClient:
     async def connect(self) -> None:
         pass
 
-    async def get_dialogs(self, limit=None):
-        pass
+    async def get_input_entity(self, chat):
+        return chat
 
     async def get_messages(self, chat, ids):
         self.get_messages_calls.append((chat, ids))

@@ -10,6 +10,8 @@ never require a live connection — connecting happens lazily, on first use.
 """
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import os
 from contextlib import asynccontextmanager, nullcontext, suppress
 from io import BytesIO
@@ -27,7 +29,7 @@ from telethon.sessions import StringSession
 
 from . import accounts as accounts_mod
 from .limits import Blocked, FloodPolicy, Settings
-from .login import SessionExpired, SessionPasswordNeededError, retire_session
+from .login import SessionExpired, SessionBusy, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
 
 
@@ -137,10 +139,21 @@ class TelethonLoginClient:
         await self._client.disconnect()
 
 
+async def _disconnect(client: TelegramClient) -> None:
+    # Keep the lease held until Telethon finishes even if the caller disconnects.
+    closing = asyncio.ensure_future(client.disconnect())
+    try:
+        await asyncio.shield(closing)
+    except asyncio.CancelledError:
+        await closing
+        raise
+
+
 class SavedSessionClient:
     def __init__(self, session_path: str, *, settings: Settings | None = None) -> None:
         api_id, api_hash = _api_credentials()
-        self._path = Path(session_path)
+        self._path = Path(session_path).resolve()
+        self._lease = None
         self._session_string = self._path.read_text()
         self.client = TelegramClient(StringSession(self._session_string), api_id, api_hash, settings=settings)
 
@@ -153,16 +166,37 @@ class SavedSessionClient:
             SessionExpiredError, SessionRevokedError, UserDeactivatedBanError, UserDeactivatedError,
         ) as exc:
             retire_session(self._path, self._session_string)
-            with suppress(Exception):
-                await self.client.disconnect()
             raise SessionExpired() from exc
 
     async def connect(self) -> None:
-        async with self.guard():
-            await self.client.connect()
+        # Lock the stable pathname even if login replaces the session file.
+        lease = self._path.with_suffix(".session.lock").open("a")
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            lease.close()
+            raise SessionBusy() from exc
+        except BaseException:
+            lease.close()
+            raise
+        self._lease = lease
+        try:
+            if not self._path.is_file() or self._path.read_text() != self._session_string:
+                raise SessionExpired()
+            async with self.guard():
+                await self.client.connect()
+        except BaseException:
+            await self.disconnect()
+            raise
 
     async def disconnect(self) -> None:
-        await self.client.disconnect()
+        if self._lease is None:
+            return
+        try:
+            await _disconnect(self.client)
+        finally:
+            self._lease.close()
+            self._lease = None
 
     async def get_me(self) -> Any:
         async with self.guard():
@@ -188,9 +222,7 @@ class TelethonTransport:
     generally not the storage channel — falling back to `channel` when it
     isn't, which is the restore/verify path's download of its own
     previously-sent chunks. `iter_messages` takes its chat explicitly for the
-    same reason. Every method connects the underlying client first —
-    `connect()` is a no-op once already connected — so building a transport
-    never needs its own event loop.
+    same reason. The caller closes the transport when the operation ends.
     """
 
     def __init__(self, client: TelegramClient, *, channel: int | str | None = None,
@@ -199,7 +231,10 @@ class TelethonTransport:
         self._session_guard = saved_session.guard if saved_session is not None else nullcontext
         self._channel = channel
         self._chat = chat
-        self._entities_loaded = False
+        self._saved_session = saved_session
+        self._connected = False
+        self._peers: dict[int | str, Any] = {}
+        self._dialog_peers: dict[int, Any] | None = None
 
     @classmethod
     def from_session_string(cls, session_string: str, *, channel: int | str | None = None,
@@ -227,29 +262,55 @@ class TelethonTransport:
         return self._channel
 
     async def connect(self) -> None:
-        async with self._session_guard():
-            await self._client.connect()
-            await self._ensure_entities()
+        if self._connected:
+            return
+        if self._saved_session is not None:
+            await self._saved_session.connect()
+        else:
+            try:
+                await self._client.connect()
+            except BaseException:
+                await _disconnect(self._client)
+                raise
+        self._connected = True
 
     async def disconnect(self) -> None:
-        await self._client.disconnect()
+        if self._connected:
+            try:
+                if self._saved_session is not None:
+                    await self._saved_session.disconnect()
+                else:
+                    await _disconnect(self._client)
+            finally:
+                self._connected = False
+                self._peers.clear()
+                self._dialog_peers = None
 
-    async def _ensure_entities(self, force: bool = False) -> None:
-        """Warms the client's entity cache from the dialog list.
+    async def _resolve_peer(self, chat: int | str) -> Any:
+        if chat in self._peers:
+            return self._peers[chat]
+        if self._dialog_peers is not None and chat in self._dialog_peers:
+            peer = self._dialog_peers[chat]
+        else:
+            try:
+                peer = await self._client.get_input_entity(chat)
+            except ValueError:
+                if not isinstance(chat, int):
+                    raise
+                if self._dialog_peers is None:
+                    dialogs = await self._client.get_dialogs(limit=None)
+                    self._dialog_peers = {dialog.id: dialog.input_entity for dialog in dialogs}
+                if chat not in self._dialog_peers:
+                    raise
+                peer = self._dialog_peers[chat]
+        self._peers[chat] = peer
+        return peer
 
-        A `StringSession` carries the auth key but no entity cache, so a
-        fresh client can't resolve a bare chat/user id into an
-        `InputPeer` (Telethon raises `ValueError` on "Could not find the
-        input entity"). Walking the dialog list populates that cache.
-        """
-        if self._entities_loaded and not force:
-            return
-        await self._client.get_dialogs(limit=None)
-        self._entities_loaded = True
+    def set_storage_channel(self, channel: int) -> None:
+        self._channel = channel
 
-    @staticmethod
-    def _is_entity_error(exc: ValueError) -> bool:
-        return "input entity" in str(exc).lower()
+    async def download_storage_media(self, message_id: int) -> bytes:
+        return await self._download_media(self._require_channel(), message_id)
 
     async def send_file(self, data: bytes, filename: str, caption: str, *,
                         channel: int | None = None) -> int:
@@ -258,24 +319,21 @@ class TelethonTransport:
             buf = BytesIO(data)
             buf.name = filename
             message = await self._client.send_file(
-                self._require_channel() if channel is None else channel,
+                await self._resolve_peer(self._require_channel() if channel is None else channel),
                 buf, caption=caption, force_document=True,
             )
             return message.id
 
     async def download_media(self, message_id: int) -> bytes:
+        target = self._chat if self._chat is not None else self._require_channel()
+        return await self._download_media(target, message_id)
+
+    async def _download_media(self, target: int | str, message_id: int) -> bytes:
         await self.connect()
         async with self._session_guard():
-            target_chat = self._chat if self._chat is not None else self._require_channel()
-            try:
-                message = await self._client.get_messages(target_chat, ids=message_id)
-            except ValueError as exc:
-                if not self._is_entity_error(exc):
-                    raise
-                await self._ensure_entities(force=True)
-                message = await self._client.get_messages(target_chat, ids=message_id)
-            data = await self._client.download_media(message, file=bytes)
-            return data
+            peer = await self._resolve_peer(target)
+            message = await self._client.get_messages(peer, ids=message_id)
+            return await self._client.download_media(message, file=bytes)
 
     async def iter_messages(self, chat: int, min_id: int | None = None,
                              max_id: int | None = None, **kwargs: Any) -> AsyncIterator:
@@ -288,16 +346,8 @@ class TelethonTransport:
                 max_id=(max_id + 1) if max_id is not None and max_id != MAX_MESSAGE_ID else 0,
                 **kwargs,
             )
-            try:
-                async for message in self._client.iter_messages(chat, **call_kwargs):
-                    file = getattr(message, "file", None)
-                    message.filename = getattr(file, "name", None) if file is not None else None
-                    yield message
-            except ValueError as exc:
-                if not self._is_entity_error(exc):
-                    raise
-                await self._ensure_entities(force=True)
-                async for message in self._client.iter_messages(chat, **call_kwargs):
-                    file = getattr(message, "file", None)
-                    message.filename = getattr(file, "name", None) if file is not None else None
-                    yield message
+            peer = await self._resolve_peer(chat)
+            async for message in self._client.iter_messages(peer, **call_kwargs):
+                file = getattr(message, "file", None)
+                message.filename = getattr(file, "name", None) if file is not None else None
+                yield message

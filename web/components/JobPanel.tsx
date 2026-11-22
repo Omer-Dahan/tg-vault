@@ -125,22 +125,26 @@ export default function JobPanel({
     if (!sourceChat || rangeError) {
       return;
     }
-    let cancelled = false;
-    previewRange(config, {
-      source_chat: Number(sourceChat),
-      min_id: Number(minId),
-      max_id: Number(maxId),
-      ...(senderId ? { sender_id: Number(senderId) } : {}),
-    })
-      .then((result) => {
-        if (cancelled) return;
-        setRangePreview({ mine: result.out_true.count, bot: result.out_false.count });
-      })
-      .catch(() => {
-        if (!cancelled) setRangePreview(null);
-      });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      previewRange(config, {
+        source_chat: Number(sourceChat),
+        min_id: Number(minId),
+        max_id: Number(maxId),
+        ...(senderId ? { sender_id: Number(senderId) } : {}),
+      }, controller.signal)
+        .then((result) => {
+          if (!controller.signal.aborted) {
+            setRangePreview({ mine: result.out_true.count, bot: result.out_false.count });
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setRangePreview(null);
+        });
+    }, 250);
     return () => {
-      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
     };
   }, [config, sourceChat, minId, maxId, senderId, rangeError]);
 

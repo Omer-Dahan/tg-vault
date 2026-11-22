@@ -14,6 +14,7 @@ the pending login without ever touching the filesystem.
 """
 from __future__ import annotations
 
+import asyncio
 import secrets
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -28,6 +29,11 @@ SESSIONS_DIR = Path.home() / ".tgvault" / "sessions"
 
 
 SESSION_EXPIRED_MESSAGE = "חיבור הטלגרם אינו תקף עוד. יש להתחבר מחדש לטלגרם."
+
+
+class SessionBusy(Exception):
+    def __init__(self) -> None:
+        super().__init__("חיבור הטלגרם כבר בשימוש. יש להמתין לסיום הפעולה ולנסות שוב.")
 
 
 class SessionExpired(Exception):
@@ -105,7 +111,7 @@ class LoginManager:
         try:
             await client.connect()
             await client.send_code_request(phone)
-        except Blocked:
+        except (asyncio.CancelledError, Blocked):
             await client.disconnect()
             raise
         except Exception as exc:
@@ -125,7 +131,7 @@ class LoginManager:
             await client.sign_in(phone=pending["phone"], code=code)
         except SessionPasswordNeededError:
             return {"login_id": login_id, "status": "password_needed"}
-        except Blocked:
+        except (asyncio.CancelledError, Blocked):
             await self._abort(login_id)
             raise
         except Exception as exc:
@@ -139,13 +145,17 @@ class LoginManager:
         client = pending["client"]
         try:
             await client.sign_in(password=password)
-        except Blocked:
+        except (asyncio.CancelledError, Blocked):
             await self._abort(login_id)
             raise
         except Exception as exc:
             await self._abort(login_id)
             raise LoginError("invalid password") from exc
         return await self._finish(login_id)
+
+    async def close(self) -> None:
+        for login_id in list(self._pending):
+            await self._abort(login_id)
 
     def _require_pending(self, login_id: str) -> dict[str, Any]:
         pending = self._pending.get(login_id)
@@ -156,8 +166,10 @@ class LoginManager:
     async def _finish(self, login_id: str) -> dict[str, Any]:
         pending = self._pending.pop(login_id)
         client = pending["client"]
-        data = client.session_string()
-        await client.disconnect()
+        try:
+            data = client.session_string()
+        finally:
+            await client.disconnect()
         _write_session(Path(pending["session_path"]), data)
         return {"login_id": login_id, "status": "done", "name": pending["name"]}
 

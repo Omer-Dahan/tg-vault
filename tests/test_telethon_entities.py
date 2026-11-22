@@ -1,126 +1,129 @@
-"""Verifies TelethonTransport warms the entity cache on a fresh session.
-
-A `StringSession` carries the auth key but no entity cache, so a bare
-numeric chat/user id can't be resolved into an `InputPeer` until the
-dialog list has been walked at least once. `connect()` must do that
-warm-up, and any method that still hits the "no input entity" error
-must reload the cache and retry exactly once.
-"""
-import os
+import asyncio
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 
-os.environ.setdefault("TGVAULT_API_ID", "12345")
-os.environ.setdefault("TGVAULT_API_HASH", "deadbeef")
-
 from tgvault import telethon_io
-
-CHAT = 8577981702
-CHANNEL = 1
-
-
-class FakeMessage:
-    def __init__(self, id):
-        self.id = id
-        self.file = None
 
 
 class FakeClient:
-    def __init__(self, *, fail_iter_messages_once=False, fail_get_messages_once=False,
-                 fail_send_file_once=False):
-        self.get_dialogs_calls = 0
-        self.iter_messages_calls = 0
-        self.get_messages_calls = 0
-        self.send_file_calls = 0
-        self._fail_iter_messages_once = fail_iter_messages_once
-        self._fail_get_messages_once = fail_get_messages_once
-        self._fail_send_file_once = fail_send_file_once
+    def __init__(self, *, unresolved=()):
+        self.unresolved = unresolved
+        self.connections = 0
+        self.disconnections = 0
+        self.dialog_lists = 0
+        self.resolutions = []
 
-    async def connect(self) -> None:
-        pass
+    async def connect(self):
+        self.connections += 1
 
-    async def get_dialogs(self, limit=None):
-        self.get_dialogs_calls += 1
+    async def disconnect(self):
+        self.disconnections += 1
 
-    async def iter_messages(self, chat, min_id=0, max_id=0, **kwargs):
-        self.iter_messages_calls += 1
-        if self._fail_iter_messages_once and self.iter_messages_calls == 1:
-            raise ValueError(f"Could not find the input entity for PeerUser(user_id={chat})")
-        yield FakeMessage(1)
+    async def get_input_entity(self, chat):
+        self.resolutions.append(chat)
+        if chat in self.unresolved:
+            raise ValueError(f"Could not find the input entity for {chat}")
+        return f"peer:{chat}"
 
-    async def get_messages(self, chat, ids):
-        self.get_messages_calls += 1
-        if self._fail_get_messages_once and self.get_messages_calls == 1:
-            raise ValueError(f"Could not find the input entity for PeerUser(user_id={chat})")
-        return FakeMessage(ids)
+    async def get_dialogs(self, *, limit):
+        assert limit is None
+        self.dialog_lists += 1
+        return [SimpleNamespace(id=chat, input_entity=f"peer:{chat}") for chat in (1, 2)]
 
-    async def download_media(self, message, file):
-        return b"payload"
+    async def iter_messages(self, peer, **kwargs):
+        yield SimpleNamespace(peer=peer)
 
-    async def send_file(self, channel, buf, caption, force_document):
-        self.send_file_calls += 1
-        if self._fail_send_file_once and self.send_file_calls == 1:
-            raise ValueError(f"Could not find the input entity for PeerUser(user_id={channel})")
-        return FakeMessage(99)
+    async def get_messages(self, peer, *, ids):
+        return peer
 
+    async def download_media(self, message, *, file):
+        return message
 
-@pytest.mark.asyncio
-async def test_connect_warms_entity_cache_once_before_first_iter_messages():
-    client = FakeClient()
-    transport = telethon_io.TelethonTransport(client, channel=CHANNEL, chat=CHAT)
-
-    [m async for m in transport.iter_messages(CHAT)]
-    assert client.get_dialogs_calls == 1
-
-    [m async for m in transport.iter_messages(CHAT)]
-    assert client.get_dialogs_calls == 1
+    async def send_file(self, peer, payload, **kwargs):
+        assert peer == "peer:2"
+        return SimpleNamespace(id=42)
 
 
 @pytest.mark.asyncio
-async def test_iter_messages_retries_once_after_entity_error():
-    client = FakeClient(fail_iter_messages_once=True)
-    transport = telethon_io.TelethonTransport(client, channel=CHANNEL, chat=CHAT)
+@pytest.mark.parametrize("unresolved", [(), (1, 2)])
+async def test_transport_resolves_peers_once_and_only_lists_dialogs_if_needed(unresolved):
+    client = FakeClient(unresolved=unresolved)
+    transport = telethon_io.TelethonTransport(client, chat=1, channel=2)
 
-    messages = [m async for m in transport.iter_messages(CHAT)]
+    for _ in range(2):
+        [message] = [message async for message in transport.iter_messages(1)]
+        assert message.peer == "peer:1"
+        assert await transport.download_media(1) == "peer:1"
+        assert await transport.send_file(b"data", "file.bin", "caption") == 42
+        assert await transport.download_storage_media(42) == "peer:2"
+    await transport.disconnect()
 
-    assert len(messages) == 1
-    assert client.get_dialogs_calls == 2
-
-
-@pytest.mark.asyncio
-async def test_download_media_retries_once_after_entity_error():
-    client = FakeClient(fail_get_messages_once=True)
-    transport = telethon_io.TelethonTransport(client, channel=CHANNEL, chat=CHAT)
-
-    data = await transport.download_media(1)
-
-    assert data == b"payload"
-    assert client.get_dialogs_calls == 2
+    assert client.connections == client.disconnections == 1
+    assert client.dialog_lists == bool(unresolved)
+    assert client.resolutions == ([1] if unresolved else [1, 2])
 
 
 @pytest.mark.asyncio
-async def test_send_file_triggers_warm_up():
-    client = FakeClient()
-    transport = telethon_io.TelethonTransport(client, channel=CHANNEL)
-
-    await transport.send_file(b"data", "file.bin", "caption")
-
-    assert client.get_dialogs_calls == 1
+async def test_missing_peers_do_not_trigger_another_dialog_listing():
+    client = FakeClient(unresolved=(10, 11))
+    transport = telethon_io.TelethonTransport(client)
+    for chat in (10, 11):
+        with pytest.raises(ValueError, match="Could not find the input entity"):
+            [message async for message in transport.iter_messages(chat)]
+    await transport.disconnect()
+    assert client.dialog_lists == 1
 
 
 @pytest.mark.asyncio
-async def test_non_entity_value_error_is_not_retried():
-    class RaisingClient(FakeClient):
-        async def iter_messages(self, chat, min_id=0, max_id=0, **kwargs):
-            self.iter_messages_calls += 1
-            raise ValueError("some other problem")
-            yield  # pragma: no cover - never reached
+async def test_cli_cannot_connect_while_another_process_holds_the_session(tmp_path, monkeypatch):
+    session = tmp_path / "alice.session"
+    session.write_text("fake-key")
+    monkeypatch.setenv("TGVAULT_API_ID", "1")
+    monkeypatch.setenv("TGVAULT_API_HASH", "fake")
+    monkeypatch.setattr(telethon_io, "StringSession", str)
+    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: FakeClient())
+    owner = telethon_io.SavedSessionClient(str(session))
+    child = """
+import sys
+from pathlib import Path
+from tgvault import cli, login, telethon_io
 
-    client = RaisingClient()
-    transport = telethon_io.TelethonTransport(client, channel=CHANNEL, chat=CHAT)
+class Client:
+    async def connect(self):
+        print("connected")
 
-    with pytest.raises(ValueError, match="some other problem"):
-        [m async for m in transport.iter_messages(CHAT)]
+    async def get_input_entity(self, chat):
+        return chat
 
-    assert client.iter_messages_calls == 1
-    assert client.get_dialogs_calls == 1
+    async def get_dialogs(self, **kwargs):
+        return []
+
+    async def iter_messages(self, chat, **kwargs):
+        for message in ():
+            yield message
+
+    async def disconnect(self):
+        print("disconnected")
+
+login.SESSIONS_DIR = Path(sys.argv[1])
+telethon_io.StringSession = str
+telethon_io.TelegramClient = lambda *args, **kwargs: Client()
+sys.exit(cli.main(["scan", "--session", "alice", "--source-chat", "1",
+                   "--db", str(login.SESSIONS_DIR / "index.db")]))
+"""
+    command = [sys.executable, "-c", child, str(tmp_path)]
+    await owner.connect()
+    try:
+        denied = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=10)
+        assert denied.returncode == 1
+        assert "חיבור הטלגרם כבר בשימוש" in denied.stderr
+        assert not denied.stdout
+    finally:
+        await owner.disconnect()
+
+    allowed = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=10)
+    assert allowed.returncode == 0, allowed.stderr
+    assert allowed.stdout.splitlines()[:2] == ["connected", "disconnected"]

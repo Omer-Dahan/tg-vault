@@ -160,6 +160,12 @@ def pinned_chunk_size(conn: sqlite3.Connection) -> int:
     return int(stored)
 
 
+async def disconnect_transport(transport) -> None:
+    disconnect = getattr(transport, "disconnect", None)
+    if disconnect is not None:
+        await disconnect()
+
+
 class Transport(Protocol):
     """What the store needs from Telegram. Tests implement a fake so no call
     ever touches the network; a real implementation wraps a Telethon client."""

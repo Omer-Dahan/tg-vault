@@ -74,7 +74,7 @@ async def test_listing_blocks_job_and_retains_its_checkpoint(tmp_path, sleep, ou
             client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
             client.flood_sleep_threshold = 0
             client.connect = AsyncMock()
-            client.get_dialogs = AsyncMock(return_value=[])
+            client.get_input_entity = AsyncMock(side_effect=lambda chat: chat)
 
             async def iter_messages(*args, **kwargs):
                 for message in await client._call(sender, functions.help.GetConfigRequest()):
@@ -132,7 +132,7 @@ async def test_file_transfer_retries_only_the_failed_rpc(method, sleep):
     client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
     client.flood_sleep_threshold = 0
     client.connect = AsyncMock()
-    client.get_dialogs = AsyncMock(return_value=[])
+    client.get_input_entity = AsyncMock(side_effect=lambda chat: chat)
     client.get_messages = AsyncMock(return_value=object())
     result = SimpleNamespace(id=77) if method == "send_file" else b"payload"
     sender = Sender([None, wait(2), result])

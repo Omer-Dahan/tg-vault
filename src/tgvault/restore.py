@@ -24,6 +24,7 @@ from typing import Any
 
 from . import crypto
 from .limits import Blocked
+from .login import SessionBusy, SessionExpired
 
 
 class RestoreError(Exception):
@@ -34,9 +35,10 @@ class VerifyError(Exception):
     """Raised when a sampled chunk fails to decrypt or doesn't hash correctly."""
 
 
-async def _download_chunk_plaintext(transport: Any, master_key: bytes, chunk: dict) -> bytes:
+async def _download_chunk_plaintext(transport: Any, master_key: bytes, chunk: dict, *,
+                                    download=None) -> bytes:
     content_hash = bytes.fromhex(chunk["hash"])
-    stored = await transport.download_media(chunk["message_id"])
+    stored = await (download or transport.download_media)(chunk["message_id"])
     return crypto.decrypt_chunk(stored, master_key, content_hash)
 
 
@@ -109,7 +111,7 @@ async def verify(manifest: dict, transport: Any, master_key: bytes, *,
     for chunk in sampled:
         try:
             plaintext = await _download_chunk_plaintext(transport, master_key, chunk)
-        except Blocked:
+        except (Blocked, SessionBusy, SessionExpired):
             raise
         except Exception as exc:
             raise VerifyError(f"chunk message_id={chunk['message_id']} failed to decrypt: {exc}") from exc

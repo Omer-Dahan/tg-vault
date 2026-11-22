@@ -14,16 +14,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 
 from .limits import Blocked
-from .login import SessionExpired
+from .login import SessionBusy, SessionExpired
 
 DEFAULT_STORAGE_PATH = Path.home() / ".tgvault" / "dialogs.json"
 MIN_REFRESH_INTERVAL = 1800.0
+
+logger = logging.getLogger(__name__)
 
 
 class DialogsClient(Protocol):
@@ -94,23 +97,46 @@ class DialogsCache:
         self._dialogs: list[dict[str, Any]] = self._load_snapshot()
         self._fetching = False
         self._lock = threading.Lock()
+        self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def start(self) -> None:
         if self._thread is not None:
             return
+        self._stopping.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def stop(self) -> None:
+        if self._thread is None:
+            return
+        with self._lock:
+            self._stopping.set()
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join()
+        self._thread = None
+        self._loop = None
 
     def _run(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        self._loop = loop
-        loop.create_task(self._refresh_coro())
-        if self._refresh_interval is not None:
-            loop.create_task(self._periodic())
-        loop.run_forever()
+        with self._lock:
+            if not self._stopping.is_set():
+                self._loop = loop
+        if self._loop is not None:
+            loop.create_task(self._refresh_coro())
+            if self._refresh_interval is not None:
+                loop.create_task(self._periodic())
+            loop.run_forever()
+        tasks = asyncio.all_tasks(loop)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
 
     async def _periodic(self) -> None:
         while True:
@@ -126,6 +152,10 @@ class DialogsCache:
             return
         try:
             await self._do_fetch(client)
+        except SessionBusy as exc:
+            if report_expired:
+                raise
+            logger.warning("%s", exc)
         except (SessionExpired, Blocked):
             if report_expired:
                 raise
@@ -140,7 +170,7 @@ class DialogsCache:
             with self._lock:
                 self._dialogs = dialogs
             self._save_snapshot(dialogs)
-        except (SessionExpired, Blocked):
+        except (SessionBusy, SessionExpired, Blocked):
             raise
         except Exception:  # noqa: BLE001 - keep serving the last good snapshot
             pass
@@ -149,8 +179,9 @@ class DialogsCache:
                 await client.disconnect()
             except Exception:  # noqa: BLE001
                 pass
-            with self._lock:
-                self._fetching = False
+            finally:
+                with self._lock:
+                    self._fetching = False
 
     def refresh_now(self) -> Future | None:
         """Schedules exactly one fetch on the cache's own loop. No-op (but

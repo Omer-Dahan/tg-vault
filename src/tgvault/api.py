@@ -21,13 +21,13 @@ import base64
 import json
 import sqlite3
 import time
-from contextlib import suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -129,7 +129,8 @@ class JobManager:
 
     def start(self, *, source_chat: int, target_channel: int, min_id: int, max_id: int,
                sender_id: int | None = None) -> dict[str, Any]:
-        if self._job is not None and self._job.status in ("running", "paused", "blocked", "session_expired"):
+        if ((self._task is not None and not self._task.done())
+                or (self._job is not None and self._job.status in ("blocked", "session_expired"))):
             raise HTTPException(409, "a job is already active")
         if self._transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
@@ -161,12 +162,12 @@ class JobManager:
     async def _run(self, transport: Any) -> None:
         job = self._job
         assert job is not None
-        archive_mod._requeue_stale_claims(self._conn, job.id)
-        settings = limits_mod.Settings.load(self._conn)
+        status, reason = "done", None
         try:
+            archive_mod._requeue_stale_claims(self._conn, job.id)
+            settings = limits_mod.Settings.load(self._conn)
             archive_mod._set_job_status(self._conn, job.id, "running")
             publisher = ManifestPublisher(self._conn, transport, job.target_channel)
-            status, reason = "done", None
             while not self._stop_requested:
                 await self._pause_event.wait()
                 if self._stop_requested:
@@ -194,24 +195,24 @@ class JobManager:
             if self._stop_requested:
                 status, reason = "stopped", None
             archive_mod._set_job_status(self._conn, job.id, status)
-            job.status, job.error = status, reason
         except login_mod.SessionExpired as exc:
             archive_mod._requeue_stale_claims(self._conn, job.id)
-            job.status, job.error = "session_expired", str(exc)
+            status, reason = "session_expired", str(exc)
         except limits_mod.Blocked as exc:
-            disconnect = getattr(transport, "disconnect", None)
-            if disconnect is not None:
-                with suppress(Exception):
-                    await disconnect()
             archive_mod._set_job_status(self._conn, job.id, "blocked")
-            job.status, job.error = "blocked", str(exc)
+            status, reason = "blocked", str(exc)
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
-            job.status = "error"
-            job.error = str(exc)
+            status, reason = "error", str(exc)
         finally:
+            try:
+                await store_mod.disconnect_transport(transport)
+            except Exception as exc:
+                if reason is None:
+                    status, reason = "error", str(exc)
             job.flood_wait_seconds += getattr(transport, "flood_wait_seconds", 0)
             self._transport = None
-            self._publish()
+        job.status, job.error = status, reason
+        self._publish()
 
     def _require_job(self) -> JobRecord:
         if self._job is None:
@@ -235,6 +236,8 @@ class JobManager:
             self._publish()
             return self.snapshot()
         if job.status in ("waiting", "quota", "blocked", "session_expired"):
+            if self._task is not None and not self._task.done():
+                raise HTTPException(409, "פעולת הטלגרם הקודמת עדיין מסתיימת.")
             transport = self._transport_factory(chat=job.source_chat)
             job.status = "running"
             job.error = None
@@ -288,10 +291,23 @@ def create_app(
     port; routes are registered first so the catch-all static mount never
     shadows them.
     """
-    app = FastAPI(title="tgvault control API")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        if manager._task is not None and not manager._task.done():
+            manager._task.cancel()
+            await asyncio.gather(manager._task, return_exceptions=True)
+        if app.state.login_manager is not None:
+            await app.state.login_manager.close()
+
+    app = FastAPI(title="tgvault control API", lifespan=lifespan)
     @app.exception_handler(login_mod.SessionExpired)
     async def session_expired(_request, exc: login_mod.SessionExpired) -> JSONResponse:
         return JSONResponse(status_code=409, content={"code": "session_expired", "detail": str(exc)})
+
+    @app.exception_handler(login_mod.SessionBusy)
+    async def session_busy(_request, exc: login_mod.SessionBusy) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(limits_mod.Blocked)
     async def telegram_blocked(_request, exc: limits_mod.Blocked) -> JSONResponse:
@@ -536,28 +552,53 @@ def create_app(
         provider = app.state.dialogs_provider
         return {"dialogs": provider() if provider else []}
 
+    preview_lock = asyncio.Lock()
+
     @app.post("/api/range/preview")
-    async def range_preview(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+    async def range_preview(body: dict[str, Any], request: Request,
+                            _: None = Depends(check_token)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
-        transport = transport_factory()
-        breakdown = {True: {"count": 0, "bytes": 0}, False: {"count": 0, "bytes": 0}}
-        sender_id = body.get("sender_id")
+
+        async def scan() -> dict[str, Any]:
+            async with preview_lock:
+                transport = transport_factory()
+                breakdown = {True: {"count": 0, "bytes": 0}, False: {"count": 0, "bytes": 0}}
+                sender_id = body.get("sender_id")
+                try:
+                    async for message in transport.iter_messages(
+                        body["source_chat"], min_id=min_id, max_id=max_id,
+                    ):
+                        if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
+                            continue
+                        out = bool(getattr(message, "out", False))
+                        breakdown[out]["count"] += 1
+                        breakdown[out]["bytes"] += int(getattr(message, "file_size", 0) or 0)
+                except ValueError as exc:
+                    if _is_entity_not_found(exc):
+                        raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
+                    raise
+                finally:
+                    await store_mod.disconnect_transport(transport)
+                return {"out_true": breakdown[True], "out_false": breakdown[False]}
+
+        async def wait_for_disconnect() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        scan_task = asyncio.create_task(scan())
+        disconnect_task = asyncio.create_task(wait_for_disconnect())
         try:
-            async for message in transport.iter_messages(
-                body["source_chat"], min_id=min_id, max_id=max_id,
-            ):
-                if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
-                    continue
-                out = bool(getattr(message, "out", False))
-                breakdown[out]["count"] += 1
-                breakdown[out]["bytes"] += int(getattr(message, "file_size", 0) or 0)
-        except ValueError as exc:
-            if _is_entity_not_found(exc):
-                raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
-            raise
-        return {"out_true": breakdown[True], "out_false": breakdown[False]}
+            done, _ = await asyncio.wait((scan_task, disconnect_task), return_when=asyncio.FIRST_COMPLETED)
+            if scan_task in done:
+                return scan_task.result()
+            raise HTTPException(499, "התצוגה המקדימה בוטלה.")
+        finally:
+            for task in (disconnect_task, scan_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(disconnect_task, scan_task, return_exceptions=True)
 
     def require_login_manager() -> login_mod.LoginManager:
         if app.state.login_manager is None:
@@ -599,12 +640,21 @@ def create_app(
             raise HTTPException(409, NO_SESSION_MESSAGE)
         transport = transport_factory(chat=body["source_chat"])
         try:
-            return await demo_mod.run_demo(
-                conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
-                master_key=app.state.master_key, min_id=min_id, max_id=max_id,
-                sender_id=body.get("sender_id"),
-                verify_transport_factory=lambda: transport_factory(),
-            )
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(store_mod.disconnect_transport, transport)
+
+                def verification_transport():
+                    verifier = transport_factory()
+                    if verifier is not transport:
+                        cleanup.push_async_callback(store_mod.disconnect_transport, verifier)
+                    return verifier
+
+                return await demo_mod.run_demo(
+                    conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
+                    master_key=app.state.master_key, min_id=min_id, max_id=max_id,
+                    sender_id=body.get("sender_id"),
+                    verify_transport_factory=verification_transport,
+                )
         except ValueError as exc:
             if _is_entity_not_found(exc):
                 raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc

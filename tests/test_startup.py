@@ -74,6 +74,9 @@ def served_vault(tmp_path, monkeypatch):
     monkeypatch.setattr(login, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(dialogs, "DEFAULT_STORAGE_PATH", tmp_path / "dialogs.json")
     monkeypatch.setattr(dialogs.DialogsCache, "start", lambda self: None)
+    stop_cache = getattr(dialogs.DialogsCache, "stop", lambda cache: None)
+    caches = []
+    monkeypatch.setattr(dialogs.DialogsCache, "stop", lambda cache: caches.append(cache), raising=False)
     monkeypatch.setattr(telethon_io, "TelethonLoginClient", lambda path, **kwargs: FakeLoginClient(path))
     monkeypatch.setattr(cli, "_lan_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
@@ -115,7 +118,9 @@ def served_vault(tmp_path, monkeypatch):
         )
         return client, used_sessions
 
-    return start
+    yield start
+    for cache in caches:
+        stop_cache(cache)
 
 
 SCAN = {"source_chat": 200, "target_channel": 2, "min_id": 1, "max_id": 3}
@@ -200,13 +205,15 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
     real_transport = telethon_io.TelethonTransport
     healthy_factory = real_transport.from_session_file
 
+    disconnected = []
+
     class DeadClient:
         async def connect(self):
-            pass
-
-        async def get_dialogs(self, **kwargs):
             if error_name == "AuthKeyUnregisteredError":
                 raise errors.AuthKeyUnregisteredError(None)
+
+        async def get_input_entity(self, chat):
+            return chat
 
         async def iter_messages(self, *args, **kwargs):
             yield FakeMessage(1, data=b"partial")
@@ -222,7 +229,7 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
             return SimpleNamespace(id=100)
 
         async def disconnect(self):
-            pass
+            disconnected.append(True)
 
     client, _ = served_vault()
     async with client:
@@ -240,6 +247,7 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
                 await asyncio.sleep(0.01)
 
         assert job["status"] == "session_expired"
+        assert disconnected == [True]
         assert "להתחבר מחדש" in job["error"]
         assert not session.exists()
         assert (await client.get("/api/init/status")).json()["has_session"] is False
@@ -268,12 +276,14 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
     monkeypatch.setenv("TGVAULT_API_ID", "1")
     monkeypatch.setenv("TGVAULT_API_HASH", "fake")
 
+    disconnected = []
+
     class Client:
         async def connect(self):
             pass
 
-        async def get_dialogs(self, **kwargs):
-            pass
+        async def get_input_entity(self, chat):
+            return chat
 
         async def iter_messages(self, *args, **kwargs):
             yield FakeMessage(1, data=b"partial")
@@ -284,7 +294,7 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
             raise errors.SessionRevokedError(None)
 
         async def disconnect(self):
-            pass
+            disconnected.append(True)
 
     client, _ = served_vault()
     monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: Client())
@@ -304,6 +314,7 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
                 assert session.read_text() == "new-key"
             else:
                 assert not session.exists()
+        assert disconnected == [True]
         status = await client.get("/api/init/status")
         assert status.json()["has_session"] is (failure != "revoked")
 
@@ -343,3 +354,66 @@ async def test_dialogs_refresh_retires_unauthorized_session(served_vault, monkey
         assert "להתחבר מחדש" in refresh.json()["detail"]
         assert (await client.get("/api/init/status")).json()["has_session"] is False
         assert not session.exists()
+
+
+async def test_demo_verifies_uploads_over_its_only_connection(served_vault, monkeypatch):
+    session = login.SESSIONS_DIR / "alice.session"
+    session.parent.mkdir()
+    session.write_text("fake-key")
+    monkeypatch.setenv("TGVAULT_API_ID", "1")
+    monkeypatch.setenv("TGVAULT_API_HASH", "fake")
+    clients = []
+    messages = [FakeMessage(i, data=bytes([i])) for i in range(1, 4)]
+    uploads = {}
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            clients.append(self)
+            self.connected = False
+            self.connections = 0
+
+        async def connect(self):
+            self.connected = True
+            self.connections += 1
+
+        async def disconnect(self):
+            self.connected = False
+
+        async def get_input_entity(self, chat):
+            return chat
+
+        async def get_dialogs(self, **kwargs):
+            return []
+
+        async def iter_messages(self, chat, **kwargs):
+            assert chat == SCAN["source_chat"]
+            for message in messages:
+                yield message
+
+        async def get_messages(self, chat, *, ids):
+            if chat == SCAN["source_chat"]:
+                return messages[ids - 1].data
+            assert chat == SCAN["target_channel"]
+            return uploads[ids]
+
+        async def download_media(self, message, *, file):
+            return message
+
+        async def send_file(self, channel, buf, **kwargs):
+            assert self.connected
+            message_id = len(uploads) + 1
+            uploads[message_id] = buf.read()
+            return SimpleNamespace(id=message_id)
+
+    monkeypatch.setattr(telethon_io, "TelegramClient", Client)
+    monkeypatch.setattr(telethon_io, "StringSession", str)
+    client, _ = served_vault()
+    monkeypatch.setattr(telethon_io.TelethonTransport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
+    async with client:
+        response = await client.post("/api/demo", json=SCAN)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["passed"]
+    assert len(clients) == 1
+    assert clients[0].connections == 1
+    assert not clients[0].connected

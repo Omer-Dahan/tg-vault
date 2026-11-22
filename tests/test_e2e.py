@@ -141,12 +141,20 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
     class TelegramClient:
         def __init__(self, *, writer):
             self.writer = writer
+            self.connections = 0
+            self.disconnections = 0
 
         async def connect(self):
-            pass
+            self.connections += 1
+
+        async def disconnect(self):
+            self.disconnections += 1
+
+        async def get_input_entity(self, chat):
+            return chat
 
         async def get_dialogs(self, limit):
-            pass
+            return []
 
         async def send_file(self, channel, payload, *, caption, force_document):
             assert self.writer and force_document
@@ -199,10 +207,13 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
     fresh.mkdir()
     monkeypatch.chdir(fresh)
     transport_channels = []
+    readers = []
 
     def reader_transport(args):
         transport_channels.append(args.channel)
-        return telethon_io.TelethonTransport(TelegramClient(writer=False), channel=args.channel)
+        client = TelegramClient(writer=False)
+        readers.append(client)
+        return telethon_io.TelethonTransport(client, channel=args.channel)
 
     monkeypatch.setattr(cli, "build_transport", reader_transport)
     restore_args = [
@@ -218,6 +229,8 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
     monkeypatch.setenv("TEST_VAULT_PASSPHRASE", PASSPHRASE)
     status = await asyncio.to_thread(cli.main, restore_args)
     assert status == 0
+    assert transport_channels == [index_channel, index_channel]
+    assert [(client.connections, client.disconnections) for client in readers] == [(1, 1), (1, 1)]
     assert not (fresh / "tgvault.db").exists()
     assert {path.name: hashlib.sha256(path.read_bytes()).digest()
             for path in (fresh / "restored").iterdir()} == {

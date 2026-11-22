@@ -142,9 +142,11 @@ export function refreshDialogs(config: ApiConfig): Promise<DialogsResponse> {
 export function previewRange(
   config: ApiConfig,
   body: RangePreviewRequest,
+  signal?: AbortSignal,
 ): Promise<RangePreviewResponse> {
   return request<RangePreviewResponse>(config, "/api/range/preview", {
     method: "POST",
+    signal,
     body: JSON.stringify(body),
   });
 }

@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .login import SessionExpired
+from .login import SessionBusy, SessionExpired
 from . import archive as archive_mod
 from . import limits as limits_mod
 from . import restore as restore_mod
@@ -60,13 +60,9 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
     verify each one's sha256 by re-downloading its own chunks, and report
     per-file results (name, size, sha256 match, chunk count, elapsed time).
 
-    Verification re-downloads each chunk through `verify_transport_factory()`
-    — normally `lambda: transport_factory(chat=None)`, i.e. a transport bound
-    to the storage channel rather than `source_chat` — the same chunk a real
-    archive/restore would read back, since `message_id` is only meaningful
-    within the channel it was sent to. When no factory is given, `transport`
-    itself is reused for verification, for callers whose fake transport
-    doesn't distinguish chats.
+    Verification reads chunks from the storage channel over the same
+    connection. The optional factory supports transports whose download
+    methods are bound to a single chat.
 
     Marks the demo passed for `source_chat` only if exactly `DEMO_FILE_LIMIT`
     files were archived and every one verified; a short or failed demo never
@@ -76,13 +72,14 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
     limits_mod.check_window(conn, settings)
     archive_mod._ensure_schema(conn)
     job_id = archive_mod.create_job(conn, source_chat=source_chat, target_channel=target_channel)
-    verify_transport = verify_transport_factory() if verify_transport_factory is not None else transport
+    download_storage = getattr(transport, "download_storage_media", None)
+    verify_transport = transport
+    if download_storage is None and verify_transport_factory is not None:
+        verify_transport = verify_transport_factory()
 
     publisher = ManifestPublisher(conn, transport, target_channel)
     results: list[dict[str, Any]] = []
     async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
-        if len(results) >= DEMO_FILE_LIMIT:
-            break
         if not archive_mod._is_wanted(message, sender_id):
             continue
 
@@ -115,8 +112,9 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
                 plaintext = await restore_mod._download_chunk_plaintext(
                     verify_transport, master_key,
                     {"message_id": chunk["message_id"], "hash": chunk["chunk_hash"]},
+                    download=download_storage,
                 )
-            except (SessionExpired, limits_mod.Blocked):
+            except (SessionBusy, SessionExpired, limits_mod.Blocked):
                 raise
             except Exception as exc:
                 raise DemoVerifyError(row["name"], exc) from exc
@@ -130,6 +128,8 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
             "chunks": len(chunks),
             "elapsed_seconds": time.monotonic() - started,
         })
+        if len(results) == DEMO_FILE_LIMIT:
+            break
 
     await publisher.publish(final=True)
     conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job_id,))

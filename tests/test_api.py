@@ -331,3 +331,68 @@ async def test_job_uses_same_chunk_quota_as_usage_endpoint(conn, client_factory)
         assert [row["message_id"] for row in conn.execute(
             "SELECT message_id FROM processed_messages ORDER BY message_id"
         )] == [1, 2]
+
+
+async def test_preview_disconnect_cancels_scan_and_closes_before_next_preview(conn, client_factory):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    closed = asyncio.Event()
+    allow_close = asyncio.Event()
+
+    class PreviewTransport(FakeTransport):
+        async def iter_messages(self, chat, **kwargs):
+            if chat == 1:
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            else:
+                assert closed.is_set()
+                yield FakeMessage(1, data=b"next")
+
+        async def disconnect(self):
+            if cancelled.is_set() and not closed.is_set():
+                await allow_close.wait()
+                closed.set()
+
+    app = make_app(conn, transport=PreviewTransport([]))
+    receive = asyncio.Queue()
+    await receive.put({
+        "type": "http.request",
+        "body": json.dumps({"source_chat": 1, "min_id": 1, "max_id": 1}).encode(),
+    })
+
+    async def send(message):
+        pass
+
+    first = asyncio.create_task(app({
+        "type": "http", "method": "POST", "path": "/api/range/preview",
+        "headers": [(b"authorization", f"Bearer {TOKEN}".encode()),
+                    (b"content-type", b"application/json")],
+        "query_string": b"",
+    }, receive.get, send))
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            await receive.put({"type": "http.disconnect"})
+            await cancelled.wait()
+            assert not closed.is_set()
+            async with client_factory(app) as client:
+                second = asyncio.create_task(client.post(
+                    "/api/range/preview", headers=auth_headers(),
+                    json={"source_chat": 2, "min_id": 1, "max_id": 1},
+                ))
+                try:
+                    await asyncio.sleep(0)
+                    assert not second.done()
+                    allow_close.set()
+                    assert (await second).json()["out_true"] == {"count": 1, "bytes": 4}
+                finally:
+                    await asyncio.gather(second, return_exceptions=True)
+            await first
+    finally:
+        allow_close.set()
+        if not first.done():
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)

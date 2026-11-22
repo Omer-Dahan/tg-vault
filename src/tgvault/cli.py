@@ -26,7 +26,7 @@ from typing import Any, Iterator
 
 from . import archive as archive_mod
 from . import crypto, limits as limits_mod, manifest as manifest_mod, restore as restore_mod, store
-from .login import SessionExpired
+from .login import SessionBusy, SessionExpired
 
 
 class CliError(Exception):
@@ -181,12 +181,19 @@ async def _scan(transport, source_chat: int, *, sender_id: int | None,
     return breakdown
 
 
+async def _with_transport(transport, operation):
+    try:
+        return await operation
+    finally:
+        await store.disconnect_transport(transport)
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     transport = build_transport(args)
-    breakdown = asyncio.run(_scan(
+    breakdown = asyncio.run(_with_transport(transport, _scan(
         transport, args.source_chat, sender_id=args.sender_id,
         min_id=args.min_id, max_id=args.max_id,
-    ))
+    )))
     print(f"out=True:  {breakdown[True]['count']} messages, {breakdown[True]['bytes']} bytes")
     print(f"out=False: {breakdown[False]['count']} messages, {breakdown[False]['bytes']} bytes")
     if args.expect_count is not None and breakdown[True]["count"] != args.expect_count:
@@ -208,12 +215,12 @@ def cmd_archive(args: argparse.Namespace) -> int:
     job_id = args.job_id or archive_mod.create_job(
         conn, source_chat=args.source_chat, target_channel=target_channel
     )
-    result = asyncio.run(archive_mod.run_job(
+    result = asyncio.run(_with_transport(transport, archive_mod.run_job(
         conn, transport, job_id=job_id, source_chat=args.source_chat,
         target_channel=target_channel, master_key=master_key,
         min_id=args.min_id, max_id=args.max_id, sender_id=args.sender_id,
         settings=limits_mod.Settings.load(conn),
-    ))
+    )))
     print(f"job {job_id} {result['status']}" + (f": {result['reason']}" if result["reason"] else ""))
     waited = getattr(transport, "flood_wait_seconds", 0)
     if waited:
@@ -283,16 +290,26 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
 
 async def _restore(args: argparse.Namespace, passphrase: str) -> list[Path]:
-    if args.manifest is not None:
-        manifest = _read_manifest(args.manifest)
-    else:
+    if args.manifest is None:
         args.channel = args.index_channel
-        index_transport = build_transport(args)
-        manifest = await manifest_mod.fetch_latest_manifest(index_transport, args.index_channel)
+        transport = build_transport(args)
+        try:
+            manifest = await manifest_mod.fetch_latest_manifest(transport, args.index_channel)
+            if hasattr(transport, "set_storage_channel"):
+                master_key = _manifest_key(manifest, passphrase)
+                transport.set_storage_channel(manifest["target_channel"])
+                return await restore_mod.restore(manifest, transport, master_key, args.out)
+        finally:
+            await store.disconnect_transport(transport)
+    else:
+        manifest = _read_manifest(args.manifest)
+
     master_key = _manifest_key(manifest, passphrase)
     args.channel = manifest["target_channel"]
     transport = build_transport(args)
-    return await restore_mod.restore(manifest, transport, master_key, args.out)
+    return await _with_transport(
+        transport, restore_mod.restore(manifest, transport, master_key, args.out),
+    )
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -301,7 +318,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     master_key = _manifest_key(manifest, passphrase)
     args.channel = manifest["target_channel"]
     transport = build_transport(args)
-    checked = asyncio.run(restore_mod.verify(manifest, transport, master_key, sample_size=args.sample))
+    checked = asyncio.run(_with_transport(
+        transport, restore_mod.verify(manifest, transport, master_key, sample_size=args.sample),
+    ))
     print(f"verified {checked} chunk(s)")
     return 0
 
@@ -380,7 +399,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return telethon_io.TelethonLoginClient(session_path, settings=limits_mod.Settings.load(conn))
 
     dialogs_cache = dialogs_mod.DialogsCache(_dialogs_client_factory)
-    dialogs_cache.start()
     app = api_mod.create_app(
         conn=conn,
         token=token,
@@ -395,7 +413,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         session_provider=current_session,
     )
     print(f"http://{_lan_ip()}:{args.port}/?token={token}")
-    api_mod.serve(app, host=args.host, port=args.port)
+    dialogs_cache.start()
+    try:
+        api_mod.serve(app, host=args.host, port=args.port)
+    finally:
+        dialogs_cache.stop()
     return 0
 
 
@@ -485,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (CliError, crypto.PassphraseError, store.VaultAlreadyInitialized,
-            manifest_mod.ManifestError, restore_mod.RestoreError, SessionExpired,
+            manifest_mod.ManifestError, restore_mod.RestoreError, SessionBusy, SessionExpired,
             limits_mod.Blocked) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
