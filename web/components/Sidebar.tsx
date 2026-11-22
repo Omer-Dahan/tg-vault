@@ -57,9 +57,15 @@ function DialogBadge({ dialog }: { dialog: DialogInfo }) {
 export default function Sidebar({
   config,
   onPick,
+  onPickTarget,
+  sourceChat,
+  targetChannel,
 }: {
   config: ApiConfig;
   onPick?: (dialog: DialogInfo) => void;
+  onPickTarget?: (dialog: DialogInfo) => void;
+  sourceChat?: string;
+  targetChannel?: string;
 }) {
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [dialogs, setDialogs] = useState<DialogInfo[]>([]);
@@ -108,27 +114,67 @@ export default function Sidebar({
           </ul>
         </section>
 
-        <section className="p-4">
+        <section className="border-b border-[var(--border)] p-4">
           <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
             צ׳אטים למקור
           </h2>
           <ul className="flex flex-col gap-1">
-            {dialogs.map((dialog) => (
-              <li key={dialog.id}>
-                <button
-                  type="button"
-                  onClick={() => onPick?.(dialog)}
-                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)]"
-                >
-                  <span className="truncate text-sm text-[var(--text)]">
-                    {dialog.title}
-                  </span>
-                  <DialogBadge dialog={dialog} />
-                </button>
-              </li>
-            ))}
+            {dialogs.map((dialog) => {
+              const selected = sourceChat === String(dialog.id);
+              return (
+                <li key={dialog.id}>
+                  <button
+                    type="button"
+                    onClick={() => onPick?.(dialog)}
+                    className={
+                      "flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)] " +
+                      (selected ? "bg-[var(--panel-raised)] ring-1 ring-[var(--accent)]" : "")
+                    }
+                  >
+                    <span className="truncate text-sm text-[var(--text)]">
+                      {dialog.title}
+                    </span>
+                    <DialogBadge dialog={dialog} />
+                  </button>
+                </li>
+              );
+            })}
             {dialogs.length === 0 && !error && (
               <li className="text-sm text-[var(--text-muted)]">אין צ׳אטים</li>
+            )}
+          </ul>
+        </section>
+
+        <section className="p-4">
+          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+            ערוצי יעד
+          </h2>
+          <ul className="flex flex-col gap-1">
+            {dialogs
+              .filter((dialog) => dialog.type === "channel" && dialog.is_admin === true)
+              .map((dialog) => {
+                const selected = targetChannel === String(dialog.id);
+                return (
+                  <li key={dialog.id}>
+                    <button
+                      type="button"
+                      onClick={() => onPickTarget?.(dialog)}
+                      className={
+                        "flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)] " +
+                        (selected ? "bg-[var(--panel-raised)] ring-1 ring-[var(--accent)]" : "")
+                      }
+                    >
+                      <span className="truncate text-sm text-[var(--text)]">
+                        {dialog.title}
+                      </span>
+                      <DialogBadge dialog={dialog} />
+                    </button>
+                  </li>
+                );
+              })}
+            {dialogs.filter((dialog) => dialog.type === "channel" && dialog.is_admin === true)
+              .length === 0 && !error && (
+              <li className="text-sm text-[var(--text-muted)]">אין ערוצים שאתה מנהל בהם</li>
             )}
           </ul>
         </section>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { type JobRecord, type StateResponse, getInitStatus, getState, readApiConfig } from "@/lib/api";
+import { type JobRecord, type StateResponse, getInitStatus, getState, getVault, readApiConfig } from "@/lib/api";
 import Sidebar from "@/components/Sidebar";
 import JobPanel from "@/components/JobPanel";
 import SettingsPanel from "@/components/SettingsPanel";
@@ -13,6 +13,7 @@ export default function Home() {
   const [config] = useState(() => readApiConfig());
   const [job, setJob] = useState<JobRecord | null>(null);
   const [sourceChat, setSourceChat] = useState("");
+  const [targetChannel, setTargetChannel] = useState("");
   const [initialized, setInitialized] = useState<boolean | null>(null);
   const [unlocked, setUnlocked] = useState<boolean | null>(null);
 
@@ -21,6 +22,15 @@ export default function Home() {
       .then((status) => setInitialized(status.initialized))
       .catch(() => setInitialized(true));
   }, [config]);
+
+  useEffect(() => {
+    if (!initialized) return;
+    getVault(config)
+      .then((vault) => {
+        if (vault.target_channel !== null) setTargetChannel(String(vault.target_channel));
+      })
+      .catch(() => undefined);
+  }, [config, initialized]);
 
   function refreshState() {
     getState(config)
@@ -43,7 +53,15 @@ export default function Home() {
   if (initialized === false) {
     return (
       <div className="flex h-screen items-center justify-center overflow-y-auto">
-        <InitPanel config={config} onInitialized={() => setInitialized(true)} />
+        <InitPanel
+          config={config}
+          onInitialized={() => {
+            if (typeof window !== "undefined") {
+              window.localStorage.removeItem("tgvault_form");
+            }
+            setInitialized(true);
+          }}
+        />
       </div>
     );
   }
@@ -62,7 +80,13 @@ export default function Home() {
 
   return (
     <div className="flex h-screen flex-col overflow-y-auto md:flex-row md:overflow-hidden">
-      <Sidebar config={config} onPick={(dialog) => setSourceChat(String(dialog.id))} />
+      <Sidebar
+        config={config}
+        onPick={(dialog) => setSourceChat(String(dialog.id))}
+        onPickTarget={(dialog) => setTargetChannel(String(dialog.id))}
+        sourceChat={sourceChat}
+        targetChannel={targetChannel}
+      />
       <main className="flex min-w-0 w-full flex-1 flex-col">
         <JobPanel
           config={config}
@@ -70,6 +94,9 @@ export default function Home() {
           onJobChange={setJob}
           sourceChat={sourceChat}
           onSourceChatChange={setSourceChat}
+          targetChannel={targetChannel}
+          onTargetChannelChange={setTargetChannel}
+          vaultInitialized={initialized === true}
         />
         <SettingsPanel config={config} />
         <div className="flex-1" />

@@ -50,8 +50,6 @@ export interface DialogInfo {
   is_bot?: boolean;
   type?: DialogType;
   is_admin?: boolean;
-  media_out?: number;
-  media_in?: number;
 }
 
 export interface DialogsResponse {
@@ -236,6 +234,16 @@ export function runDemo(
     method: "POST",
     body: JSON.stringify(body),
   });
+}
+
+export interface VaultResponse {
+  initialized: boolean;
+  target_channel: number | null;
+  index_channel: number | null;
+}
+
+export function getVault(config: ApiConfig): Promise<VaultResponse> {
+  return request<VaultResponse>(config, "/api/vault");
 }
 
 export interface InitStatusResponse {

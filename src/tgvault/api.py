@@ -43,6 +43,11 @@ from . import store as store_mod
 
 INIT_KDF_T, INIT_KDF_M, INIT_KDF_P = 3, 65536, 4
 MIN_PASSPHRASE_LEN = 12
+CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
+
+
+def _is_entity_not_found(exc: Exception) -> bool:
+    return isinstance(exc, ValueError) and "Could not find the input entity" in str(exc)
 
 
 @dataclass
@@ -324,6 +329,17 @@ def create_app(
             ]
         }
 
+    @app.get("/api/vault")
+    async def get_vault(_: None = Depends(check_token)) -> dict[str, Any]:
+        initialized = store_mod.meta_get(conn, "kdf_salt") is not None
+        target_channel = store_mod.meta_get(conn, "target_channel")
+        index_channel = store_mod.meta_get(conn, "index_channel")
+        return {
+            "initialized": initialized,
+            "target_channel": int(target_channel) if target_channel is not None else None,
+            "index_channel": int(index_channel) if index_channel is not None else None,
+        }
+
     @app.get("/api/init/status")
     async def init_status(_: None = Depends(check_token)) -> dict[str, Any]:
         from . import cli as cli_mod
@@ -469,14 +485,19 @@ def create_app(
         transport = transport_factory()
         breakdown = {True: {"count": 0, "bytes": 0}, False: {"count": 0, "bytes": 0}}
         sender_id = body.get("sender_id")
-        async for message in transport.iter_messages(
-            body["source_chat"], min_id=body.get("min_id"), max_id=body.get("max_id"),
-        ):
-            if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
-                continue
-            out = bool(getattr(message, "out", False))
-            breakdown[out]["count"] += 1
-            breakdown[out]["bytes"] += int(getattr(message, "file_size", 0) or 0)
+        try:
+            async for message in transport.iter_messages(
+                body["source_chat"], min_id=body.get("min_id"), max_id=body.get("max_id"),
+            ):
+                if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
+                    continue
+                out = bool(getattr(message, "out", False))
+                breakdown[out]["count"] += 1
+                breakdown[out]["bytes"] += int(getattr(message, "file_size", 0) or 0)
+        except ValueError as exc:
+            if _is_entity_not_found(exc):
+                raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
+            raise
         return {"out_true": breakdown[True], "out_false": breakdown[False]}
 
     def require_login_manager() -> login_mod.LoginManager:
@@ -517,11 +538,16 @@ def create_app(
         if transport_factory is None:
             raise HTTPException(503, "job runner has no transport configured")
         transport = transport_factory(chat=body["source_chat"])
-        return await demo_mod.run_demo(
-            conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
-            master_key=app.state.master_key, min_id=body["min_id"], max_id=body["max_id"],
-            sender_id=body.get("sender_id"),
-        )
+        try:
+            return await demo_mod.run_demo(
+                conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
+                master_key=app.state.master_key, min_id=body["min_id"], max_id=body["max_id"],
+                sender_id=body.get("sender_id"),
+            )
+        except ValueError as exc:
+            if _is_entity_not_found(exc):
+                raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
+            raise
 
     @app.post("/api/job/start")
     async def job_start(body: dict[str, Any], _: None = Depends(check_token),

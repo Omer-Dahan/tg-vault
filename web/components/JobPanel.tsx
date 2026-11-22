@@ -1,16 +1,27 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   type ApiConfig,
   type JobRecord,
   type JobStatus,
   pauseJob,
+  previewRange,
   resumeJob,
   startJob,
   stopJob,
 } from "@/lib/api";
 import DemoPanel from "@/components/DemoPanel";
+
+const FORM_STORAGE_KEY = "tgvault_form";
+
+interface StoredForm {
+  sourceChat: string;
+  targetChannel: string;
+  minId: string;
+  maxId: string;
+  senderId: string;
+}
 
 function statusLabel(status: JobRecord["status"]): string {
   switch (status) {
@@ -45,24 +56,95 @@ export default function JobPanel({
   onJobChange,
   sourceChat,
   onSourceChatChange,
+  targetChannel,
+  onTargetChannelChange,
+  vaultInitialized,
 }: {
   config: ApiConfig;
   job: JobRecord | null;
   onJobChange: (job: JobRecord | null) => void;
   sourceChat: string;
   onSourceChatChange: (value: string) => void;
+  targetChannel: string;
+  onTargetChannelChange: (value: string) => void;
+  vaultInitialized: boolean;
 }) {
-  const [targetChannel, setTargetChannel] = useState("");
   const [minId, setMinId] = useState("");
   const [maxId, setMaxId] = useState("");
   const [senderId, setSenderId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [demoPassedChat, setDemoPassedChat] = useState<string | null>(null);
+  const [rangePreview, setRangePreview] = useState<{ mine: number; bot: number } | null>(null);
+  const [restored, setRestored] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const raw = window.localStorage.getItem(FORM_STORAGE_KEY);
+    if (raw) {
+      try {
+        const stored = JSON.parse(raw) as Partial<StoredForm>;
+        if (stored.sourceChat) onSourceChatChange(stored.sourceChat);
+        if (stored.targetChannel) onTargetChannelChange(stored.targetChannel);
+        if (stored.minId) setMinId(stored.minId);
+        if (stored.maxId) setMaxId(stored.maxId);
+        if (stored.senderId) setSenderId(stored.senderId);
+      } catch {
+        // ignore malformed storage
+      }
+    }
+    setRestored(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!restored || typeof window === "undefined") return;
+    const stored: StoredForm = { sourceChat, targetChannel, minId, maxId, senderId };
+    window.localStorage.setItem(FORM_STORAGE_KEY, JSON.stringify(stored));
+  }, [restored, sourceChat, targetChannel, minId, maxId, senderId]);
+
+  useEffect(() => {
+    if (vaultInitialized && minId === "" && maxId === "") {
+      setMinId("0");
+      setMaxId("9999999999");
+    }
+  }, [vaultInitialized, minId, maxId]);
+
+  useEffect(() => {
+    if (!sourceChat || !minId || !maxId) {
+      setRangePreview(null);
+      return;
+    }
+    let cancelled = false;
+    previewRange(config, {
+      source_chat: Number(sourceChat),
+      min_id: Number(minId),
+      max_id: Number(maxId),
+      ...(senderId ? { sender_id: Number(senderId) } : {}),
+    })
+      .then((result) => {
+        if (cancelled) return;
+        setRangePreview({ mine: result.out_true.count, bot: result.out_false.count });
+      })
+      .catch(() => {
+        if (!cancelled) setRangePreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config, sourceChat, minId, maxId, senderId]);
 
   const hasActiveJob =
     job !== null && (job.status === "running" || job.status === "paused" || isBlockedStatus(job.status));
   const demoPassed = sourceChat !== "" && demoPassedChat === sourceChat;
+  const missingLabel =
+    sourceChat === "" && targetChannel === ""
+      ? "חסר צ׳אט מקור וערוץ יעד"
+      : sourceChat === ""
+        ? "חסר צ׳אט מקור"
+        : targetChannel === ""
+          ? "חסר ערוץ יעד"
+          : null;
 
   async function run(action: () => Promise<{ job: JobRecord | null }>) {
     setBusy(true);
@@ -110,7 +192,7 @@ export default function JobPanel({
               className="w-full min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={sourceChat}
               onChange={(e) => onSourceChatChange(e.target.value)}
-              placeholder="-100123456789"
+              placeholder="בחר מהרשימה מימין"
               dir="ltr"
               inputMode="numeric"
             />
@@ -120,8 +202,8 @@ export default function JobPanel({
             <input
               className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={targetChannel}
-              onChange={(e) => setTargetChannel(e.target.value)}
-              placeholder="-100987654321"
+              onChange={(e) => onTargetChannelChange(e.target.value)}
+              placeholder="בחר מהרשימה מימין"
               dir="ltr"
               inputMode="numeric"
             />
@@ -132,7 +214,6 @@ export default function JobPanel({
               className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={minId}
               onChange={(e) => setMinId(e.target.value)}
-              placeholder="0"
               dir="ltr"
               inputMode="numeric"
             />
@@ -143,7 +224,6 @@ export default function JobPanel({
               className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={maxId}
               onChange={(e) => setMaxId(e.target.value)}
-              placeholder="999999999"
               dir="ltr"
               inputMode="numeric"
             />
@@ -194,6 +274,16 @@ export default function JobPanel({
 
       {job?.error && !isBlockedStatus(job.status) && (
         <p className="text-sm text-[var(--danger)]">{job.error}</p>
+      )}
+
+      {!hasActiveJob && missingLabel && (
+        <p className="text-xs text-[var(--text-muted)]">{missingLabel}</p>
+      )}
+
+      {!hasActiveJob && rangePreview && (
+        <p className="text-xs text-[var(--text-muted)]">
+          בטווח: {rangePreview.mine} קבצים שלך, {rangePreview.bot} של הבוט
+        </p>
       )}
 
       {!hasActiveJob && (
