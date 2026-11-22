@@ -36,7 +36,7 @@ from .oplog import operation, ops_logger
 from .limits import Blocked, FloodPolicy, Settings
 from .login import SessionExpired, SessionBusy, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
-from .parallel_download import PART_SIZE, download_ranges
+from .parallel_download import PART_SIZE, choose_strategy, download_ranges
 
 
 _FLOOD_ERRORS = (FloodError, PeerFloodError)
@@ -555,11 +555,18 @@ class TelethonTransport:
                 peer = await self._resolve_peer(target)
                 message = await self._client.get_messages(peer, ids=message_id)
                 size = getattr(getattr(message, "file", None), "size", None)
-                if isinstance(size, int) and size > PART_SIZE and getattr(message, "document", None):
+                strategy = choose_strategy(size, bool(getattr(message, "document", None)))
+                if strategy == "parallel":
                     await download_ranges(self._segment_fetcher(message), size, path,
                                           label=f"message_id={message_id}")
-                elif await self._client.download_media(message, file=str(path)) is None:
+                    return
+                started = time.monotonic()
+                if await self._client.download_media(message, file=str(path)) is None:
                     raise RuntimeError(f"message {message_id} has no downloadable media")
+                elapsed = max(time.monotonic() - started, 1e-6)
+                written = path.stat().st_size if path.exists() else 0
+                ops_logger.info("download message_id=%s strategy=plain bytes=%d seconds=%.2f bytes_per_second=%d",
+                                  message_id, written, elapsed, written / elapsed)
 
     def _segment_fetcher(self, message: Any):
         size = message.file.size

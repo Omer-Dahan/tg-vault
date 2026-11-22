@@ -45,3 +45,13 @@ async def test_short_segment_fails(tmp_path):
         yield b"x" * 10
     with pytest.raises(RuntimeError, match="short download"):
         await download_ranges(fetch, PART * 3, tmp_path / "f", part_size=PART, workers=2)
+
+
+def test_strategy_is_chosen_by_size():
+    from tgvault.parallel_download import PARALLEL_THRESHOLD, choose_strategy
+    assert choose_strategy(1024, True) == "plain"
+    assert choose_strategy(PARALLEL_THRESHOLD, True) == "plain"
+    assert choose_strategy(PARALLEL_THRESHOLD + 1, True) == "parallel"
+    assert choose_strategy(500 * 1024 * 1024, True) == "parallel"
+    assert choose_strategy(500 * 1024 * 1024, False) == "plain"
+    assert choose_strategy(None, True) == "plain"

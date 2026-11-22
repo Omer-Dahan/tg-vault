@@ -18,8 +18,19 @@ from typing import AsyncIterator, Awaitable, Callable
 PART_SIZE = 512 * 1024
 PARTS_PER_SEGMENT = 8
 WORKERS = 4
+# A file that fits in one segment cannot overlap anything, so the plain streaming
+# client is used; only files spanning several segments go through the worker pool.
+PARALLEL_THRESHOLD = PART_SIZE * PARTS_PER_SEGMENT
 
 log = logging.getLogger("tgvault.ops")
+
+
+def choose_strategy(size: object, has_document: bool) -> str:
+    """Return "parallel" for large documents, "plain" for everything else."""
+    if has_document and isinstance(size, int) and size > PARALLEL_THRESHOLD:
+        return "parallel"
+    return "plain"
+
 
 # (offset, parts) -> the consecutive parts starting at offset, one bytes object each
 FetchSegment = Callable[[int, int], AsyncIterator[bytes]]
@@ -71,6 +82,6 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
         os.close(fd)
     elapsed = max(time.monotonic() - started, 1e-6)
     rate = received / elapsed
-    log.info("download %s bytes=%d seconds=%.2f bytes_per_second=%d workers=%d",
+    log.info("download %s strategy=parallel bytes=%d seconds=%.2f bytes_per_second=%d workers=%d",
              label, received, elapsed, rate, workers)
     return rate
