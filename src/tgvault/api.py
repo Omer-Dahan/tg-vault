@@ -555,11 +555,14 @@ def create_app(
                 conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
                 master_key=app.state.master_key, min_id=body["min_id"], max_id=body["max_id"],
                 sender_id=body.get("sender_id"),
+                verify_transport_factory=lambda: transport_factory(),
             )
         except ValueError as exc:
             if _is_entity_not_found(exc):
                 raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
             raise
+        except demo_mod.DemoVerifyError as exc:
+            raise HTTPException(400, f"אימות הקובץ \"{exc.filename}\" נכשל") from exc
 
     @app.post("/api/job/start")
     async def job_start(body: dict[str, Any], _: None = Depends(check_token),

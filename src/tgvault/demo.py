@@ -15,7 +15,7 @@ import hashlib
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import archive as archive_mod
 from . import restore as restore_mod
@@ -26,6 +26,15 @@ DEMO_FILE_LIMIT = 3
 
 class DemoNotPassedError(Exception):
     """Raised when a full run is attempted before its chat's demo run passed."""
+
+
+class DemoVerifyError(Exception):
+    """Raised when re-downloading a demo file's chunks through the storage
+    channel fails outright, as opposed to succeeding but hashing wrong."""
+
+    def __init__(self, filename: str, cause: Exception) -> None:
+        self.filename = filename
+        super().__init__(f"demo verification failed for {filename!r}: {cause}")
 
 
 def _demo_meta_key(source_chat: int) -> str:
@@ -42,10 +51,19 @@ def _mark_demo_passed(conn, source_chat: int) -> None:
 
 async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
                     master_key: bytes, min_id: int, max_id: int,
-                    sender_id: int | None = None) -> dict[str, Any]:
+                    sender_id: int | None = None,
+                    verify_transport_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
     """Archive up to `DEMO_FILE_LIMIT` out=True documents from [min_id, max_id],
     verify each one's sha256 by re-downloading its own chunks, and report
     per-file results (name, size, sha256 match, chunk count, elapsed time).
+
+    Verification re-downloads each chunk through `verify_transport_factory()`
+    — normally `lambda: transport_factory(chat=None)`, i.e. a transport bound
+    to the storage channel rather than `source_chat` — the same chunk a real
+    archive/restore would read back, since `message_id` is only meaningful
+    within the channel it was sent to. When no factory is given, `transport`
+    itself is reused for verification, for callers whose fake transport
+    doesn't distinguish chats.
 
     Marks the demo passed for `source_chat` only if exactly `DEMO_FILE_LIMIT`
     files were archived and every one verified; a short or failed demo never
@@ -53,6 +71,7 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
     """
     archive_mod._ensure_schema(conn)
     job_id = archive_mod.create_job(conn, source_chat=source_chat, target_channel=target_channel)
+    verify_transport = verify_transport_factory() if verify_transport_factory is not None else transport
 
     results: list[dict[str, Any]] = []
     async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
@@ -84,18 +103,17 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
             (row["id"],),
         ).fetchall()
 
-        sha_match = True
-        try:
-            hasher = hashlib.sha256()
-            for chunk in chunks:
+        hasher = hashlib.sha256()
+        for chunk in chunks:
+            try:
                 plaintext = await restore_mod._download_chunk_plaintext(
-                    transport, master_key,
+                    verify_transport, master_key,
                     {"message_id": chunk["message_id"], "hash": chunk["chunk_hash"]},
                 )
-                hasher.update(plaintext)
-            sha_match = hasher.hexdigest() == row["sha256"]
-        except Exception:
-            sha_match = False
+            except Exception as exc:
+                raise DemoVerifyError(row["name"], exc) from exc
+            hasher.update(plaintext)
+        sha_match = hasher.hexdigest() == row["sha256"]
 
         results.append({
             "name": row["name"],

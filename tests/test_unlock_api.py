@@ -23,9 +23,9 @@ class FakeMessage:
 
 
 class FakeTransport:
-    def __init__(self, messages, *, chat=None):
+    def __init__(self, messages, *, chat=None, uploads=None):
         self._messages = {m.id: m for m in messages}
-        self._uploads: dict[int, bytes] = {}
+        self._uploads: dict[int, bytes] = uploads if uploads is not None else {}
         self._next_upload_id = 5000
         self.sent_payloads = []
         self.chat = chat
@@ -64,6 +64,8 @@ def auth_headers():
 
 
 def make_app(conn, *, transport_holder=None):
+    shared_uploads: dict[int, bytes] = {}
+
     def transport_factory(chat=None):
         transport = FakeTransport(
             [
@@ -72,6 +74,7 @@ def make_app(conn, *, transport_holder=None):
                 FakeMessage(3, data=b"z" * 10, filename="c.bin"),
             ],
             chat=chat,
+            uploads=shared_uploads,
         )
         if transport_holder is not None:
             transport_holder.append(transport)
@@ -178,5 +181,4 @@ async def test_unlock_then_demo_reaches_fake_transport_with_source_chat(conn, cl
         assert demo_resp.status_code == 200
         assert demo_resp.json()["passed"] is True
 
-    assert len(holder) == 1
-    assert holder[0].chat == SOURCE_CHAT
+    assert [t.chat for t in holder] == [SOURCE_CHAT, None]
