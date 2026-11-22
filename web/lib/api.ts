@@ -157,6 +157,44 @@ export function stopJob(config: ApiConfig): Promise<StateResponse> {
   return request<StateResponse>(config, "/api/job/stop", { method: "POST" });
 }
 
+export type LoginStatus = "code_sent" | "password_needed" | "done";
+
+export interface LoginResponse {
+  login_id: string;
+  status: LoginStatus;
+  name?: string;
+}
+
+export function loginStart(
+  config: ApiConfig,
+  body: { name: string; phone: string },
+): Promise<LoginResponse> {
+  return request<LoginResponse>(config, "/api/login/start", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function loginCode(
+  config: ApiConfig,
+  body: { login_id: string; code: string },
+): Promise<LoginResponse> {
+  return request<LoginResponse>(config, "/api/login/code", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function loginPassword(
+  config: ApiConfig,
+  body: { login_id: string; password: string },
+): Promise<LoginResponse> {
+  return request<LoginResponse>(config, "/api/login/password", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
 export function eventsUrl(config: ApiConfig): string {
   const token = encodeURIComponent(config.token);
   return `${config.baseUrl}/api/events?token=${token}`;

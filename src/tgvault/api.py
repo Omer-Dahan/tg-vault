@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import accounts as accounts_mod
 from . import archive as archive_mod
+from . import login as login_mod
 
 
 @dataclass
@@ -195,6 +196,8 @@ def create_app(
     master_key: bytes | None = None,
     approve: bool = False,
     static_dir: str | Path | None = None,
+    login_client_factory: Callable[[str], Any] | None = None,
+    sessions_dir: str | Path | None = None,
 ) -> FastAPI:
     """Build the control API app.
 
@@ -213,6 +216,14 @@ def create_app(
     app.state.accounts = accounts or []
     app.state.dialogs_provider = dialogs_provider
     app.state.approve = approve
+    app.state.login_manager = (
+        login_mod.LoginManager(
+            login_client_factory,
+            sessions_dir=Path(sessions_dir) if sessions_dir is not None else None,
+        )
+        if login_client_factory is not None
+        else None
+    )
 
     def check_token(
         authorization: str | None = Header(default=None),
@@ -269,6 +280,38 @@ def create_app(
             breakdown[out]["count"] += 1
             breakdown[out]["bytes"] += int(getattr(message, "file_size", 0) or 0)
         return {"out_true": breakdown[True], "out_false": breakdown[False]}
+
+    def require_login_manager() -> login_mod.LoginManager:
+        if app.state.login_manager is None:
+            raise HTTPException(503, "login is not configured")
+        return app.state.login_manager
+
+    @app.post("/api/login/start")
+    async def login_start(body: dict[str, Any], _: None = Depends(check_token),
+                           __: None = Depends(require_approve)) -> dict[str, Any]:
+        manager = require_login_manager()
+        try:
+            return await manager.start(body["name"], body["phone"])
+        except login_mod.LoginError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/login/code")
+    async def login_code(body: dict[str, Any], _: None = Depends(check_token),
+                          __: None = Depends(require_approve)) -> dict[str, Any]:
+        manager = require_login_manager()
+        try:
+            return await manager.submit_code(body["login_id"], body["code"])
+        except login_mod.LoginError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/login/password")
+    async def login_password(body: dict[str, Any], _: None = Depends(check_token),
+                              __: None = Depends(require_approve)) -> dict[str, Any]:
+        manager = require_login_manager()
+        try:
+            return await manager.submit_password(body["login_id"], body["password"])
+        except login_mod.LoginError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/job/start")
     async def job_start(body: dict[str, Any], _: None = Depends(check_token),

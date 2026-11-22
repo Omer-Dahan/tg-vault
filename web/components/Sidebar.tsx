@@ -8,6 +8,7 @@ import {
   getAccounts,
   getDialogs,
 } from "@/lib/api";
+import LoginPanel from "@/components/LoginPanel";
 
 function AccountRow({ account }: { account: AccountInfo }) {
   return (
@@ -85,6 +86,8 @@ export default function Sidebar({ config }: { config: ApiConfig }) {
   return (
     <aside className="flex h-full w-80 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--panel)]">
       <div className="flex-1 overflow-y-auto scrollbar-thin">
+        <LoginPanel config={config} />
+
         <section className="border-b border-[var(--border)] p-4">
           <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
             חשבונות
