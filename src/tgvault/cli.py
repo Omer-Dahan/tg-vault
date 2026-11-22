@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import archive as archive_mod
-from . import crypto, manifest as manifest_mod, store
+from . import crypto, manifest as manifest_mod, restore as restore_mod, store
 
 
 class CliError(Exception):
@@ -175,6 +175,35 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_manifest(path: str) -> dict:
+    with open(path, "rb") as f:
+        return manifest_mod.parse_manifest(f.read())
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    manifest = _read_manifest(args.manifest)
+    passphrase = _resolve_passphrase(args)
+    salt = manifest_mod.kdf_salt_bytes(manifest)
+    kdf = manifest["kdf"]
+    master_key = crypto.derive_master_key(passphrase, salt, kdf["t"], kdf["m"], kdf["p"])
+    transport = build_transport(args)
+    paths = asyncio.run(restore_mod.restore(manifest, transport, master_key, args.out))
+    print(f"restored {len(paths)} file(s) to {args.out}")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    manifest = _read_manifest(args.manifest)
+    passphrase = _resolve_passphrase(args)
+    salt = manifest_mod.kdf_salt_bytes(manifest)
+    kdf = manifest["kdf"]
+    master_key = crypto.derive_master_key(passphrase, salt, kdf["t"], kdf["m"], kdf["p"])
+    transport = build_transport(args)
+    checked = asyncio.run(restore_mod.verify(manifest, transport, master_key, sample_size=args.sample))
+    print(f"verified {checked} chunk(s)")
+    return 0
+
+
 WEB_OUT_DIR = Path(__file__).resolve().parents[2] / "web" / "out"
 
 
@@ -252,6 +281,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--db", default="tgvault.db")
     p_status.add_argument("--job-id", default=None)
     p_status.set_defaults(func=cmd_status)
+
+    p_restore = sub.add_parser("restore", help="restore every file in a manifest from the archive")
+    p_restore.add_argument("--manifest", required=True, help="path to a manifest file")
+    p_restore.add_argument("--session", default=None, help="name of a saved login session to restore with")
+    p_restore.add_argument("--out", required=True, help="directory to restore files into")
+    add_passphrase_arg(p_restore)
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_verify = sub.add_parser("verify", help="re-download a sample of chunks and check they still decrypt")
+    p_verify.add_argument("--manifest", required=True, help="path to a manifest file")
+    p_verify.add_argument("--session", default=None, help="name of a saved login session to verify with")
+    p_verify.add_argument("--sample", type=int, default=10, help="number of chunks to sample")
+    add_passphrase_arg(p_verify)
+    p_verify.set_defaults(func=cmd_verify)
 
     p_serve = sub.add_parser("serve", help="serve the control API and the web UI on one port")
     p_serve.add_argument("--db", default="tgvault.db")
