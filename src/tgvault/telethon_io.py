@@ -1,0 +1,136 @@
+"""
+telethon_io.py — the real Telethon-backed implementations of the two seams
+the rest of tgvault only ever talks to through a Protocol: `login.LoginClient`
+(the login wizard) and `store.Transport`/`archive.py`'s transport (send a
+file, download a file, iterate a chat's messages).
+
+Every other module is tested against a fake; this is the one place that
+actually imports telethon and touches the network, so importing it must
+never require a live connection — connecting happens lazily, on first use.
+"""
+from __future__ import annotations
+
+import os
+from io import BytesIO
+from typing import Any, AsyncIterator
+
+from telethon import TelegramClient
+from telethon.errors import SessionPasswordNeededError as TelethonSessionPasswordNeededError
+from telethon.sessions import StringSession
+
+from .login import SessionPasswordNeededError
+
+
+class ConfigError(Exception):
+    """Raised when TGVAULT_API_ID/TGVAULT_API_HASH are not set."""
+
+
+def _api_credentials() -> tuple[int, str]:
+    api_id = os.environ.get("TGVAULT_API_ID")
+    api_hash = os.environ.get("TGVAULT_API_HASH")
+    if not api_id or not api_hash:
+        raise ConfigError(
+            "TGVAULT_API_ID and TGVAULT_API_HASH must be set to use a real Telegram "
+            "account (get a pair at https://my.telegram.org)"
+        )
+    return int(api_id), api_hash
+
+
+class TelethonLoginClient:
+    """Wraps a fresh `TelegramClient` for the phone -> code -> password wizard.
+
+    `login.LoginManager` only ever drives this through the `LoginClient`
+    protocol and never reads or writes `session_path` itself — it starts
+    from a blank `StringSession` and hands the finished one back through
+    `session_string()` for the manager to persist to disk.
+    """
+
+    def __init__(self, session_path: str) -> None:
+        api_id, api_hash = _api_credentials()
+        self._client = TelegramClient(StringSession(), api_id, api_hash)
+
+    async def connect(self) -> None:
+        await self._client.connect()
+
+    async def send_code_request(self, phone: str) -> None:
+        await self._client.send_code_request(phone)
+
+    async def sign_in(self, phone: str | None = None, code: str | None = None,
+                       password: str | None = None) -> None:
+        try:
+            if password is not None:
+                await self._client.sign_in(password=password)
+            else:
+                await self._client.sign_in(phone, code)
+        except TelethonSessionPasswordNeededError as exc:
+            raise SessionPasswordNeededError() from exc
+
+    def session_string(self) -> str:
+        return self._client.session.save()
+
+    async def disconnect(self) -> None:
+        await self._client.disconnect()
+
+
+class TelethonTransport:
+    """Wraps an already-authorized `TelegramClient` for archive/scan/restore.
+
+    `send_file`/`download_media` act on the single `channel` this instance is
+    bound to (the vault's chunk-storage channel); `iter_messages` takes its
+    chat explicitly, since archiving/scanning reads from a *source* chat that
+    is generally not the storage channel. Every method connects the
+    underlying client first — `connect()` is a no-op once already connected —
+    so building a transport never needs its own event loop.
+    """
+
+    def __init__(self, client: TelegramClient, *, channel: int | str | None = None) -> None:
+        self._client = client
+        self._channel = channel
+
+    @classmethod
+    def from_session_string(cls, session_string: str, *, channel: int | str | None = None) -> "TelethonTransport":
+        api_id, api_hash = _api_credentials()
+        client = TelegramClient(StringSession(session_string), api_id, api_hash)
+        return cls(client, channel=channel)
+
+    @classmethod
+    def from_session_file(cls, session_path: str, *, channel: int | str | None = None) -> "TelethonTransport":
+        with open(session_path, "r") as f:
+            return cls.from_session_string(f.read(), channel=channel)
+
+    def _require_channel(self) -> int | str:
+        if self._channel is None:
+            raise ConfigError("this transport has no storage channel bound to it")
+        return self._channel
+
+    async def connect(self) -> None:
+        await self._client.connect()
+
+    async def disconnect(self) -> None:
+        await self._client.disconnect()
+
+    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+        await self.connect()
+        buf = BytesIO(data)
+        buf.name = filename
+        message = await self._client.send_file(
+            self._require_channel(), buf, caption=caption, force_document=True,
+        )
+        return message.id
+
+    async def download_media(self, message_id: int) -> bytes:
+        await self.connect()
+        message = await self._client.get_messages(self._require_channel(), ids=message_id)
+        data = await self._client.download_media(message, file=bytes)
+        return data
+
+    async def iter_messages(self, chat: int, min_id: int | None = None,
+                             max_id: int | None = None, **kwargs: Any) -> AsyncIterator:
+        await self.connect()
+        async for message in self._client.iter_messages(
+            chat,
+            min_id=(min_id - 1) if min_id is not None else 0,
+            max_id=max_id if max_id is not None else 0,
+            **kwargs,
+        ):
+            yield message

@@ -41,10 +41,26 @@ def _resolve_passphrase(args: argparse.Namespace) -> str:
 
 
 def build_transport(args: argparse.Namespace) -> Any:
-    """Build the real Telethon-backed transport. Overridden by tests."""
-    raise CliError(
-        "no transport available: this build has no Telethon session wiring yet"
-    )
+    """Build the real Telethon-backed transport from a saved login session.
+
+    Overridden by tests. Callers that need `send_file`/`download_media` bound
+    to a chat (the vault's storage channel) stash it on `args.channel` first;
+    commands (`scan`) that only ever call `iter_messages` leave it unset.
+    """
+    from . import login as login_mod
+    from . import telethon_io
+
+    session_name = getattr(args, "session", None)
+    if not session_name:
+        raise CliError(
+            "no transport available: pass --session <name> to use a saved login "
+            "session (create one with the login wizard served by `tgvault serve`)"
+        )
+    session_path = login_mod.SESSIONS_DIR / f"{session_name}.session"
+    if not session_path.exists():
+        raise CliError(f"no saved session named {session_name!r} at {session_path}")
+    channel = getattr(args, "channel", None)
+    return telethon_io.TelethonTransport.from_session_file(str(session_path), channel=channel)
 
 
 def _kdf_params(conn) -> tuple[bytes, int, int, int]:
@@ -122,6 +138,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
     passphrase = _resolve_passphrase(args)
     master_key = _master_key(conn, passphrase)
     target_channel = _target_channel(conn)
+    args.channel = target_channel
     transport = build_transport(args)
 
     job_id = args.job_id or archive_mod.create_job(
@@ -186,6 +203,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
     salt = manifest_mod.kdf_salt_bytes(manifest)
     kdf = manifest["kdf"]
     master_key = crypto.derive_master_key(passphrase, salt, kdf["t"], kdf["m"], kdf["p"])
+    args.channel = manifest["target_channel"]
     transport = build_transport(args)
     paths = asyncio.run(restore_mod.restore(manifest, transport, master_key, args.out))
     print(f"restored {len(paths)} file(s) to {args.out}")
@@ -198,6 +216,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     salt = manifest_mod.kdf_salt_bytes(manifest)
     kdf = manifest["kdf"]
     master_key = crypto.derive_master_key(passphrase, salt, kdf["t"], kdf["m"], kdf["p"])
+    args.channel = manifest["target_channel"]
     transport = build_transport(args)
     checked = asyncio.run(restore_mod.verify(manifest, transport, master_key, sample_size=args.sample))
     print(f"verified {checked} chunk(s)")
@@ -220,14 +239,32 @@ def _lan_ip() -> str:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     from . import api as api_mod
+    from . import login as login_mod
+    from . import telethon_io
 
     conn = store.connect(args.db)
     token = args.token or secrets.token_urlsafe(24)
+    master_key = None
+    if args.passphrase_env:
+        master_key = _master_key(conn, _resolve_passphrase(args))
+    target_channel = None
+    if store.meta_get(conn, "target_channel") is not None:
+        target_channel = _target_channel(conn)
+    transport_factory = (
+        (lambda: telethon_io.TelethonTransport.from_session_file(
+            str(login_mod.SESSIONS_DIR / f"{args.session}.session"), channel=target_channel,
+        ))
+        if args.session else None
+    )
     app = api_mod.create_app(
         conn=conn,
         token=token,
         static_dir=WEB_OUT_DIR if WEB_OUT_DIR.is_dir() else None,
         approve=args.approve,
+        transport_factory=transport_factory,
+        master_key=master_key,
+        login_client_factory=telethon_io.TelethonLoginClient,
+        sessions_dir=login_mod.SESSIONS_DIR,
     )
     print(f"http://{_lan_ip()}:{args.port}/?token={token}")
     api_mod.serve(app, host=args.host, port=args.port)
@@ -260,11 +297,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--expect-count", type=int, default=None)
     p_scan.add_argument("--min-id", type=int, default=None)
     p_scan.add_argument("--max-id", type=int, default=None)
+    p_scan.add_argument("--session", default=None, help="name of a saved login session to scan with")
     p_scan.set_defaults(func=cmd_scan)
 
     p_archive = sub.add_parser("archive", help="archive out=True documents from a source chat")
     p_archive.add_argument("--db", default="tgvault.db")
     p_archive.add_argument("--source-chat", type=int, required=True)
+    p_archive.add_argument("--session", default=None, help="name of a saved login session to archive with")
     p_archive.add_argument("--sender-id", type=int, default=None)
     p_archive.add_argument("--min-id", type=int, required=True)
     p_archive.add_argument("--max-id", type=int, required=True)
@@ -302,6 +341,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8200)
     p_serve.add_argument("--token", default=None, help="fixed token (random if omitted)")
     p_serve.add_argument("--approve", action="store_true", help="allow starting/resuming jobs")
+    p_serve.add_argument("--session", default=None,
+                          help="name of a saved login session to run archive jobs with")
+    add_passphrase_arg(p_serve)
     p_serve.set_defaults(func=cmd_serve)
 
     return parser
