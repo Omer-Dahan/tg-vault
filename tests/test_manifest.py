@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from tgvault import chunker, manifest, store
+from tgvault import chunker, limits, manifest, store
 
 MASTER_KEY = b"\x24" * 32
 KDF_SALT = b"\x01" * 16
@@ -83,6 +83,7 @@ async def test_manifest_written_at_50_file_intervals_is_byte_stable(conn, tmp_pa
     transport = FakeTransport()
     chunk_size = store.pinned_chunk_size(conn)
 
+    limits.Settings(window_enabled=False).save(conn)
     first_mirrored_bytes = None
     for i in range(50):
         path = _write(tmp_path, f"f{i}.bin", os.urandom(chunk_size))
@@ -95,6 +96,7 @@ async def test_manifest_written_at_50_file_intervals_is_byte_stable(conn, tmp_pa
             first_mirrored_bytes = transport.messages[mirrored_id]
 
     assert first_mirrored_bytes is not None
+    assert limits.usage_today(conn) == (len(first_mirrored_bytes), 1)
 
     # Rebuilding from the same (unchanged) DB state must serialize to the
     # exact same bytes: the mirror is byte-stable, not just equal-ish.

@@ -19,20 +19,9 @@ function AccountRow({ account }: { account: AccountInfo }) {
           {account.id}
         </span>
         <span className="text-xs text-[var(--text-muted)]">
-          {account.sent_today} / {account.daily_cap} היום
+          {account.sent_today} / {account.daily_cap} הודעות בכספת היום
         </span>
       </div>
-      <span
-        className={
-          "shrink-0 rounded-sm px-2 py-0.5 text-xs font-medium " +
-          (account.parked
-            ? "border border-[var(--warn)] text-[var(--warn)]"
-            : "border border-[var(--accent)] text-[var(--accent)]")
-        }
-        title={account.parked_reason ?? undefined}
-      >
-        {account.parked ? "מושבת" : "פעיל"}
-      </span>
     </li>
   );
 }

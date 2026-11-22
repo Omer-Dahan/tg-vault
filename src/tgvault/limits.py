@@ -13,12 +13,21 @@ import asyncio
 import fcntl
 import random
 import sqlite3
+from asyncio import Lock
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, time as dt_time, timedelta
 from typing import Any, Awaitable, Callable, TypeVar
 
-from .accounts import FloodWait, PeerFloodError
+class FloodWait(Exception):
+    def __init__(self, seconds: int) -> None:
+        self.seconds = seconds
+        super().__init__(f"FloodWait({seconds})")
+
+
+class PeerFloodError(Exception):
+    pass
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_daily (
@@ -37,7 +46,6 @@ _DEFAULTS: dict[str, Any] = {
     "window_start": "01:00",
     "window_end": "08:00",
     "flood_wait_max_s": 300,
-    "on_peer_flood": "stop",
 }
 
 
@@ -85,7 +93,6 @@ class Settings:
     window_start: str = "01:00"
     window_end: str = "08:00"
     flood_wait_max_s: int = 300
-    on_peer_flood: str = "stop"
 
     @classmethod
     def load(cls, conn: sqlite3.Connection) -> "Settings":
@@ -113,6 +120,13 @@ class FloodPolicy:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.wait_seconds = 0.0
+        self._pacing_lock = Lock()
+
+    async def pace(self) -> None:
+        async with self._pacing_lock:
+            delay = random.uniform(self.settings.delay_min_s, self.settings.delay_max_s)
+            if delay:
+                await asyncio.sleep(delay)
 
     async def call(self, operation: Callable[[], Awaitable[T]]) -> T:
         waited = 0.0
@@ -128,16 +142,14 @@ class FloodPolicy:
                         f"סך ההמתנה לבקשה יחרוג מהמגבלה של {ceiling} שניות. "
                         "הריצה נעצרה. אפשר לנסות להמשיך לאחר ההמתנה."
                     ) from exc
-                await asyncio.sleep(seconds)
+                async with self._pacing_lock:
+                    await asyncio.sleep(seconds)
                 waited += seconds
                 self.wait_seconds += seconds
             except PeerFloodError as exc:
-                if self.settings.on_peer_flood == "park":
-                    action = "יש להמתין ולבדוק את החשבון לפני שממשיכים ידנית."
-                else:
-                    action = "יש לבדוק את מצב החשבון לפני שמנסים להמשיך."
                 raise Blocked(
-                    f"טלגרם הגבילה את הפעילות מול יעד (PeerFlood). הריצה נעצרה. {action}"
+                    "טלגרם הגבילה את הפעילות מול יעד (PeerFlood). "
+                    "הריצה נעצרה. יש לבדוק את מצב החשבון לפני שמנסים להמשיך."
                 ) from exc
 
 
@@ -237,7 +249,3 @@ async def upload_lock(conn: sqlite3.Connection):
             except BlockingIOError:
                 await asyncio.sleep(0.1)
         yield
-
-
-async def pace(settings: Settings) -> None:
-    await asyncio.sleep(random.uniform(settings.delay_min_s, settings.delay_max_s))

@@ -3,7 +3,7 @@ api.py — local control API for tgvault: FastAPI app exposing vault/job/account
 state over HTTP, plus `/api/events` for live push via Server-Sent Events.
 
 This is a thin control surface over existing engine code (`archive.py`,
-`accounts.py`); no new archiving logic lives here. `JobManager` runs the same
+`limits.py`); no new archiving logic lives here. `JobManager` runs the same
 claim/process/complete loop as `archive.run_job`, but checks a pause event
 and a stop flag between ranges so the API can pause/resume/stop a job that
 `archive.run_job` itself cannot (it only runs to completion or crash).
@@ -20,8 +20,7 @@ import asyncio
 import base64
 import json
 import sqlite3
-import time
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
@@ -31,7 +30,6 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import accounts as accounts_mod
 from . import archive as archive_mod
 from . import crypto as crypto_mod
 from . import demo as demo_mod
@@ -190,7 +188,7 @@ class JobManager:
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             settings = limits_mod.Settings.load(self._conn)
-            publisher = ManifestPublisher(self._conn, transport, job.target_channel)
+            publisher = ManifestPublisher(self._conn, transport, job.target_channel, settings)
             while not self._stop_requested:
                 await self._pause_event.wait()
                 if self._stop_requested:
@@ -205,16 +203,19 @@ class JobManager:
                         master_key=self._master_key, sender_id=job.sender_id,
                         settings=settings, publisher=publisher,
                     )
-                except limits_mod.OutsideWindow as exc:
-                    status, reason = "waiting", str(exc)
-                    break
-                except limits_mod.QuotaExceeded as exc:
-                    status, reason = "quota", str(exc)
-                    break
+                except limits_mod.QuotaExceeded:
+                    # A smaller manifest may still fit after a file hits the byte cap.
+                    with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
+                        await publisher.publish(final=True)
+                    raise
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
                 job.done_ranges += 1
                 self._publish()
             await publisher.publish(final=True)
+        except limits_mod.OutsideWindow as exc:
+            status, reason = "waiting", str(exc)
+        except limits_mod.QuotaExceeded as exc:
+            status, reason = "quota", str(exc)
         except login_mod.SessionExpired as exc:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             status, reason = "session_expired", str(exc)
@@ -302,7 +303,6 @@ def create_app(
     *,
     conn: sqlite3.Connection,
     token: str,
-    accounts: list[accounts_mod.Account] | None = None,
     dialogs_provider: Callable[[], list[dict[str, Any]]] | None = None,
     dialogs_refresh: Callable[[], Any] | None = None,
     transport_factory: Callable[..., Any] | None = None,
@@ -349,7 +349,6 @@ def create_app(
     manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key)
     app.state.manager = manager
     app.state.master_key = master_key
-    app.state.accounts = accounts or []
     app.state.dialogs_provider = dialogs_provider
     app.state.dialogs_refresh = dialogs_refresh
     app.state.approve = approve
@@ -393,29 +392,19 @@ def create_app(
 
     @app.get("/api/accounts")
     async def get_accounts(_: None = Depends(check_token)) -> dict[str, Any]:
-        current_accounts = app.state.accounts
-        if session_provider is not None:
-            try:
-                session = session_provider()
-            except HTTPException:
-                current_accounts = []
-            else:
-                current_accounts = [accounts_mod.Account(
-                    id=session.stem, daily_cap=limits_mod.Settings.load(conn).messages_per_day,
-                )]
-        now = time.monotonic()
-        return {
-            "accounts": [
-                {
-                    "id": a.id,
-                    "daily_cap": a.daily_cap,
-                    "sent_today": a.sent_today,
-                    "parked": a.is_parked(now=now),
-                    "parked_reason": a.parked_reason,
-                }
-                for a in current_accounts
-            ]
-        }
+        if session_provider is None:
+            return {"accounts": []}
+        try:
+            session = session_provider()
+        except HTTPException:
+            return {"accounts": []}
+        settings = limits_mod.Settings.load(conn)
+        _, sent_today = limits_mod.usage_today(conn)
+        return {"accounts": [{
+            "id": session.stem,
+            "daily_cap": settings.messages_per_day,
+            "sent_today": sent_today,
+        }]}
 
     @app.get("/api/vault")
     async def get_vault(_: None = Depends(check_token)) -> dict[str, Any]:
@@ -551,7 +540,6 @@ def create_app(
             window_start=str(body["window_start"]),
             window_end=str(body["window_end"]),
             flood_wait_max_s=int(body["flood_wait_max_s"]),
-            on_peer_flood=str(body.get("on_peer_flood", current.on_peer_flood)),
         )
         updated.save(conn)
         return _settings_payload(updated)

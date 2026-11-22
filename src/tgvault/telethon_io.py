@@ -18,16 +18,18 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from telethon import TelegramClient as BaseTelegramClient
+from telethon import TelegramClient as BaseTelegramClient, functions, utils
 from telethon.errors import (
     AuthKeyDuplicatedError, AuthKeyInvalidError, AuthKeyUnregisteredError,
     FloodError, MultiError, PeerFloodError, SessionExpiredError, SessionRevokedError,
     UserDeactivatedBanError, UserDeactivatedError,
 )
 from telethon.errors import SessionPasswordNeededError as TelethonSessionPasswordNeededError
+from telethon.network import MTProtoSender
 from telethon.sessions import StringSession
+from telethon.tl.alltlobjects import LAYER
 
-from . import accounts as accounts_mod
+from . import limits
 from .limits import Blocked, FloodPolicy, Settings
 from .login import SessionExpired, SessionBusy, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
@@ -36,22 +38,52 @@ from .message_range import MAX_MESSAGE_ID
 _FLOOD_ERRORS = (FloodError, PeerFloodError)
 
 
+class _PacedSender:
+    """Preserve Telethon's single and batched sender return shapes."""
+
+    def __init__(self, send, policy: FloodPolicy) -> None:
+        self._send = send
+        self._policy = policy
+
+    def send(self, request, *, ordered=False):
+        async def submit():
+            await self._policy.pace()
+            return self._send(request, ordered=ordered)
+
+        if not utils.is_list_like(request):
+            async def result():
+                reply = await submit()
+                return await reply
+
+            return result()
+
+        submitted = asyncio.ensure_future(submit())
+
+        async def result_at(index):
+            replies = await submitted
+            return await replies[index]
+
+        return [asyncio.ensure_future(result_at(index)) for index in range(len(request))]
+
+
 class TelegramClient(BaseTelegramClient):
     def __init__(self, session: StringSession, api_id: int, api_hash: str, *,
                  settings: Settings | None = None) -> None:
         super().__init__(session, api_id, api_hash, flood_sleep_threshold=0)
         self.flood_policy = FloodPolicy(settings if settings is not None else Settings())
+        # Telethon sends layer negotiation directly on the primary sender.
+        self._sender.send = _PacedSender(self._sender.send, self.flood_policy).send
 
     async def _with_flood_policy(self, operation):
         async def request():
             try:
                 return await operation()
             except PeerFloodError as exc:
-                raise accounts_mod.PeerFloodError() from exc
+                raise limits.PeerFloodError() from exc
             except FloodError as exc:
                 seconds = getattr(exc, "seconds", None)
                 if seconds is not None:
-                    raise accounts_mod.FloodWait(seconds) from exc
+                    raise limits.FloodWait(seconds) from exc
                 raise Blocked("טלגרם הגבילה את הפעילות וסירבה לבקשה. יש לבדוק את מצב החשבון.") from exc
             except MultiError as exc:
                 # Some requests in a batch may already have succeeded.
@@ -64,6 +96,8 @@ class TelegramClient(BaseTelegramClient):
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
         # Retry the same RPC, preserving upload IDs, pagination and download offsets.
         call = super()._call
+        if sender is not self._sender:
+            sender = _PacedSender(sender.send, self.flood_policy)
         return await self._with_flood_policy(
             lambda: call(sender, request, ordered=ordered, flood_sleep_threshold=0)
         )
@@ -83,9 +117,24 @@ class TelegramClient(BaseTelegramClient):
         return await self._with_flood_policy(negotiate)
 
     async def _create_exported_sender(self, dc_id):
-        # Authorization import for cross-DC downloads also bypasses _call.
-        create = super()._create_exported_sender
-        return await self._with_flood_policy(lambda: create(dc_id))
+        # Telethon sends ImportAuthorization directly on a newly connected DC.
+        # Keep a failed import from leaking the new sender before a retry.
+        dc = await self._get_dc(dc_id)
+        sender = MTProtoSender(None, loggers=self._log)
+        await sender.connect(self._connection(
+            dc.ip_address, dc.port, dc.id, loggers=self._log,
+            proxy=self._proxy, local_addr=self._local_addr,
+        ))
+        try:
+            auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
+            self._init_request.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
+            request = functions.InvokeWithLayerRequest(LAYER, self._init_request)
+            paced = _PacedSender(sender.send, self.flood_policy)
+            await self._with_flood_policy(lambda: paced.send(request))
+        except BaseException:
+            await sender.disconnect()
+            raise
+        return sender
 
 
 class ConfigError(Exception):
@@ -346,6 +395,7 @@ class TelethonTransport:
                 max_id=(max_id + 1) if max_id is not None and max_id != MAX_MESSAGE_ID else 0,
                 **kwargs,
             )
+            call_kwargs.setdefault("wait_time", 0)
             peer = await self._resolve_peer(chat)
             async for message in self._client.iter_messages(peer, **call_kwargs):
                 file = getattr(message, "file", None)

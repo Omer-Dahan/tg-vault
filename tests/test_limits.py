@@ -5,7 +5,6 @@ from datetime import datetime
 
 import pytest
 
-from tgvault import accounts as accounts_mod
 from tgvault import archive, chunker, limits, store
 from tgvault.api import JobManager
 
@@ -32,22 +31,14 @@ class FakeMessage:
 
 
 class FakeTransport:
-    """In-memory transport: no network, ever. `flood_at` makes `send_file`
-    raise a typed flood error on its Nth call (1-indexed), once."""
-
-    def __init__(self, messages, *, flood_at=None, flood_error=None):
+    def __init__(self, messages):
         self._messages = {m.id: m for m in messages}
         self._next_upload_id = 1000
         self.send_count = 0
-        self.flood_at = flood_at
-        self.flood_error = flood_error
         self.sent_payloads: list[bytes] = []
 
     async def send_file(self, data: bytes, filename: str, caption: str) -> int:
         self.send_count += 1
-        if self.flood_at is not None and self.send_count == self.flood_at:
-            self.flood_at = None  # only once
-            raise self.flood_error
         self._next_upload_id += 1
         self.sent_payloads.append(data)
         return self._next_upload_id
@@ -75,7 +66,7 @@ def test_settings_defaults_on_fresh_db(conn):
     assert settings == limits.Settings(
         delay_min_s=3.0, delay_max_s=8.0, bytes_per_day=20 * 1024 ** 3,
         messages_per_day=2000, window_enabled=True, window_start="01:00",
-        window_end="08:00", flood_wait_max_s=300, on_peer_flood="stop",
+        window_end="08:00", flood_wait_max_s=300,
     )
 
 
@@ -83,7 +74,7 @@ def test_settings_save_then_load_roundtrips(conn):
     settings = limits.Settings(
         delay_min_s=1.0, delay_max_s=2.0, bytes_per_day=123, messages_per_day=7,
         window_enabled=False, window_start="02:00", window_end="05:30",
-        flood_wait_max_s=60, on_peer_flood="park",
+        flood_wait_max_s=60,
     )
     settings.save(conn)
     loaded = limits.Settings.load(conn)
@@ -120,35 +111,6 @@ def test_in_window_handles_wrap_and_non_wrap():
 
     disabled = limits.Settings(window_enabled=False)
     assert limits.in_window(disabled, now=datetime(2024, 1, 1, 23, 0)) is True
-
-
-@pytest.mark.asyncio
-async def test_pacing_sleeps_within_bounds_before_each_chunk(conn, monkeypatch):
-    chunk_size = store.pinned_chunk_size(conn)
-    messages = [FakeMessage(1, data=os.urandom(chunk_size * 2))]
-    transport = FakeTransport(messages)
-    settings = limits.Settings(delay_min_s=3.0, delay_max_s=8.0, window_enabled=False)
-
-    slept: list[float] = []
-
-    async def fake_sleep(seconds):
-        assert transport.send_count == len(slept)
-        slept.append(seconds)
-
-    _patch_sleep(monkeypatch, fake_sleep)
-
-    job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
-    result = await archive.run_job(
-        conn, transport, job_id=job_id, source_chat=SOURCE_CHAT,
-        target_channel=TARGET_CHANNEL, master_key=MASTER_KEY,
-        min_id=1, max_id=2, settings=settings,
-    )
-
-    assert result["status"] == "done"
-    assert len(slept) == transport.send_count == 2
-    assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
-    for seconds in slept:
-        assert 3.0 <= seconds <= 8.0
 
 
 @pytest.mark.asyncio
@@ -202,81 +164,6 @@ async def test_outside_window_stops_job_without_real_sleep(conn, monkeypatch):
     assert result["status"] == "waiting"
     assert "2024-01-01 01:00" in result["reason"]
     assert conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"] == 0
-
-
-@pytest.mark.asyncio
-async def test_flood_wait_under_max_is_slept_and_retried(conn, monkeypatch):
-    chunk_size = store.pinned_chunk_size(conn)
-    messages = [FakeMessage(1, data=os.urandom(chunk_size + 1))]
-    transport = FakeTransport(
-        messages, flood_at=2, flood_error=accounts_mod.FloodWait(2),
-    )
-    settings = limits.Settings(window_enabled=False, flood_wait_max_s=300)
-
-    slept: list[float] = []
-
-    async def fake_sleep(seconds):
-        slept.append(seconds)
-
-    _patch_sleep(monkeypatch, fake_sleep)
-
-    job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
-    result = await archive.run_job(
-        conn, transport, job_id=job_id, source_chat=SOURCE_CHAT,
-        target_channel=TARGET_CHANNEL, master_key=MASTER_KEY,
-        min_id=1, max_id=1, settings=settings,
-    )
-
-    assert result["status"] == "done"
-    assert conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"] == 1
-    # Each send attempt is paced around the flood wait.
-    assert len(slept) == 4
-    assert transport.send_count == 3
-    assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
-    flood_sleep = slept[2]
-    assert flood_sleep == 2.0
-
-
-@pytest.mark.asyncio
-async def test_flood_wait_over_max_blocks_job(conn, monkeypatch):
-    chunk_size = store.pinned_chunk_size(conn)
-    messages = [FakeMessage(1, data=os.urandom(chunk_size))]
-    transport = FakeTransport(
-        messages, flood_at=1, flood_error=accounts_mod.FloodWait(1000),
-    )
-    settings = limits.Settings(window_enabled=False, flood_wait_max_s=300)
-    _patch_sleep(monkeypatch, lambda *_: _noop())
-
-    job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
-    result = await archive.run_job(
-        conn, transport, job_id=job_id, source_chat=SOURCE_CHAT,
-        target_channel=TARGET_CHANNEL, master_key=MASTER_KEY,
-        min_id=1, max_id=1, settings=settings,
-    )
-
-    assert result["status"] == "blocked"
-    assert conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"] == 0
-
-
-@pytest.mark.asyncio
-async def test_peer_flood_blocks_job(conn, monkeypatch):
-    chunk_size = store.pinned_chunk_size(conn)
-    messages = [FakeMessage(1, data=os.urandom(chunk_size))]
-    transport = FakeTransport(
-        messages, flood_at=1, flood_error=accounts_mod.PeerFloodError("peer flood"),
-    )
-    settings = limits.Settings(window_enabled=False)
-    _patch_sleep(monkeypatch, lambda *_: _noop())
-
-    job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
-    result = await archive.run_job(
-        conn, transport, job_id=job_id, source_chat=SOURCE_CHAT,
-        target_channel=TARGET_CHANNEL, master_key=MASTER_KEY,
-        min_id=1, max_id=1, settings=settings,
-    )
-
-    assert result["status"] == "blocked"
-    assert "טלגרם הגבילה" in result["reason"]
 
 
 async def _noop():

@@ -21,6 +21,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable
 
@@ -242,7 +243,7 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
 
     try:
         _set_job_status(conn, job_id, "running")
-        publisher = ManifestPublisher(conn, transport, target_channel)
+        publisher = ManifestPublisher(conn, transport, target_channel, settings)
         while True:
             range_row = claim_range(conn, job_id, worker_id)
             if range_row is None:
@@ -253,17 +254,20 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
                     source_chat=source_chat, target_channel=target_channel,
                     master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
                 )
-            except limits_mod.OutsideWindow as exc:
-                await publisher.publish(final=True)
-                return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
-            except limits_mod.QuotaExceeded as exc:
-                await publisher.publish(final=True)
-                return {"job_id": job_id, "status": "quota", "reason": str(exc)}
+            except limits_mod.QuotaExceeded:
+                # A smaller manifest may still fit after a file hits the byte cap.
+                with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
+                    await publisher.publish(final=True)
+                raise
             complete_range(conn, job_id, range_row["start_id"])
 
         await publisher.publish(final=True)
         _set_job_status(conn, job_id, "done")
         return {"job_id": job_id, "status": "done", "reason": None}
+    except limits_mod.OutsideWindow as exc:
+        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
+    except limits_mod.QuotaExceeded as exc:
+        return {"job_id": job_id, "status": "quota", "reason": str(exc)}
     except limits_mod.Blocked as exc:
         _set_job_status(conn, job_id, "blocked")
         return {"job_id": job_id, "status": "blocked", "reason": str(exc)}

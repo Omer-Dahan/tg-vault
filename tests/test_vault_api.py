@@ -20,7 +20,6 @@ def make_app(conn):
     return create_app(
         conn=conn,
         token=TOKEN,
-        accounts=[],
         dialogs_provider=lambda: [],
         transport_factory=None,
         master_key=None,

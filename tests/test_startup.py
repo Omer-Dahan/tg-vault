@@ -157,7 +157,13 @@ async def test_wizard_login_enables_archive_flow_without_restart(served_vault):
 
         await assert_archive_flow(client, "alice")
         assert (await client.get("/api/init/status")).json()["has_session"] is True
-        assert [a["id"] for a in (await client.get("/api/accounts")).json()["accounts"]] == ["alice"]
+        usage = (await client.get("/api/usage")).json()
+        assert usage["usage_today"]["messages"] == 4  # Three chunks and one manifest.
+        assert (await client.get("/api/accounts")).json()["accounts"] == [{
+            "id": "alice",
+            "sent_today": usage["usage_today"]["messages"],
+            "daily_cap": usage["limits"]["messages_per_day"],
+        }]
     assert used_sessions == ["alice"] * 4
 
 

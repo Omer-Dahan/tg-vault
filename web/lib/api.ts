@@ -35,8 +35,6 @@ export interface AccountInfo {
   id: string;
   daily_cap: number;
   sent_today: number;
-  parked: boolean;
-  parked_reason: string | null;
 }
 
 export interface AccountsResponse {
@@ -305,7 +303,6 @@ export interface SettingsResponse {
   window_start: string;
   window_end: string;
   flood_wait_max_s: number;
-  on_peer_flood: string;
   usage_today: UsageInfo;
   job: { status: JobStatus | null };
 }

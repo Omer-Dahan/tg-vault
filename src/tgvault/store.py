@@ -78,16 +78,6 @@ CREATE TABLE IF NOT EXISTS job_ranges (
     PRIMARY KEY (job_id, start_id)
 );
 
-CREATE TABLE IF NOT EXISTS accounts (
-    session_name    TEXT NOT NULL,
-    day             INTEGER NOT NULL,
-    bytes_uploaded  INTEGER NOT NULL DEFAULT 0,
-    messages_sent   INTEGER NOT NULL DEFAULT 0,
-    status          TEXT NOT NULL DEFAULT 'active',
-    parked_until    INTEGER,
-    PRIMARY KEY (session_name, day)
-);
-
 CREATE TABLE IF NOT EXISTS archive_ops (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     kind        TEXT NOT NULL,
@@ -227,7 +217,6 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
                 missing[chunk_hash] = crypto.encrypted_size(len(plain_chunk))
         limits.check_quota(conn, settings, nbytes=sum(missing.values()), messages=len(missing))
 
-    flood_policy = limits.FloodPolicy(settings or limits.Settings())
     resolved: list[tuple[str, int, int]] = []  # (chunk_hash, message_id, size)
     for plain_chunk in chunker.iter_chunks(path, chunk_size):
         chunk_hash = hashlib.sha256(plain_chunk).hexdigest()
@@ -239,14 +228,10 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
             message_id = int(row["message_id"])
         else:
             payload = crypto.encrypt_chunk(plain_chunk, master_key)
-            async def send_chunk():
-                if settings is not None:
-                    await limits.pace(settings)
-                    limits.check_window(conn, settings)
-                    limits.check_quota(conn, settings, nbytes=len(payload), messages=1)
-                return await transport.send_file(payload, f"{chunk_hash}.bin", chunk_hash)
-
-            message_id = await flood_policy.call(send_chunk)
+            if settings is not None:
+                limits.check_window(conn, settings)
+                limits.check_quota(conn, settings, nbytes=len(payload), messages=1)
+            message_id = await transport.send_file(payload, f"{chunk_hash}.bin", chunk_hash)
             with conn:
                 conn.execute(
                     "INSERT INTO chunk_store (chunk_hash, channel_id, message_id, size, refcount) "

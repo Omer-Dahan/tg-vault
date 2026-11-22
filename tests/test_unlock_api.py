@@ -89,7 +89,6 @@ def make_app(conn, *, transport_holder=None):
     return create_app(
         conn=conn,
         token=TOKEN,
-        accounts=[],
         dialogs_provider=lambda: [],
         transport_factory=transport_factory,
         master_key=None,

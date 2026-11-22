@@ -46,7 +46,9 @@ def sleep(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_telethon_retries_two_waits_on_the_same_rpc(sleep):
-    client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
+    client = telethon_io.TelegramClient(
+        StringSession(), 12345, "deadbeef", settings=limits.Settings(delay_min_s=0, delay_max_s=0),
+    )
     request = functions.help.GetConfigRequest()
     reply = object()
     sender = Sender([wait(2), wait(3), reply])
@@ -66,12 +68,12 @@ async def test_telethon_retries_two_waits_on_the_same_rpc(sleep):
 ])
 async def test_listing_blocks_job_and_retains_its_checkpoint(tmp_path, sleep, outcomes, expected_wait):
     with store.connect(tmp_path / "vault.db") as conn:
-        settings = limits.Settings(window_enabled=False)
+        settings = limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0)
         settings.save(conn)
         sender = Sender([*outcomes, []])
 
         def factory(*, chat):
-            client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
+            client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef", settings=settings)
             client.flood_sleep_threshold = 0
             client.connect = AsyncMock()
             client.get_input_entity = AsyncMock(side_effect=lambda chat: chat)
@@ -129,7 +131,9 @@ async def test_cli_archive_blocks_when_final_manifest_is_flooded(tmp_path, monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["send_file", "download_media"])
 async def test_file_transfer_retries_only_the_failed_rpc(method, sleep):
-    client = telethon_io.TelegramClient(StringSession(), 12345, "deadbeef")
+    client = telethon_io.TelegramClient(
+        StringSession(), 12345, "deadbeef", settings=limits.Settings(delay_min_s=0, delay_max_s=0),
+    )
     client.flood_sleep_threshold = 0
     client.connect = AsyncMock()
     client.get_input_entity = AsyncMock(side_effect=lambda chat: chat)
@@ -152,3 +156,47 @@ async def test_file_transfer_retries_only_the_failed_rpc(method, sleep):
     assert sender.requests == [first, second, second]
     assert transport.flood_wait_seconds == 2
     sleep.assert_awaited_once_with(2)
+
+
+async def test_dispatch_paces_direct_primary_send_and_rpc_retry(sleep, monkeypatch):
+    sender = Sender([object(), wait(2), object()])
+
+    def send(_sender, request, *, ordered=False):
+        return sender.send(request, ordered=ordered)
+
+    monkeypatch.setattr(telethon_io.MTProtoSender, "send", send)
+    client = telethon_io.TelegramClient(
+        StringSession(), 12345, "deadbeef", settings=limits.Settings(delay_min_s=4, delay_max_s=4),
+    )
+    request = functions.help.GetConfigRequest()
+
+    await client._sender.send(request)  # Layer negotiation bypasses _call.
+    await client._call(client._sender, request)
+
+    assert sender.requests == [request, request, request]
+    assert [call.args for call in sleep.await_args_list] == [(4,), (4,), (2,), (4,)]
+    assert client.flood_policy.wait_seconds == 2
+
+
+async def test_exported_sender_paces_authorization_import(sleep, monkeypatch):
+    auth = SimpleNamespace(id=1, bytes=b"auth")
+    primary = Sender([auth])
+    exported = Sender([None, b"file"])
+    exported.connect = AsyncMock()
+
+    def send(_sender, request, *, ordered=False):
+        return primary.send(request, ordered=ordered)
+
+    monkeypatch.setattr(telethon_io.MTProtoSender, "send", send)
+    client = telethon_io.TelegramClient(
+        StringSession(), 12345, "deadbeef", settings=limits.Settings(delay_min_s=4, delay_max_s=4),
+    )
+    monkeypatch.setattr(telethon_io, "MTProtoSender", lambda *args, **kwargs: exported)
+    client._get_dc = AsyncMock(return_value=SimpleNamespace(ip_address="127.0.0.1", port=443, id=2))
+
+    sender = await client._create_exported_sender(2)
+    assert await client._call(sender, functions.help.GetConfigRequest()) == b"file"
+
+    assert isinstance(primary.requests[0], functions.auth.ExportAuthorizationRequest)
+    assert isinstance(exported.requests[0].query.query, functions.auth.ImportAuthorizationRequest)
+    assert [call.args for call in sleep.await_args_list] == [(4,), (4,), (4,)]

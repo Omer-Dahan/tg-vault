@@ -75,7 +75,7 @@ def passphrase_env(monkeypatch):
     return MASTER_KEY_ENV
 
 
-@pytest.mark.parametrize("message_cap", [1, 2])
+@pytest.mark.parametrize("message_cap", [1, 2, 3])
 def test_init_then_archive_through_cli_fake_transport(
     db_path, passphrase_env, monkeypatch, capsys, message_cap,
 ):
@@ -108,20 +108,20 @@ def test_init_then_archive_through_cli_fake_transport(
     ])
     assert rc == 0
 
+    files = conn.execute("SELECT source_msg_id FROM files ORDER BY source_msg_id").fetchall()
+    assert [f["source_msg_id"] for f in files] == ([1] if message_cap == 1 else [1, 3])
+    if message_cap < 3:
+        assert transport.index_uploads == []
+        assert "מכסת ההודעות" in capsys.readouterr().out
+        assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), message_cap)
+        return
+
     [(channel, snapshot)] = transport.index_uploads
     assert channel == INDEX_CHANNEL
     mirrored = manifest.parse_manifest(snapshot)
     assert mirrored["kdf"]["check"] == store.meta_get(conn, "kdf_check")
-    assert len(mirrored["files"]) == message_cap
-
-    files = conn.execute("SELECT source_msg_id FROM files ORDER BY source_msg_id").fetchall()
-    if message_cap == 1:
-        assert [f["source_msg_id"] for f in files] == [1]
-        assert "מכסת ההודעות" in capsys.readouterr().out
-        assert len(transport.sent_payloads) == limits.usage_today(conn)[1] == 1
-        return
-    assert [f["source_msg_id"] for f in files] == [1, 3]
-    assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
+    assert len(mirrored["files"]) == 2
+    assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)) + len(snapshot), 3)
     assert 2 not in transport.downloaded_ids
 
     capsys.readouterr()

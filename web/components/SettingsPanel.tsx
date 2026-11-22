@@ -21,7 +21,6 @@ function toForm(settings: SettingsResponse) {
     window_start: settings.window_start,
     window_end: settings.window_end,
     flood_wait_max_s: String(settings.flood_wait_max_s),
-    on_peer_flood: settings.on_peer_flood,
   };
 }
 
@@ -91,7 +90,6 @@ export default function SettingsPanel({ config }: { config: ApiConfig }) {
         window_start: form.window_start,
         window_end: form.window_end,
         flood_wait_max_s: Number(form.flood_wait_max_s),
-        on_peer_flood: form.on_peer_flood,
       });
       setSettings(result);
       setForm(toForm(result));

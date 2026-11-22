@@ -21,7 +21,6 @@ def make_app(conn):
     return create_app(
         conn=conn,
         token=TOKEN,
-        accounts=[],
         dialogs_provider=lambda: [],
         transport_factory=None,
         master_key=None,
@@ -47,7 +46,6 @@ DEFAULT_BODY = {
     "window_start": "01:00",
     "window_end": "08:00",
     "flood_wait_max_s": 300,
-    "on_peer_flood": "stop",
 }
 
 

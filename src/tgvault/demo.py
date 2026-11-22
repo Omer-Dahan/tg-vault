@@ -77,7 +77,7 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
     if download_storage is None and verify_transport_factory is not None:
         verify_transport = verify_transport_factory()
 
-    publisher = ManifestPublisher(conn, transport, target_channel)
+    publisher = ManifestPublisher(conn, transport, target_channel, settings)
     results: list[dict[str, Any]] = []
     async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
         if not archive_mod._is_wanted(message, sender_id):

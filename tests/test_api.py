@@ -65,7 +65,6 @@ def make_app(conn, *, approve=False, transport=None):
     return create_app(
         conn=conn,
         token=TOKEN,
-        accounts=[],
         dialogs_provider=lambda: [{"id": 1, "title": "Saved Messages"}],
         transport_factory=(lambda chat=None: transport) if transport is not None else None,
         master_key=MASTER_KEY,
@@ -273,7 +272,7 @@ async def test_invalid_scan_range_is_rejected_before_planning_or_telegram(
     demo._mark_demo_passed(conn, SOURCE_CHAT)
     limits.Settings(window_enabled=False).save(conn)
     app = create_app(
-        conn=conn, token=TOKEN, accounts=[], approve=True, master_key=MASTER_KEY,
+        conn=conn, token=TOKEN, approve=True, master_key=MASTER_KEY,
         transport_factory=unexpected_call,
     )
     async with client_factory(app) as client:

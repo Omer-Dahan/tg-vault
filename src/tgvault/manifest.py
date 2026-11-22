@@ -162,15 +162,15 @@ MANIFEST_FILENAME = "manifest.json"
 MANIFEST_CAPTION = "tgvault-manifest"
 
 
-async def mirror_manifest(transport, index_channel: int, manifest: dict) -> int:
-    """Upload the manifest as a document to the index channel's chat.
-
-    Returns the message_id so a caller can record it (e.g. for `status`).
-    """
-    payload = serialize_manifest(manifest)
-    return await transport.send_file(
+async def _send_manifest(conn, transport, index_channel: int, payload: bytes,
+                         settings: limits.Settings) -> int:
+    limits.check_window(conn, settings)
+    limits.check_quota(conn, settings, nbytes=len(payload), messages=1)
+    message_id = await transport.send_file(
         payload, MANIFEST_FILENAME, MANIFEST_CAPTION, channel=index_channel,
     )
+    limits.charge(conn, nbytes=len(payload))
+    return message_id
 
 
 async def mirror_manifest_if_due(conn: sqlite3.Connection, transport, index_channel: int,
@@ -181,15 +181,20 @@ async def mirror_manifest_if_due(conn: sqlite3.Connection, transport, index_chan
     file_count = conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"]
     if not due_for_mirror(file_count):
         return None
-    return await mirror_manifest(transport, index_channel, manifest)
+    async with limits.upload_lock(conn):
+        return await _send_manifest(
+            conn, transport, index_channel, serialize_manifest(manifest), limits.Settings.load(conn),
+        )
 
 
 class ManifestPublisher:
     """Publish cumulative snapshots of committed files during an archive run."""
 
-    def __init__(self, conn: sqlite3.Connection, transport, target_channel: int) -> None:
+    def __init__(self, conn: sqlite3.Connection, transport, target_channel: int,
+                 settings: limits.Settings) -> None:
         self.conn = conn
         self.transport = transport
+        self.settings = settings
         self.target_channel = target_channel
         self.index_channel = store.meta_get(conn, "index_channel")
         self.last_count = None
@@ -224,9 +229,8 @@ class ManifestPublisher:
             digest = hashlib.sha256(payload).hexdigest()
             mirror_key = f"manifest_digest:{self.index_channel}"
             if store.meta_get(self.conn, mirror_key) != digest:
-                # Publish even when chunk uploads have hit their quota.
-                await self.transport.send_file(
-                    payload, MANIFEST_FILENAME, MANIFEST_CAPTION, channel=int(self.index_channel),
+                await _send_manifest(
+                    self.conn, self.transport, int(self.index_channel), payload, self.settings,
                 )
                 store.meta_set(self.conn, mirror_key, digest)
             self.last_count = count
