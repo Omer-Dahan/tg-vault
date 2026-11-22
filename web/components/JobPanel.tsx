@@ -4,6 +4,7 @@ import { useState } from "react";
 import {
   type ApiConfig,
   type JobRecord,
+  type JobStatus,
   pauseJob,
   resumeJob,
   startJob,
@@ -25,7 +26,17 @@ function statusLabel(status: JobRecord["status"]): string {
       return "הסתיים";
     case "error":
       return "שגיאה";
+    case "waiting":
+      return "מחוץ לחלון הפעולה";
+    case "quota":
+      return "חריגה ממכסה";
+    case "blocked":
+      return "חסום";
   }
+}
+
+function isBlockedStatus(status: JobStatus): boolean {
+  return status === "quota" || status === "waiting" || status === "blocked";
 }
 
 export default function JobPanel({
@@ -49,7 +60,8 @@ export default function JobPanel({
   const [error, setError] = useState<string | null>(null);
   const [demoPassedChat, setDemoPassedChat] = useState<string | null>(null);
 
-  const hasActiveJob = job !== null && (job.status === "running" || job.status === "paused");
+  const hasActiveJob =
+    job !== null && (job.status === "running" || job.status === "paused" || isBlockedStatus(job.status));
   const demoPassed = sourceChat !== "" && demoPassedChat === sourceChat;
 
   async function run(action: () => Promise<{ job: JobRecord | null }>) {
@@ -164,7 +176,23 @@ export default function JobPanel({
         </div>
       )}
 
-      {job?.error && (
+      {job && isBlockedStatus(job.status) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--danger)] bg-[var(--danger)]/10 p-3">
+          <p className="text-sm text-[var(--danger)]">
+            {job.error ?? "הארכיון הושהה"}
+          </p>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => run(() => resumeJob(config))}
+            className="min-h-11 rounded-md border border-[var(--danger)] px-4 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {job.status === "blocked" ? "נסה שוב" : "המשך מחר"}
+          </button>
+        </div>
+      )}
+
+      {job?.error && !isBlockedStatus(job.status) && (
         <p className="text-sm text-[var(--danger)]">{job.error}</p>
       )}
 

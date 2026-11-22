@@ -4,7 +4,10 @@ export type JobStatus =
   | "stopping"
   | "stopped"
   | "done"
-  | "error";
+  | "error"
+  | "waiting"
+  | "quota"
+  | "blocked";
 
 export interface JobRecord {
   id: string;
@@ -268,6 +271,51 @@ export function unlockVault(
     method: "POST",
     body: JSON.stringify(body),
   });
+}
+
+export interface UsageInfo {
+  bytes: number;
+  messages: number;
+}
+
+export interface SettingsResponse {
+  delay_min_s: number;
+  delay_max_s: number;
+  bytes_per_day: number;
+  messages_per_day: number;
+  window_enabled: boolean;
+  window_start: string;
+  window_end: string;
+  flood_wait_max_s: number;
+  on_peer_flood: string;
+  usage_today: UsageInfo;
+  job: { status: JobStatus | null };
+}
+
+export type SettingsRequest = Omit<SettingsResponse, "usage_today" | "job">;
+
+export interface UsageResponse {
+  usage_today: UsageInfo;
+  limits: { bytes_per_day: number; messages_per_day: number };
+  job: { status: JobStatus | null };
+}
+
+export function getSettings(config: ApiConfig): Promise<SettingsResponse> {
+  return request<SettingsResponse>(config, "/api/settings");
+}
+
+export function putSettings(
+  config: ApiConfig,
+  body: SettingsRequest,
+): Promise<SettingsResponse> {
+  return request<SettingsResponse>(config, "/api/settings", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+export function getUsage(config: ApiConfig): Promise<UsageResponse> {
+  return request<UsageResponse>(config, "/api/usage");
 }
 
 export function eventsUrl(config: ApiConfig): string {

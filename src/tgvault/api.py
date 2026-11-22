@@ -24,7 +24,7 @@ import json
 import os
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
 from pathlib import Path
@@ -53,7 +53,7 @@ class JobRecord:
     min_id: int
     max_id: int
     sender_id: int | None = None
-    status: str = "running"  # running | paused | stopping | stopped | done | error
+    status: str = "running"  # running | paused | stopping | stopped | done | error | waiting | quota | blocked
     done_ranges: int = 0
     total_ranges: int = 0
     error: str | None = None
@@ -150,6 +150,7 @@ class JobManager:
         assert job is not None
         archive_mod._requeue_stale_claims(self._conn, job.id)
         transport = self._transport_factory(chat=job.source_chat)
+        settings = limits_mod.Settings.load(self._conn)
         try:
             while True:
                 if self._stop_requested:
@@ -166,6 +167,7 @@ class JobManager:
                     self._conn, transport, job.id, range_row,
                     source_chat=job.source_chat, target_channel=job.target_channel,
                     master_key=self._master_key, sender_id=job.sender_id,
+                    settings=settings,
                 )
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
                 job.done_ranges += 1
@@ -173,6 +175,15 @@ class JobManager:
             job.status = "done"
             self._conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job.id,))
             self._conn.commit()
+        except limits_mod.OutsideWindow as exc:
+            job.status = "waiting"
+            job.error = str(exc)
+        except limits_mod.QuotaExceeded as exc:
+            job.status = "quota"
+            job.error = str(exc)
+        except limits_mod.Blocked as exc:
+            job.status = "blocked"
+            job.error = str(exc)
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             job.status = "error"
             job.error = str(exc)
@@ -195,15 +206,27 @@ class JobManager:
 
     def resume(self) -> dict[str, Any]:
         job = self._require_job()
-        if job.status != "paused":
-            raise HTTPException(409, f"cannot resume a job in status {job.status!r}")
-        job.status = "running"
-        self._pause_event.set()
-        self._publish()
-        return self.snapshot()
+        if job.status == "paused":
+            job.status = "running"
+            self._pause_event.set()
+            self._publish()
+            return self.snapshot()
+        if job.status in ("waiting", "quota", "blocked"):
+            job.status = "running"
+            job.error = None
+            self._stop_requested = False
+            self._pause_event.set()
+            self._task = asyncio.ensure_future(self._run())
+            self._publish()
+            return self.snapshot()
+        raise HTTPException(409, f"cannot resume a job in status {job.status!r}")
 
     def stop(self) -> dict[str, Any]:
         job = self._require_job()
+        if job.status in ("waiting", "quota", "blocked"):
+            job.status = "stopped"
+            self._publish()
+            return self.snapshot()
         if job.status not in ("running", "paused"):
             raise HTTPException(409, f"cannot stop a job in status {job.status!r}")
         self._stop_requested = True
@@ -357,6 +380,82 @@ def create_app(
         manager.set_master_key(key)
         app.state.master_key = key
         return {"ok": True}
+
+    def _settings_payload(settings: limits_mod.Settings) -> dict[str, Any]:
+        used_bytes, used_messages = limits_mod.usage_today(conn)
+        job = manager.snapshot()["job"]
+        return {
+            **asdict(settings),
+            "usage_today": {"bytes": used_bytes, "messages": used_messages},
+            "job": {"status": job["status"] if job else None},
+        }
+
+    def _validate_settings(body: dict[str, Any]) -> str | None:
+        try:
+            delay_min = float(body["delay_min_s"])
+            delay_max = float(body["delay_max_s"])
+            bytes_per_day = int(body["bytes_per_day"])
+            messages_per_day = int(body["messages_per_day"])
+            window_start = str(body["window_start"])
+            window_end = str(body["window_end"])
+            flood_wait_max_s = int(body["flood_wait_max_s"])
+        except (KeyError, TypeError, ValueError):
+            return "ערכי ההגדרות חסרים או אינם תקינים"
+        if not (0.5 <= delay_min <= 120):
+            return "ההשהיה המזערית חייבת להיות בין 0.5 ל-120 שניות"
+        if not (0.5 <= delay_max <= 120):
+            return "ההשהיה המרבית חייבת להיות בין 0.5 ל-120 שניות"
+        if not (1 * 1024 ** 3 <= bytes_per_day <= 200 * 1024 ** 3):
+            return "מכסת הנתונים היומית חייבת להיות בין 1 ל-200 GiB"
+        if not (50 <= messages_per_day <= 20000):
+            return "מכסת ההודעות היומית חייבת להיות בין 50 ל-20000"
+        for value in (window_start, window_end):
+            try:
+                limits_mod._parse_time(value)
+            except (ValueError, AttributeError):
+                return "שעות החלון חייבות להיות בפורמט HH:MM"
+        if not (10 <= flood_wait_max_s <= 3600):
+            return "זמן ההמתנה המרבי לפלוד חייב להיות בין 10 ל-3600 שניות"
+        return None
+
+    @app.get("/api/settings")
+    async def get_settings(_: None = Depends(check_token)) -> dict[str, Any]:
+        limits_mod.ensure_schema(conn)
+        return _settings_payload(limits_mod.Settings.load(conn))
+
+    @app.put("/api/settings")
+    async def put_settings(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+        limits_mod.ensure_schema(conn)
+        error = _validate_settings(body)
+        if error:
+            raise HTTPException(400, error)
+        current = limits_mod.Settings.load(conn)
+        updated = replace(
+            current,
+            delay_min_s=float(body["delay_min_s"]),
+            delay_max_s=float(body["delay_max_s"]),
+            bytes_per_day=int(body["bytes_per_day"]),
+            messages_per_day=int(body["messages_per_day"]),
+            window_enabled=bool(body.get("window_enabled", current.window_enabled)),
+            window_start=str(body["window_start"]),
+            window_end=str(body["window_end"]),
+            flood_wait_max_s=int(body["flood_wait_max_s"]),
+            on_peer_flood=str(body.get("on_peer_flood", current.on_peer_flood)),
+        )
+        updated.save(conn)
+        return _settings_payload(updated)
+
+    @app.get("/api/usage")
+    async def get_usage(_: None = Depends(check_token)) -> dict[str, Any]:
+        limits_mod.ensure_schema(conn)
+        settings = limits_mod.Settings.load(conn)
+        used_bytes, used_messages = limits_mod.usage_today(conn)
+        job = manager.snapshot()["job"]
+        return {
+            "usage_today": {"bytes": used_bytes, "messages": used_messages},
+            "limits": {"bytes_per_day": settings.bytes_per_day, "messages_per_day": settings.messages_per_day},
+            "job": {"status": job["status"] if job else None},
+        }
 
     @app.get("/api/dialogs")
     async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:

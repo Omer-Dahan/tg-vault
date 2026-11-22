@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { type JobRecord, type StateResponse, getInitStatus, getState, readApiConfig } from "@/lib/api";
 import Sidebar from "@/components/Sidebar";
 import JobPanel from "@/components/JobPanel";
+import SettingsPanel from "@/components/SettingsPanel";
 import LiveState from "@/components/LiveState";
 import InitPanel from "@/components/InitPanel";
 import UnlockPanel from "@/components/UnlockPanel";
@@ -70,6 +71,7 @@ export default function Home() {
           sourceChat={sourceChat}
           onSourceChatChange={setSourceChat}
         />
+        <SettingsPanel config={config} />
         <div className="flex-1" />
         <LiveState config={config} onSnapshot={handleSnapshot} />
       </main>
