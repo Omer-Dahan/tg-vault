@@ -247,6 +247,7 @@ def create_app(
     token: str,
     accounts: list[accounts_mod.Account] | None = None,
     dialogs_provider: Callable[[], list[dict[str, Any]]] | None = None,
+    dialogs_refresh: Callable[[], Any] | None = None,
     transport_factory: Callable[..., Any] | None = None,
     master_key: bytes | None = None,
     approve: bool = False,
@@ -271,6 +272,7 @@ def create_app(
     app.state.master_key = master_key
     app.state.accounts = accounts or []
     app.state.dialogs_provider = dialogs_provider
+    app.state.dialogs_refresh = dialogs_refresh
     app.state.approve = approve
     app.state.login_manager = (
         login_mod.LoginManager(
@@ -475,6 +477,16 @@ def create_app(
 
     @app.get("/api/dialogs")
     async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
+        provider = app.state.dialogs_provider
+        return {"dialogs": provider() if provider else []}
+
+    @app.post("/api/dialogs/refresh")
+    async def refresh_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
+        refresh = app.state.dialogs_refresh
+        if refresh is not None:
+            future = refresh()
+            if future is not None:
+                await asyncio.wrap_future(future)
         provider = app.state.dialogs_provider
         return {"dialogs": provider() if provider else []}
 

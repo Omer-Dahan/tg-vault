@@ -7,6 +7,7 @@ import {
   type DialogInfo,
   getAccounts,
   getDialogs,
+  refreshDialogs,
 } from "@/lib/api";
 import LoginPanel from "@/components/LoginPanel";
 
@@ -70,18 +71,28 @@ export default function Sidebar({
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [dialogs, setDialogs] = useState<DialogInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function handleRefresh() {
+    setRefreshing(true);
+    try {
+      const res = await refreshDialogs(config);
+      setDialogs(res.dialogs);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
     async function load() {
       try {
-        const [accRes, dlgRes] = await Promise.all([
-          getAccounts(config),
-          getDialogs(config),
-        ]);
+        const accRes = await getAccounts(config);
         if (cancelled) return;
         setAccounts(accRes.accounts);
-        setDialogs(dlgRes.dialogs);
         setError(null);
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -92,6 +103,20 @@ export default function Sidebar({
     return () => {
       cancelled = true;
       clearInterval(interval);
+    };
+  }, [config]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getDialogs(config)
+      .then((res) => {
+        if (!cancelled) setDialogs(res.dialogs);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
     };
   }, [config]);
 
@@ -115,9 +140,19 @@ export default function Sidebar({
         </section>
 
         <section className="border-b border-[var(--border)] p-4">
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-            צ׳אטים למקור
-          </h2>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+              צ׳אטים למקור
+            </h2>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={refreshing}
+              className="flex h-11 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 text-xs font-medium text-[var(--text)] transition-colors hover:bg-[var(--panel)] disabled:opacity-50"
+            >
+              {refreshing ? "מרענן…" : "רענן צ׳אטים"}
+            </button>
+          </div>
           <ul className="flex flex-col gap-1">
             {dialogs.map((dialog) => {
               const selected = sourceChat === String(dialog.id);

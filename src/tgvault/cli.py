@@ -344,6 +344,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         approve=args.approve,
         transport_factory=transport_factory,
         dialogs_provider=dialogs_provider,
+        dialogs_refresh=dialogs_cache.refresh_now,
         master_key=master_key,
         login_client_factory=telethon_io.TelethonLoginClient,
         sessions_dir=login_mod.SESSIONS_DIR,

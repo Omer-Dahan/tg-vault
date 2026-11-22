@@ -132,6 +132,12 @@ export function getDialogs(config: ApiConfig): Promise<DialogsResponse> {
   return request<DialogsResponse>(config, "/api/dialogs");
 }
 
+export function refreshDialogs(config: ApiConfig): Promise<DialogsResponse> {
+  return request<DialogsResponse>(config, "/api/dialogs/refresh", {
+    method: "POST",
+  });
+}
+
 export function previewRange(
   config: ApiConfig,
   body: RangePreviewRequest,

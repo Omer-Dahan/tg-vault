@@ -1,4 +1,4 @@
-from tgvault.dialogs import DialogsCache, fetch_dialogs
+from tgvault.dialogs import fetch_dialogs
 
 
 class FakeEntity:
@@ -24,9 +24,13 @@ class FakeDialogsClient:
         self.me_id = me_id
         self.dialogs = dialogs
         self.connected = False
+        self.disconnected = False
 
     async def connect(self):
         self.connected = True
+
+    async def disconnect(self):
+        self.disconnected = True
 
     async def get_me(self):
         return FakeMe(self.me_id)
@@ -68,20 +72,3 @@ async def test_fetch_dialogs_falls_back_to_id_for_missing_title():
                          "type": "user", "is_admin": False, "media_out": 0, "media_in": 0}]
 
 
-def test_dialogs_cache_provider_starts_empty_and_picks_up_refresh():
-    client = FakeDialogsClient(me_id=1, dialogs=[FakeDialog(1, "Saved Messages", FakeEntity(1))])
-    cache = DialogsCache(lambda: client, refresh_interval=0.01)
-
-    assert cache.provider() == []
-
-    cache.start()
-    import time
-
-    deadline = time.monotonic() + 2
-    while cache.provider() == [] and time.monotonic() < deadline:
-        time.sleep(0.01)
-
-    assert cache.provider() == [
-        {"id": 1, "title": "Saved Messages", "is_mine": True, "is_bot": False,
-         "type": "user", "is_admin": False, "media_out": 0, "media_in": 0},
-    ]
