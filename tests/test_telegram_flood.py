@@ -275,3 +275,56 @@ async def test_multi_part_transfer_paces_only_message_level_requests():
         await reply
     assert len(paced) == 1
     assert len(sent) == len(parts) + 1 + 1
+
+
+def _quiet_client():
+    return telethon_io.TelegramClient(
+        StringSession(), 12345, "deadbeef", settings=limits.Settings(delay_min_s=0, delay_max_s=0),
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_needing_a_large_update_difference_still_connects(monkeypatch):
+    client = _quiet_client()
+    calls = []
+
+    async def call(request, *args, **kwargs):
+        calls.append(request)
+        raise AssertionError(f"connect must not ask Telegram for updates: {type(request).__name__}")
+
+    async def fake_connect(self):
+        # Telethon's connect() ends by logging in the cached user, which used to
+        # fetch the whole missed-update backlog.
+        user = SimpleNamespace(id=7, bot=False, access_hash=9)
+        await self._on_login(user)
+        await self._update_loop()
+
+    monkeypatch.setattr(type(client), "__call__", lambda self, *a, **k: call(*a, **k))
+    monkeypatch.setattr(telethon_io.BaseTelegramClient, "connect", fake_connect)
+
+    await client.connect()
+
+    assert calls == []
+    assert client._authorized is True
+
+
+@pytest.mark.asyncio
+async def test_slow_handshake_is_logged_and_timeout_names_the_handshake(monkeypatch, caplog):
+    client = _quiet_client()
+
+    async def fake_connect(self):
+        return None
+
+    monkeypatch.setattr(telethon_io.BaseTelegramClient, "connect", fake_connect)
+    monkeypatch.setattr(telethon_io, "SLOW_CONNECT_SECONDS", 0)
+    with caplog.at_level("WARNING", logger="tgvault.ops"):
+        await client.connect()
+    assert "handshake was slow" in caplog.text
+
+    async def hang(self):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(telethon_io.BaseTelegramClient, "connect", hang)
+    monkeypatch.setattr(telethon_io, "CONNECT_TIMEOUT_SECONDS", 0.01)
+    with pytest.raises(TimeoutError, match="handshake did not finish"):
+        await client.connect()

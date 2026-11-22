@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import os
+import time
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from copy import copy
 from io import BytesIO
@@ -31,7 +32,7 @@ from telethon.sessions import StringSession
 from telethon.tl.alltlobjects import LAYER
 
 from . import limits
-from .oplog import operation
+from .oplog import operation, ops_logger
 from .limits import Blocked, FloodPolicy, Settings
 from .login import SessionExpired, SessionBusy, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
@@ -41,6 +42,7 @@ from .parallel_download import PART_SIZE, download_ranges
 _FLOOD_ERRORS = (FloodError, PeerFloodError)
 RPC_TIMEOUT_SECONDS = 15
 CONNECT_TIMEOUT_SECONDS = 25
+SLOW_CONNECT_SECONDS = 5
 DISCONNECT_TIMEOUT_SECONDS = 3
 
 
@@ -151,18 +153,39 @@ class TelegramClient(BaseTelegramClient):
             lambda: call(sender, request, ordered=ordered, flood_sleep_threshold=0)
         )
 
+    async def _on_login(self, user):
+        # Archive work never consumes updates. Telethon's default sends GetState
+        # and GetDifference here, which after a long idle means replaying a large
+        # backlog (or timing out on it) before the first real request.
+        self._mb_entity_cache.set_self_user(user.id, user.bot, user.access_hash)
+        self._authorized = True
+        return user
+
+    async def _update_loop(self):
+        # No update state is ever loaded, so there is nothing to catch up on.
+        return None
+
     async def connect(self):
         # The initial layer negotiation goes directly through the sender.
         connect = super().connect
 
         async def negotiate():
+            started = time.monotonic()
             try:
                 async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
-                    return await connect()
+                    result = await connect()
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"Telegram handshake did not finish within {CONNECT_TIMEOUT_SECONDS}s"
+                ) from exc
             except (*_FLOOD_ERRORS, Blocked):
                 with suppress(Exception):
                     await _disconnect(self)
                 raise
+            elapsed = time.monotonic() - started
+            if elapsed >= SLOW_CONNECT_SECONDS:
+                ops_logger.warning("telegram handshake was slow: %.1fs", elapsed)
+            return result
 
         return await self._with_flood_policy(negotiate)
 
