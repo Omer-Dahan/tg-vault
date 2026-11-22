@@ -54,7 +54,10 @@ _DEFAULTS: dict[str, Any] = {
     "window_start": "01:00",
     "window_end": "08:00",
     "flood_wait_max_s": 300,
+    "media_types": "photo,video",
 }
+
+MEDIA_KINDS = ("photo", "video", "audio", "voice", "document")
 
 
 class OutsideWindow(Exception):
@@ -101,6 +104,12 @@ class Settings:
     window_start: str = "01:00"
     window_end: str = "08:00"
     flood_wait_max_s: int = 300
+    media_types: str = "photo,video"
+
+    @property
+    def media_kinds(self) -> frozenset[str]:
+        """The media kinds the owner chose to archive; unknown names are ignored."""
+        return frozenset(k for k in self.media_types.split(",") if k in MEDIA_KINDS)
 
     @classmethod
     def load(cls, conn: sqlite3.Connection) -> "Settings":

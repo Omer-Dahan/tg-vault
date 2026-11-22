@@ -20,6 +20,7 @@ class Doc:
         self.out = True
         self.sender_id = None
         self.document = True
+        self.video = True
         self.filename = f"f{id}.bin"
         self.data = data
         self.file_size = len(data)
@@ -152,7 +153,7 @@ async def test_the_demo_endpoint_is_gone_and_a_job_starts_without_it(conn):
 
 class NewestEndTransport(StorageTransport):
     """Media only in the newest range of a wide span; everything older is empty
-    history. Honours `documents_only` like the real filter and counts every
+    history. Honours `media_kinds` like the real filter and counts every
     message the archive ever pulls so the test can see old history untouched."""
 
     def __init__(self, messages):
@@ -161,7 +162,7 @@ class NewestEndTransport(StorageTransport):
         self.first_download_after_ranges = None
 
     async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
-        assert kwargs.get("documents_only") is True
+        assert kwargs.get("media_kinds")
         self.ranges_asked.append((min_id, max_id))
         found = [m async for m in super().iter_messages(chat, min_id=min_id, max_id=max_id)]
         for m in sorted(found, key=lambda m: m.id, reverse=True):  # Telegram is newest first

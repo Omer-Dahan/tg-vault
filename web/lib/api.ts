@@ -286,6 +286,8 @@ export interface UsageInfo {
   messages: number;
 }
 
+export type MediaType = "photo" | "video" | "audio" | "voice" | "document";
+
 export interface SettingsResponse {
   delay_min_s: number;
   delay_max_s: number;
@@ -295,6 +297,7 @@ export interface SettingsResponse {
   window_start: string;
   window_end: string;
   flood_wait_max_s: number;
+  media_types: MediaType[];
   usage_today: UsageInfo;
   job: { status: JobStatus | null };
 }

@@ -691,6 +691,7 @@ def create_app(
         job = manager.snapshot()["job"]
         return {
             **asdict(settings),
+            "media_types": sorted(settings.media_kinds, key=limits_mod.MEDIA_KINDS.index),
             "usage_today": {"bytes": used_bytes, "messages": used_messages},
             "job": {"status": job["status"] if job else None},
         }
@@ -704,7 +705,12 @@ def create_app(
     async def put_settings(body: SettingsBody, _: None = Depends(check_token)) -> dict[str, Any]:
         limits_mod.ensure_schema(conn)
         current = limits_mod.Settings.load(conn)
-        updated = replace(current, **body.model_dump(exclude_unset=True))
+        changes = body.model_dump(exclude_unset=True)
+        if changes.get("media_types") is None:
+            changes.pop("media_types", None)
+        else:
+            changes["media_types"] = ",".join(dict.fromkeys(changes["media_types"]))
+        updated = replace(current, **changes)
         updated.save(conn)
         return _settings_payload(updated)
 

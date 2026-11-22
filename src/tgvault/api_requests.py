@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
@@ -80,6 +80,8 @@ class SettingsBody(RequestBody):
     window_start: ClockTime
     window_end: ClockTime
     flood_wait_max_s: Annotated[int, Field(ge=10, le=3600)]
+    media_types: Annotated[list[Literal["photo", "video", "audio", "voice", "document"]],
+                           Field(min_length=1, max_length=5)] | None = None
 
 
 class LoginStartBody(RequestBody):

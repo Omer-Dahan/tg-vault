@@ -23,6 +23,7 @@ class Message:
         self.out = True
         self.sender_id = None
         self.document = True
+        self.video = True
         self.filename = f"m{id}.bin"
         self.file_size = 3
 

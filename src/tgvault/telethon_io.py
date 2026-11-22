@@ -416,6 +416,25 @@ class SavedSessionPool:
             self._clients.clear()
 
 
+_SERVER_FILTERS = {
+    frozenset({"photo", "video"}): types.InputMessagesFilterPhotoVideo,
+    frozenset({"photo"}): types.InputMessagesFilterPhotos,
+    frozenset({"video"}): types.InputMessagesFilterVideo,
+    frozenset({"audio"}): types.InputMessagesFilterMusic,
+    frozenset({"voice"}): types.InputMessagesFilterVoice,
+    frozenset({"document"}): types.InputMessagesFilterDocument,
+}
+
+
+def _server_filter(kinds) -> Any:
+    """The one Telegram search filter that matches exactly `kinds`, else None.
+
+    Telegram takes a single filter, so other mixes fetch unfiltered history and
+    the archive loop drops unwanted kinds before any download.
+    """
+    return _SERVER_FILTERS.get(frozenset(kinds)) if kinds else None
+
+
 class TelethonTransport:
     """Wraps an already-authorized `TelegramClient` for archive/scan/restore.
 
@@ -645,9 +664,10 @@ class TelethonTransport:
                     **kwargs,
                 )
                 call_kwargs.setdefault("wait_time", 0)
-                if call_kwargs.pop("documents_only", False):
-                    # Server-side filter: messages without a document are never sent.
-                    call_kwargs["filter"] = types.InputMessagesFilterDocument
+                server_filter = _server_filter(call_kwargs.pop("media_kinds", None))
+                if server_filter is not None:
+                    # Server-side filter: messages of other kinds are never sent.
+                    call_kwargs["filter"] = server_filter
                 peer = await self._resolve_peer(chat)
                 async for message in self._client.iter_messages(peer, **call_kwargs):
                     file = getattr(message, "file", None)

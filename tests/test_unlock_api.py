@@ -17,6 +17,7 @@ class FakeMessage:
         self.out = out
         self.sender_id = sender_id
         self.document = True
+        self.video = True
         self.filename = filename or f"m{id}.bin"
         self.data = data
         self.file_size = len(data)

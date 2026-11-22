@@ -13,6 +13,7 @@ CHUNK = 4096
 class Doc:
     def __init__(self, id, data, name):
         self.id, self.out, self.sender_id, self.document = id, True, None, True
+        self.video = True
         self.data = data
         self.file_size = len(data)
         self.file = type("F", (), {"name": name, "size": len(data)})()

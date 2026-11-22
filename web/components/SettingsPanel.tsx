@@ -1,9 +1,17 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { type ApiConfig, type SettingsResponse, putSettings } from "@/lib/api";
+import { type ApiConfig, type MediaType, type SettingsResponse, putSettings } from "@/lib/api";
 
 const GIB = 1024 ** 3;
+
+const MEDIA_CHOICES: { value: MediaType; label: string }[] = [
+  { value: "photo", label: "תמונות" },
+  { value: "video", label: "סרטונים" },
+  { value: "audio", label: "שמע" },
+  { value: "voice", label: "הודעות קוליות" },
+  { value: "document", label: "קבצים אחרים" },
+];
 
 function toForm(settings: SettingsResponse) {
   return {
@@ -15,6 +23,7 @@ function toForm(settings: SettingsResponse) {
     window_start: settings.window_start,
     window_end: settings.window_end,
     flood_wait_max_s: String(settings.flood_wait_max_s),
+    media_types: settings.media_types,
   };
 }
 
@@ -69,6 +78,14 @@ export default function SettingsPanel({
     setSaved(false);
   }
 
+  function toggleMedia(kind: MediaType) {
+    if (form === null) return;
+    const next = form.media_types.includes(kind)
+      ? form.media_types.filter((k) => k !== kind)
+      : [...form.media_types, kind];
+    update("media_types", next);
+  }
+
   async function handleSave() {
     if (form === null) return;
     setBusy(true);
@@ -83,6 +100,7 @@ export default function SettingsPanel({
         window_start: form.window_start,
         window_end: form.window_end,
         flood_wait_max_s: Number(form.flood_wait_max_s),
+        media_types: form.media_types,
       });
       onSaved(result);
       setForm(toForm(result));
@@ -132,6 +150,24 @@ export default function SettingsPanel({
             <NumberField label="המתנה מרבית לחסימת קצב (שניות)" value={form.flood_wait_max_s} onChange={(v) => update("flood_wait_max_s", v)} min={10} max={3600} step={1} />
           </div>
 
+          <div className="flex flex-col gap-[var(--s-2)]">
+            <span className="note">סוגי מדיה לארכוב</span>
+            <div className="flex flex-wrap gap-[var(--s-2)]" role="group" aria-label="סוגי מדיה לארכוב">
+              {MEDIA_CHOICES.map((choice) => (
+                <button
+                  key={choice.value}
+                  type="button"
+                  className="key min-h-[var(--key-m)]"
+                  aria-pressed={form.media_types.includes(choice.value)}
+                  onClick={() => toggleMedia(choice.value)}
+                >
+                  {choice.label}
+                </button>
+              ))}
+            </div>
+            {form.media_types.length === 0 && <span role="alert" className="err">יש לבחור לפחות סוג אחד</span>}
+          </div>
+
           <div className="well seg" role="group" aria-label="חלון ריצה">
             <button type="button" aria-pressed={!form.window_enabled} onClick={() => update("window_enabled", false)}>
               ריצה בכל שעה
@@ -154,7 +190,7 @@ export default function SettingsPanel({
           )}
 
           <div className="flex flex-wrap items-center gap-[var(--s-3)]">
-            <button type="button" className="key key-accent" disabled={busy} onClick={handleSave}>
+            <button type="button" className="key key-accent" disabled={busy || form.media_types.length === 0} onClick={handleSave}>
               {busy ? "שומר..." : "שמור הגדרות"}
             </button>
             {saved && <span role="status" className="note">נשמר</span>}

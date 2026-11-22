@@ -11,9 +11,10 @@ own content-hash dedup for anything that was uploaded but not yet recorded —
 so a resume never re-sends an already-uploaded chunk and never drops a file.
 
 Source selection (spec "Source selection"): only messages with `out=True`
-(sent by one of our own accounts, never a peer's) carry a document worth
-archiving; `sender_id` narrows that further when given. Excluded messages are
-never downloaded, not just skipped after download.
+(sent by one of our own accounts, never a peer's) whose media kind the owner
+chose (`Settings.media_types`, photos and videos by default) are archived;
+`sender_id` narrows that further when given. Excluded messages are never
+downloaded, not just skipped after download.
 """
 from __future__ import annotations
 
@@ -176,13 +177,32 @@ def complete_range(conn: sqlite3.Connection, job_id: str, start_id: int) -> None
     conn.commit()
 
 
-def _is_wanted(message: Any, sender_id: int | None) -> bool:
-    """Source selection: `out=True` only, optionally narrowed by `sender_id`."""
+def media_kind(message: Any) -> str | None:
+    """Which owner-selectable kind a message carries, or None when it has no media.
+
+    Stickers and GIFs count as plain documents; anything with a document that is
+    not a recognised photo, video, audio or voice note is a "document".
+    """
+    if getattr(message, "photo", None):
+        return "photo"
+    if getattr(message, "gif", None) or getattr(message, "sticker", None):
+        return "document"
+    if getattr(message, "video", None) or getattr(message, "video_note", None):
+        return "video"
+    if getattr(message, "voice", None):
+        return "voice"
+    if getattr(message, "audio", None):
+        return "audio"
+    return "document" if getattr(message, "document", None) is not None else None
+
+
+def _is_wanted(message: Any, sender_id: int | None, kinds: frozenset[str]) -> bool:
+    """Source selection: `out=True`, an owner-chosen media kind, optionally one sender."""
     if not getattr(message, "out", False):
         return False
     if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
         return False
-    return getattr(message, "document", None) is not None
+    return media_kind(message) in kinds
 
 
 async def _store_locked(conn: sqlite3.Connection, transport, path: Path,
@@ -228,13 +248,15 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     if progress is not None:
         progress.range_started(start_id, end_id)
-    # documents_only lets Telegram skip media-free history server-side.
+    kinds = settings.media_kinds
+    # media_kinds lets Telegram skip unwanted history server-side; _is_wanted
+    # re-checks every message so an unwanted one is never downloaded.
     async for message in transport.iter_messages(
-        source_chat, min_id=start_id, max_id=end_id, documents_only=True,
+        source_chat, min_id=start_id, max_id=end_id, media_kinds=kinds,
     ):
         if message.id < start_id or message.id > end_id:
             continue
-        if not _is_wanted(message, sender_id):
+        if not _is_wanted(message, sender_id, kinds):
             continue
 
         already = conn.execute(
@@ -248,7 +270,9 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             raise TrialLimitReached()
         limits_mod.check_window(conn, settings)
 
-        filename = (message.file.name if getattr(message, "file", None) else None) or f"{message.id}.bin"
+        file_info = getattr(message, "file", None)
+        filename = (getattr(file_info, "name", None)
+                    or f"{message.id}{getattr(file_info, 'ext', None) or '.bin'}")
         if progress is not None:
             progress.step("download", message.id)
             progress.file_info(filename, announced_size(message))

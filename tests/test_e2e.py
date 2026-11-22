@@ -26,6 +26,7 @@ class FakeMessage:
         self.out = out
         self.sender_id = None
         self.document = True
+        self.video = True
         self.filename = filename or f"m{id}.bin"
         self.data = data
 
@@ -134,7 +135,7 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
 
     originals = {i: os.urandom(4096) for i in range(1, 52)}
     source = [
-        SimpleNamespace(id=i, out=True, document=True, file=SimpleNamespace(name=f"{i}.bin"))
+        SimpleNamespace(id=i, out=True, document=True, video=True, file=SimpleNamespace(name=f"{i}.bin"))
         for i in originals
     ]
     channels = {SOURCE_CHAT: {}, TARGET_CHANNEL: {}, index_channel: {}}
