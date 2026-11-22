@@ -121,6 +121,14 @@ def ensure_ranges(conn: sqlite3.Connection, job_id: str, *, min_id: int, max_id:
     conn.commit()
 
 
+def last_completed_id(conn: sqlite3.Connection, job_id: str) -> int | None:
+    """Highest source message id this job already archived, or None on a fresh job."""
+    row = conn.execute(
+        "SELECT MAX(message_id) AS m FROM processed_messages WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    return row["m"] if row is not None else None
+
+
 def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str) -> None:
     """Put any range still 'claimed' back to 'pending'.
 
@@ -266,6 +274,13 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     if progress is not None:
         progress.range_started(start_id, end_id)
+    # Continue after the last completed message: nothing before it is listed,
+    # let alone downloaded again.
+    last_done = last_completed_id(conn, job_id)
+    if last_done is not None and last_done >= start_id:
+        start_id = last_done + 1
+        if start_id > end_id:
+            return
     kinds = settings.media_kinds
     # media_kinds lets Telegram skip unwanted history server-side; _is_wanted
     # re-checks every message so an unwanted one is never downloaded.
@@ -352,12 +367,14 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     limits_mod.ensure_schema(conn)
     ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id, range_size=range_size)
     _requeue_stale_claims(conn, job_id)
+    last_done = last_completed_id(conn, job_id)
+    resumed_from = last_done + 1 if last_done is not None else None
 
     settings = settings if settings is not None else limits_mod.Settings.load(conn)
     try:
         limits_mod.check_window(conn, settings)
     except limits_mod.OutsideWindow as exc:
-        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
+        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)
 
     try:
         _set_job_status(conn, job_id, "running")
@@ -381,14 +398,18 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
 
         await publisher.publish(final=True)
         _set_job_status(conn, job_id, "done")
-        return {"job_id": job_id, "status": "done", "reason": None}
+        return {"job_id": job_id, "status": "done", "reason": None}|_resumed(resumed_from)
     except limits_mod.OutsideWindow as exc:
-        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
+        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)
     except limits_mod.QuotaExceeded as exc:
-        return {"job_id": job_id, "status": "quota", "reason": str(exc)}
+        return {"job_id": job_id, "status": "quota", "reason": str(exc)}|_resumed(resumed_from)
     except limits_mod.Blocked as exc:
         _set_job_status(conn, job_id, "blocked")
-        return {"job_id": job_id, "status": "blocked", "reason": str(exc)}
+        return {"job_id": job_id, "status": "blocked", "reason": str(exc)}|_resumed(resumed_from)
+
+
+def _resumed(resumed_from: int | None) -> dict[str, int]:
+    return {} if resumed_from is None else {"resumed_from": resumed_from}
 
 
 def _set_job_status(conn: sqlite3.Connection, job_id: str, status: str) -> None:

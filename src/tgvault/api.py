@@ -354,6 +354,9 @@ class JobManager:
         job.notice = None
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
+            last_done = archive_mod.last_completed_id(self._conn, job.id)
+            if last_done is not None:
+                self.progress.resumed(last_done + 1)
             settings = limits_mod.Settings.load(self._conn)
             publisher = ManifestPublisher(self._conn, transport, job.target_channel, settings,
                                           self._master_key)

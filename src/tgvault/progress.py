@@ -46,6 +46,7 @@ class ProgressTracker:
         self.done_ranges = 0
         self.range_fraction = 0.0
         self._range: tuple[int, int] | None = None
+        self.resumed_from: int | None = None
 
     def start(self, kind: str, *, total_files: int | None = None,
               total_ranges: int = 0, done_ranges: int = 0) -> None:
@@ -55,6 +56,10 @@ class ProgressTracker:
         self.total_files = total_files
         self.total_ranges = total_ranges
         self.done_ranges = done_ranges
+        self._publish()
+
+    def resumed(self, message_id: int) -> None:
+        self.resumed_from = message_id
         self._publish()
 
     def finish(self) -> None:
@@ -121,6 +126,8 @@ class ProgressTracker:
         step_label = STEP_LABELS.get(self.step_name, "")
         percent = self.overall_percent()
         parts = [KIND_LABELS.get(self.kind, self.kind)]
+        if self.resumed_from is not None:
+            parts.append(f"ממשיך מהודעה {self.resumed_from}")
         if step_label:
             parts.append(step_label)
         if file and file["size"]:

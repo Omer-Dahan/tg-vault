@@ -479,7 +479,7 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
                             break
                         await asyncio.sleep(0.01)
                 assert state.json()["job"]["status"] == "done"
-                assert transport.ranges == [(1, 200), (201, 203), (201, 203)]
+                assert transport.ranges == [(1, 200), (201, 203), (202, 203)]
                 assert transport.downloads == [1, 201, 203]
                 assert len(transport.sent_payloads) == 3
                 assert {row["channel_id"] for row in reopened.execute("SELECT channel_id FROM chunks")} == {
