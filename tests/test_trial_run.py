@@ -148,3 +148,56 @@ async def test_the_demo_endpoint_is_gone_and_a_job_starts_without_it(conn):
         assert started.json()["job"]["trial"] is True
         await asyncio.wait_for(app.state.manager._task, 3)
     assert app.state.manager.snapshot()["job"]["status"] == "done"
+
+
+class NewestEndTransport(StorageTransport):
+    """Media only in the newest range of a wide span; everything older is empty
+    history. Honours `documents_only` like the real filter and counts every
+    message the archive ever pulls so the test can see old history untouched."""
+
+    def __init__(self, messages):
+        super().__init__(messages)
+        self.ranges_asked: list[tuple[int, int]] = []
+        self.first_download_after_ranges = None
+
+    async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
+        assert kwargs.get("documents_only") is True
+        self.ranges_asked.append((min_id, max_id))
+        found = [m async for m in super().iter_messages(chat, min_id=min_id, max_id=max_id)]
+        for m in sorted(found, key=lambda m: m.id, reverse=True):  # Telegram is newest first
+            yield m
+
+    async def download_media(self, message_id):
+        if self.first_download_after_ranges is None:
+            self.first_download_after_ranges = len(self.ranges_asked)
+        return await super().download_media(message_id)
+
+
+@pytest.mark.asyncio
+async def test_media_at_the_newest_end_is_reached_without_scanning_older_history(conn):
+    docs = [Doc(i, os.urandom(CHUNK + 10)) for i in (99_997, 99_998, 99_999, 100_000)]
+    transport = NewestEndTransport(docs)
+    manager = start(conn, transport, trial=True, max_id=100_000)
+    await manager._task
+
+    assert transport.first_download_after_ranges == 1  # the newest range was the first one read
+    assert transport.ranges_asked == [(99_801, 100_000)]  # trial stopped before any older range
+    assert stored_names(conn) == ["f100000.bin", "f99998.bin", "f99999.bin"]
+    job = manager.snapshot()["job"]
+    assert job["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_full_run_progress_counts_archived_files_and_bytes(conn):
+    transport = StorageTransport(documents(2))
+    manager = start(conn, transport, trial=False, max_id=2)
+    queue = manager.subscribe()
+    await manager._task
+
+    texts = []
+    while not queue.empty():
+        frame = queue.get_nowait()
+        if frame.get("activity"):
+            texts.append(frame["activity"]["text"])
+    assert any("הועלו 2 קבצים" in t for t in texts)
+    assert not any("התקדמות כוללת" in t for t in texts)

@@ -128,7 +128,10 @@ class ProgressTracker:
             if file["chunks_total"]:
                 parts.append(f'חלקים {file["chunks_done"]}/{file["chunks_total"]}, '
                              f'{_format_bytes(file["bytes_done"])} מתוך {_format_bytes(file["size"])}')
-        parts.append(f"התקדמות כוללת {percent:g}%")
+        if self.kind == "trial":
+            parts.append(f"התקדמות כוללת {percent:g}%")
+        else:
+            parts.append(f"הועלו {self.files_done} קבצים ({_format_bytes(self.bytes_archived)})")
         return {
             "kind": self.kind,
             "step": self.step_name,

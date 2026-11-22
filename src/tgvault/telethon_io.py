@@ -20,7 +20,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from telethon import TelegramClient as BaseTelegramClient, functions, utils
+from telethon import TelegramClient as BaseTelegramClient, functions, types, utils
 from telethon.errors import (
     AuthKeyDuplicatedError, AuthKeyInvalidError, AuthKeyUnregisteredError,
     FloodError, MultiError, PeerFloodError, SessionExpiredError, SessionRevokedError,
@@ -615,6 +615,9 @@ class TelethonTransport:
                     **kwargs,
                 )
                 call_kwargs.setdefault("wait_time", 0)
+                if call_kwargs.pop("documents_only", False):
+                    # Server-side filter: messages without a document are never sent.
+                    call_kwargs["filter"] = types.InputMessagesFilterDocument
                 peer = await self._resolve_peer(chat)
                 async for message in self._client.iter_messages(peer, **call_kwargs):
                     file = getattr(message, "file", None)

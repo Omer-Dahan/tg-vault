@@ -137,7 +137,10 @@ def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str) -> None:
 
 
 def claim_range(conn: sqlite3.Connection, job_id: str, worker_id: str) -> dict[str, Any] | None:
-    """Atomically claim the earliest pending range of `job_id`.
+    """Atomically claim the NEWEST pending range of `job_id`.
+
+    Newest first, so a run reaches recent media in its first request instead of
+    walking old history before it.
 
     Returns the claimed row as a dict, or None once nothing is left to claim.
     The UPDATE's WHERE re-checks status = 'pending', so if another claimer
@@ -146,7 +149,7 @@ def claim_range(conn: sqlite3.Connection, job_id: str, worker_id: str) -> dict[s
     """
     row = conn.execute(
         "SELECT * FROM job_ranges WHERE job_id = ? AND status = 'pending' "
-        "ORDER BY start_id LIMIT 1",
+        "ORDER BY start_id DESC LIMIT 1",
         (job_id,),
     ).fetchone()
     if row is None:
@@ -225,7 +228,10 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     if progress is not None:
         progress.range_started(start_id, end_id)
-    async for message in transport.iter_messages(source_chat, min_id=start_id, max_id=end_id):
+    # documents_only lets Telegram skip media-free history server-side.
+    async for message in transport.iter_messages(
+        source_chat, min_id=start_id, max_id=end_id, documents_only=True,
+    ):
         if message.id < start_id or message.id > end_id:
             continue
         if not _is_wanted(message, sender_id):
