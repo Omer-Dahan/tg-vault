@@ -594,6 +594,22 @@ class TelethonTransport:
         target = self._chat if self._chat is not None else self._require_channel()
         return await self._download_media(target, message_id)
 
+    async def download_thumbnail(self, message_id: int) -> bytes | None:
+        """The preview Telegram keeps on a source message; never fetches the media itself."""
+        target = self._chat if self._chat is not None else self._require_channel()
+        await self.connect()
+        with operation("telegram.download_thumbnail", chat=target, message_id=message_id):
+            async with self._session_guard():
+                peer = await self._resolve_peer(target)
+                message = await self._client.get_messages(peer, ids=message_id)
+                if message is None or not (getattr(message, "photo", None) or getattr(message, "document", None)):
+                    return None
+                document = getattr(message, "document", None)
+                if document is not None and not getattr(document, "thumbs", None):
+                    return None
+                data = await self._client.download_media(message, file=bytes, thumb=-1)
+                return data or None
+
     async def _download_media(self, target: int | str, message_id: int) -> bytes:
         await self.connect()
         with operation("telegram.download_media", chat=target, message_id=message_id):

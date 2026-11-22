@@ -29,11 +29,12 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import archive as archive_mod
+from . import catalog as catalog_mod
 from . import crypto as crypto_mod
 from . import limits as limits_mod
 from . import login as login_mod
@@ -477,6 +478,7 @@ def create_app(
     session_provider: Callable[[], Path] | None = None,
     telegram_lifespan: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     log_path: str | Path | None = None,
+    thumbnail_dir: str | Path | None = None,
 ) -> FastAPI:
     """Build the control API app.
 
@@ -720,6 +722,31 @@ def create_app(
     async def get_log(lines: int = Query(default=200, ge=1, le=2000),
                       _: None = Depends(check_token)) -> dict[str, Any]:
         return {"available": log_path is not None, "lines": oplog_mod.tail(log_path, lines)}
+
+    thumbs_path = Path(thumbnail_dir) if thumbnail_dir is not None else None
+
+    @app.get("/api/files")
+    async def list_files(offset: int = Query(default=0, ge=0),
+                         limit: int = Query(default=catalog_mod.DEFAULT_LIMIT, ge=1, le=catalog_mod.MAX_LIMIT),
+                         _: None = Depends(check_token)) -> dict[str, Any]:
+        return catalog_mod.list_files(conn, offset=offset, limit=limit, cache_dir=thumbs_path)
+
+    @app.get("/api/files/{file_id}/thumbnail")
+    async def file_thumbnail(file_id: str, _: None = Depends(check_token)) -> Response:
+        if thumbs_path is None:
+            raise HTTPException(404, "אין תמונה ממוזערת לקובץ הזה")
+        try:
+            catalog_mod.thumbnail_path(thumbs_path, file_id)
+        except ValueError as exc:
+            raise HTTPException(404, "אין תמונה ממוזערת לקובץ הזה") from exc
+        cached = thumbs_path / f"{file_id}.jpg"
+        if not cached.is_file() and transport_factory is None:
+            raise HTTPException(409, NO_SESSION_MESSAGE)
+        data = await catalog_mod.get_thumbnail(conn, transport_factory, thumbs_path, file_id)
+        if data is None:
+            raise HTTPException(404, "אין תמונה ממוזערת לקובץ הזה")
+        return Response(data, media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=86400"})
 
     @app.get("/api/dialogs")
     async def get_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:

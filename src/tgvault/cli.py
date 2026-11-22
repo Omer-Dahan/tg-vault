@@ -415,6 +415,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         session_provider=current_session,
         telegram_lifespan=telegram_lifespan,
         log_path=log_path,
+        thumbnail_dir=Path(args.db).resolve().parent / "thumbnails",
     )
     print(f"http://{_lan_ip()}:{args.port}/?token={token}")
     api_mod.serve(app, host=args.host, port=args.port)
