@@ -83,7 +83,8 @@ async def test_full_read_hashes_to_the_archived_original_with_bounded_reads(vaul
     before = snapshot(tmp_path)
     async with client_for(conn, transport) as client:
         resp = await client.get(await play_url(client, fid))
-    assert resp.status_code == 200
+    assert resp.status_code == 206  # a bare request is answered with a window; this file fits in one
+    assert resp.headers["content-range"] == f"bytes 0-{SIZE - 1}/{SIZE}"
     assert resp.headers["accept-ranges"] == "bytes" and resp.headers["content-type"] == "video/mp4"
     assert int(resp.headers["content-length"]) == SIZE
     assert hashlib.sha256(resp.content).hexdigest() == conn.execute(

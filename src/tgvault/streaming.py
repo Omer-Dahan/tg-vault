@@ -43,14 +43,22 @@ def load_file(conn: sqlite3.Connection, file_id: str) -> tuple[sqlite3.Row, list
     return row, chunks
 
 
-def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
+PLAY_WINDOW = 4 * 1024 * 1024  # one answer to a player never spans more than this
+
+
+def parse_range(header: str | None, size: int, window: int | None = None) -> tuple[int, int] | None:
     """Inclusive (start, end) for a single `bytes=` range, or None for the whole file.
+
+    With `window`, no answer covers more than that many bytes: an open-ended or missing
+    range becomes a window from its start, so a player asks again as it plays.
 
     Raises RangeNotSatisfiable when the range cannot be served. Several ranges
     in one header are not supported and are answered with the whole file, which
     HTTP allows.
     """
     if not header or not header.startswith("bytes=") or "," in header:
+        if window is not None and size > 0:
+            return 0, min(window, size) - 1
         return None
     first, _, last = header[len("bytes="):].strip().partition("-")
     try:
@@ -63,9 +71,13 @@ def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
             start = int(first)
             end = min(int(last), size - 1) if last != "" else size - 1
     except ValueError:
+        if window is not None and size > 0:
+            return 0, min(window, size) - 1
         return None
     if size == 0 or start >= size or end < start:
         raise RangeNotSatisfiable(header)
+    if window is not None:
+        end = min(end, start + window - 1)
     return start, end
 
 

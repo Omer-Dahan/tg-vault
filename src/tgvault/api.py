@@ -865,7 +865,9 @@ def create_app(
             raise HTTPException(409, NO_SESSION_MESSAGE)
         size = row["size"]
         try:
-            span = streaming_mod.parse_range(request.headers.get("range"), size)
+            span = streaming_mod.parse_range(
+                request.headers.get("range"), size,
+                streaming_mod.PLAY_WINDOW if disposition == "inline" else None)
         except streaming_mod.RangeNotSatisfiable:
             return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
         start, end = span if span is not None else (0, size - 1)
