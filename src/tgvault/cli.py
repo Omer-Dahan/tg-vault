@@ -20,7 +20,7 @@ import os
 import secrets
 import socket
 import sys
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -374,31 +374,32 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 return path
         raise HTTPException(409, api_mod.NO_SESSION_MESSAGE)
 
+    sessions = telethon_io.SavedSessionPool()
+
     def transport_factory(chat=None) -> Any:
         session_path = current_session()
-        try:
-            return telethon_io.TelethonTransport.from_session_file(
-                str(session_path), channel=_current_target_channel(), chat=chat,
-                settings=limits_mod.Settings.load(conn),
-            )
-        except FileNotFoundError as exc:
-            raise HTTPException(409, api_mod.NO_SESSION_MESSAGE) from exc
+        return telethon_io.TelethonTransport.from_session_file(
+            str(session_path), channel=_current_target_channel(), chat=chat,
+            settings=limits_mod.Settings.load(conn), session_pool=sessions,
+        )
 
     def _current_target_channel() -> int | None:
         value = store.meta_get(conn, "target_channel")
         return int(value) if value is not None else None
 
-    def _dialogs_client_factory() -> Any:
-        session = current_session()
-        # The dialog cache runs on a separate thread.
-        with closing(store.connect(args.db)) as dialogs_conn:
-            settings = limits_mod.Settings.load(dialogs_conn)
-        return telethon_io.SavedSessionClient(str(session), settings=settings)
-
     def login_client_factory(session_path: str) -> Any:
         return telethon_io.TelethonLoginClient(session_path, settings=limits_mod.Settings.load(conn))
 
-    dialogs_cache = dialogs_mod.DialogsCache(_dialogs_client_factory)
+    dialogs_cache = dialogs_mod.DialogsCache(transport_factory)
+
+    @asynccontextmanager
+    async def telegram_lifespan():
+        try:
+            async with dialogs_cache.lifespan():
+                yield
+        finally:
+            await sessions.close()
+
     app = api_mod.create_app(
         conn=conn,
         token=token,
@@ -406,18 +407,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         approve=args.approve,
         transport_factory=transport_factory,
         dialogs_provider=dialogs_cache.provider,
-        dialogs_refresh=dialogs_cache.refresh_now,
+        dialogs_refresh=dialogs_cache.refresh,
         master_key=master_key,
         login_client_factory=login_client_factory,
         sessions_dir=login_mod.SESSIONS_DIR,
         session_provider=current_session,
+        telegram_lifespan=telegram_lifespan,
     )
     print(f"http://{_lan_ip()}:{args.port}/?token={token}")
-    dialogs_cache.start()
-    try:
-        api_mod.serve(app, host=args.host, port=args.port)
-    finally:
-        dialogs_cache.stop()
+    api_mod.serve(app, host=args.host, port=args.port)
     return 0
 
 

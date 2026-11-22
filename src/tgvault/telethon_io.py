@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import os
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from copy import copy
 from io import BytesIO
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -127,8 +128,10 @@ class TelegramClient(BaseTelegramClient):
         ))
         try:
             auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
-            self._init_request.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
-            request = functions.InvokeWithLayerRequest(LAYER, self._init_request)
+            # Simultaneous downloads can import authorization on different DCs.
+            init_request = copy(self._init_request)
+            init_request.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
+            request = functions.InvokeWithLayerRequest(LAYER, init_request)
             paced = _PacedSender(sender.send, self.flood_policy)
             await self._with_flood_policy(lambda: paced.send(request))
         except BaseException:
@@ -203,19 +206,26 @@ class SavedSessionClient:
         api_id, api_hash = _api_credentials()
         self._path = Path(session_path).resolve()
         self._lease = None
+        self.expired = False
         self._session_string = self._path.read_text()
         self.client = TelegramClient(StringSession(self._session_string), api_id, api_hash, settings=settings)
 
     @asynccontextmanager
     async def guard(self) -> AsyncIterator[None]:
+        if self.expired:
+            raise SessionExpired()
         try:
             yield
         except (
             AuthKeyDuplicatedError, AuthKeyInvalidError, AuthKeyUnregisteredError,
             SessionExpiredError, SessionRevokedError, UserDeactivatedBanError, UserDeactivatedError,
         ) as exc:
-            retire_session(self._path, self._session_string)
+            self._retire()
             raise SessionExpired() from exc
+
+    def _retire(self) -> None:
+        self.expired = True
+        retire_session(self._path, self._session_string)
 
     async def connect(self) -> None:
         # Lock the stable pathname even if login replaces the session file.
@@ -252,7 +262,7 @@ class SavedSessionClient:
             me = await self.client.get_me()
             # Telethon returns None when get_me encounters an unauthorized key.
             if me is None:
-                retire_session(self._path, self._session_string)
+                self._retire()
                 raise SessionExpired()
             return me
 
@@ -260,6 +270,57 @@ class SavedSessionClient:
         async with self.guard():
             async for dialog in self.client.iter_dialogs():
                 yield dialog
+
+
+class SavedSessionPool:
+    """Own saved clients and their leases on the server's event loop."""
+
+    def __init__(self) -> None:
+        self._clients: dict[Path, SavedSessionClient] = {}
+        self._lock = asyncio.Lock()
+
+    async def connect(self, path: Path, settings: Settings | None) -> tuple[SavedSessionClient, float]:
+        path = path.resolve()
+        async with self._lock:
+            saved = self._clients.get(path)
+            if saved is not None:
+                try:
+                    unchanged = path.read_text() == saved._session_string
+                except FileNotFoundError:
+                    unchanged = False
+                is_connected = getattr(saved.client, "is_connected", None)
+                if unchanged and not saved.expired and (is_connected is None or is_connected()):
+                    policy = getattr(saved.client, "flood_policy", None)
+                    if policy is None:
+                        return saved, 0.0
+                    if settings is not None:
+                        policy.settings = settings
+                    return saved, policy.wait_seconds
+                if not unchanged:
+                    saved.expired = True
+                await saved.disconnect()
+                del self._clients[path]
+            try:
+                saved = SavedSessionClient(str(path), settings=settings)
+            except FileNotFoundError as exc:
+                raise SessionExpired() from exc
+            await saved.connect()
+            self._clients[path] = saved
+            return saved, 0.0
+
+    async def discard_expired(self, saved: SavedSessionClient) -> None:
+        if not saved.expired:
+            return
+        async with self._lock:
+            if self._clients.get(saved._path) is saved:
+                await saved.disconnect()
+                del self._clients[saved._path]
+
+    async def close(self) -> None:
+        async with self._lock, AsyncExitStack() as cleanup:
+            for saved in self._clients.values():
+                cleanup.push_async_callback(saved.disconnect)
+            self._clients.clear()
 
 
 class TelethonTransport:
@@ -274,13 +335,19 @@ class TelethonTransport:
     same reason. The caller closes the transport when the operation ends.
     """
 
-    def __init__(self, client: TelegramClient, *, channel: int | str | None = None,
-                 chat: int | str | None = None, saved_session: SavedSessionClient | None = None) -> None:
+    def __init__(self, client: TelegramClient | None, *, channel: int | str | None = None,
+                 chat: int | str | None = None, saved_session: SavedSessionClient | None = None,
+                 session_pool: SavedSessionPool | None = None, session_path: Path | None = None,
+                 settings: Settings | None = None) -> None:
         self._client = client
         self._session_guard = saved_session.guard if saved_session is not None else nullcontext
         self._channel = channel
         self._chat = chat
         self._saved_session = saved_session
+        self._session_pool = session_pool
+        self._session_path = session_path
+        self._settings = settings
+        self._wait_at_connect = 0.0
         self._connected = False
         self._peers: dict[int | str, Any] = {}
         self._dialog_peers: dict[int, Any] | None = None
@@ -296,14 +363,18 @@ class TelethonTransport:
     @classmethod
     def from_session_file(cls, session_path: str, *, channel: int | str | None = None,
                            chat: int | str | None = None,
-                           settings: Settings | None = None) -> "TelethonTransport":
+                           settings: Settings | None = None,
+                           session_pool: SavedSessionPool | None = None) -> "TelethonTransport":
+        if session_pool is not None:
+            return cls(None, channel=channel, chat=chat, session_pool=session_pool,
+                       session_path=Path(session_path), settings=settings)
         saved = SavedSessionClient(session_path, settings=settings)
         return cls(saved.client, channel=channel, chat=chat, saved_session=saved)
 
     @property
     def flood_wait_seconds(self) -> float:
         policy = getattr(self._client, "flood_policy", None)
-        return policy.wait_seconds if policy is not None else 0.0
+        return policy.wait_seconds - self._wait_at_connect if policy is not None else 0.0
 
     def _require_channel(self) -> int | str:
         if self._channel is None:
@@ -313,7 +384,14 @@ class TelethonTransport:
     async def connect(self) -> None:
         if self._connected:
             return
-        if self._saved_session is not None:
+        if self._session_pool is not None:
+            assert self._session_path is not None
+            self._saved_session, self._wait_at_connect = await self._session_pool.connect(
+                self._session_path, self._settings,
+            )
+            self._client = self._saved_session.client
+            self._session_guard = self._saved_session.guard
+        elif self._saved_session is not None:
             await self._saved_session.connect()
         else:
             try:
@@ -326,7 +404,10 @@ class TelethonTransport:
     async def disconnect(self) -> None:
         if self._connected:
             try:
-                if self._saved_session is not None:
+                if self._session_pool is not None:
+                    assert self._saved_session is not None
+                    await self._session_pool.discard_expired(self._saved_session)
+                elif self._saved_session is not None:
                     await self._saved_session.disconnect()
                 else:
                     await _disconnect(self._client)
@@ -334,6 +415,15 @@ class TelethonTransport:
                 self._connected = False
                 self._peers.clear()
                 self._dialog_peers = None
+
+    async def get_me(self) -> Any:
+        assert self._saved_session is not None
+        return await self._saved_session.get_me()
+
+    async def iter_dialogs(self) -> AsyncIterator:
+        assert self._saved_session is not None
+        async for dialog in self._saved_session.iter_dialogs():
+            yield dialog
 
     async def _resolve_peer(self, chat: int | str) -> Any:
         if chat in self._peers:

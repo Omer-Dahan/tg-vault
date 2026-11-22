@@ -33,7 +33,7 @@ SESSION_EXPIRED_MESSAGE = "חיבור הטלגרם אינו תקף עוד. יש 
 
 class SessionBusy(Exception):
     def __init__(self) -> None:
-        super().__init__("חיבור הטלגרם כבר בשימוש. יש להמתין לסיום הפעולה ולנסות שוב.")
+        super().__init__("חיבור הטלגרם כבר בשימוש בתוכנה אחרת או במופע אחר של TGVault. יש לסגור אותו ולנסות שוב.")
 
 
 class SessionExpired(Exception):

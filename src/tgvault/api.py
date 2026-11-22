@@ -21,7 +21,8 @@ import base64
 import json
 import logging
 import sqlite3
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from concurrent.futures import Future
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
 
@@ -382,6 +383,7 @@ def create_app(
     login_client_factory: Callable[[str], Any] | None = None,
     sessions_dir: str | Path | None = None,
     session_provider: Callable[[], Path] | None = None,
+    telegram_lifespan: Callable[[], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """Build the control API app.
 
@@ -396,12 +398,17 @@ def create_app(
     """
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        yield
-        if manager._task is not None and not manager._task.done():
-            manager._task.cancel()
-            await asyncio.gather(manager._task, return_exceptions=True)
-        if app.state.login_manager is not None:
-            await app.state.login_manager.close()
+        async with AsyncExitStack() as resources:
+            if telegram_lifespan is not None:
+                await resources.enter_async_context(telegram_lifespan())
+            try:
+                yield
+            finally:
+                if manager._task is not None and not manager._task.done():
+                    manager._task.cancel()
+                    await asyncio.gather(manager._task, return_exceptions=True)
+                if app.state.login_manager is not None:
+                    await app.state.login_manager.close()
 
     app = FastAPI(title="tgvault control API", lifespan=lifespan)
 
@@ -610,8 +617,10 @@ def create_app(
             if session_provider is not None:
                 session_provider()
             future = refresh()
-            if future is not None:
+            if isinstance(future, Future):
                 await asyncio.wrap_future(future)
+            elif future is not None:
+                await future
         provider = app.state.dialogs_provider
         return {"dialogs": provider() if provider else []}
 

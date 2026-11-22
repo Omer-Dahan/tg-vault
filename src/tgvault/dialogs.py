@@ -17,6 +17,7 @@ import json
 import logging
 import threading
 from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 
@@ -96,10 +97,39 @@ class DialogsCache:
         self._storage_path = Path(storage_path) if storage_path is not None else DEFAULT_STORAGE_PATH
         self._dialogs: list[dict[str, Any]] = self._load_snapshot()
         self._fetching = False
+        self._refresh_task: asyncio.Task[None] | None = None
         self._lock = threading.Lock()
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+
+    @asynccontextmanager
+    async def lifespan(self):
+        # The server shares its Telethon client with these fetches.
+        async def initial_refresh() -> None:
+            try:
+                await self.refresh()
+            except SessionBusy as exc:
+                logger.warning("%s", exc)
+            except (SessionExpired, Blocked):
+                pass
+
+        startup = asyncio.create_task(initial_refresh())
+        try:
+            yield
+        finally:
+            startup.cancel()
+            tasks = [startup]
+            if self._refresh_task is not None:
+                self._refresh_task.cancel()
+                tasks.append(self._refresh_task)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._refresh_task = None
+
+    async def refresh(self) -> None:
+        if self._refresh_task is None or self._refresh_task.done():
+            self._refresh_task = asyncio.create_task(self._refresh_coro(report_expired=True))
+        await asyncio.shield(self._refresh_task)
 
     def start(self) -> None:
         if self._thread is not None:

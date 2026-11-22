@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
+import sys
 from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
 
 from telethon import errors
@@ -75,10 +76,6 @@ def served_vault(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(login, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(dialogs, "DEFAULT_STORAGE_PATH", tmp_path / "dialogs.json")
-    monkeypatch.setattr(dialogs.DialogsCache, "start", lambda self: None)
-    stop_cache = getattr(dialogs.DialogsCache, "stop", lambda cache: None)
-    caches = []
-    monkeypatch.setattr(dialogs.DialogsCache, "stop", lambda cache: caches.append(cache), raising=False)
     monkeypatch.setattr(telethon_io, "TelethonLoginClient", lambda path, **kwargs: FakeLoginClient(path))
     monkeypatch.setattr(cli, "_lan_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
@@ -93,7 +90,7 @@ def served_vault(tmp_path, monkeypatch):
     used_sessions = []
     uploads = {}
 
-    def from_session_file(path, *, channel, chat, settings):
+    def from_session_file(path, *, channel, chat, settings, session_pool):
         session = Path(path)
         assert session.is_file()
         used_sessions.append(session.stem)
@@ -120,15 +117,12 @@ def served_vault(tmp_path, monkeypatch):
         )
         return client, used_sessions
 
-    yield start
-    for cache in caches:
-        stop_cache(cache)
+    return start
 
 
 PREVIEW = {"source_chat": 200, "min_id": 1, "max_id": 3}
 SCAN = {**PREVIEW, "target_channel": 2}
 ORIGINAL_TRANSPORT_FACTORY = telethon_io.TelethonTransport.from_session_file
-START_DIALOGS_CACHE = dialogs.DialogsCache.start
 
 
 async def assert_archive_flow(client, session_name):
@@ -310,7 +304,8 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
     monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: Client())
     monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
     monkeypatch.setattr(telethon_io.TelethonTransport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
-    async with client:
+    app = client._transport.app
+    async with app.router.lifespan_context(app), client:
         if failure == "network":
             with pytest.raises(OSError, match="network unavailable"):
                 await client.post("/api/range/preview", json=PREVIEW)
@@ -324,9 +319,10 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
                 assert session.read_text() == "new-key"
             else:
                 assert not session.exists()
-        assert disconnected == [True]
+        assert disconnected == ([] if failure == "network" else [True])
         status = await client.get("/api/init/status")
         assert status.json()["has_session"] is (failure != "revoked")
+    assert disconnected == [True]
 
 
 async def test_dialogs_refresh_retires_unauthorized_session(served_vault, monkeypatch):
@@ -335,8 +331,7 @@ async def test_dialogs_refresh_retires_unauthorized_session(served_vault, monkey
     session.write_text("dead-key")
     monkeypatch.setenv("TGVAULT_API_ID", "1")
     monkeypatch.setenv("TGVAULT_API_HASH", "fake")
-    monkeypatch.setattr(dialogs.DialogsCache, "start", START_DIALOGS_CACHE)
-    first_fetch_done = Event()
+    first_fetch_done = asyncio.Event()
 
     class Client:
         async def connect(self):
@@ -347,17 +342,20 @@ async def test_dialogs_refresh_retires_unauthorized_session(served_vault, monkey
             return None if first_fetch_done.is_set() else SimpleNamespace(id=1)
 
         async def iter_dialogs(self):
-            for dialog in []:
+            first_fetch_done.set()
+            for dialog in ():
                 yield dialog
 
         async def disconnect(self):
-            first_fetch_done.set()
+            pass
 
     monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: Client())
     monkeypatch.setattr(telethon_io, "StringSession", lambda value: value)
     client, _ = served_vault()
-    async with client:
-        assert await asyncio.to_thread(first_fetch_done.wait, 2)
+    monkeypatch.setattr(telethon_io.TelethonTransport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
+    app = client._transport.app
+    async with app.router.lifespan_context(app), client:
+        await asyncio.wait_for(first_fetch_done.wait(), 2)
         refresh = await client.post("/api/dialogs/refresh")
         assert refresh.status_code == 409
         assert refresh.json()["code"] == "session_expired"
@@ -366,12 +364,14 @@ async def test_dialogs_refresh_retires_unauthorized_session(served_vault, monkey
         assert not session.exists()
 
 
-async def test_demo_verifies_uploads_over_its_only_connection(served_vault, monkeypatch):
+async def test_browser_operations_share_one_connection(served_vault, monkeypatch):
     session = login.SESSIONS_DIR / "alice.session"
     session.parent.mkdir()
     session.write_text("fake-key")
     monkeypatch.setenv("TGVAULT_API_ID", "1")
     monkeypatch.setenv("TGVAULT_API_HASH", "fake")
+    fetching = asyncio.Event()
+    finish_refresh = asyncio.Event()
     clients = []
     messages = [FakeMessage(i, data=bytes([i])) for i in range(1, 4)]
     uploads = {}
@@ -392,8 +392,14 @@ async def test_demo_verifies_uploads_over_its_only_connection(served_vault, monk
         async def get_input_entity(self, chat):
             return chat
 
-        async def get_dialogs(self, **kwargs):
-            return []
+        async def get_me(self):
+            return SimpleNamespace(id=1)
+
+        async def iter_dialogs(self):
+            fetching.set()
+            await finish_refresh.wait()
+            for dialog in ():
+                yield dialog
 
         async def iter_messages(self, chat, **kwargs):
             assert chat == SCAN["source_chat"]
@@ -419,11 +425,82 @@ async def test_demo_verifies_uploads_over_its_only_connection(served_vault, monk
     monkeypatch.setattr(telethon_io, "StringSession", str)
     client, _ = served_vault()
     monkeypatch.setattr(telethon_io.TelethonTransport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
-    async with client:
-        response = await client.post("/api/demo", json=SCAN)
+    app = client._transport.app
+    async with app.router.lifespan_context(app), client:
+        try:
+            await asyncio.wait_for(fetching.wait(), 2)
+            response, preview, settings = await asyncio.gather(
+                client.post("/api/demo", json=SCAN),
+                client.post("/api/range/preview", json=PREVIEW),
+                client.get("/api/settings"),
+            )
+            assert response.status_code == preview.status_code == settings.status_code == 200, (
+                response.text, preview.text, settings.text,
+            )
+            assert clients[0].connected
+            assert (await client.post("/api/range/preview", json=PREVIEW)).status_code == 200
+        finally:
+            finish_refresh.set()
 
     assert response.status_code == 200, response.text
     assert response.json()["passed"]
     assert len(clients) == 1
     assert clients[0].connections == 1
     assert not clients[0].connected
+
+
+
+async def test_external_holder_is_reported_and_server_recovers(served_vault, monkeypatch):
+    session = login.SESSIONS_DIR / "alice.session"
+    session.parent.mkdir()
+    session.write_text("fake-key")
+    lease = session.with_suffix(".session.lock")
+    monkeypatch.setenv("TGVAULT_API_ID", "1")
+    monkeypatch.setenv("TGVAULT_API_HASH", "fake")
+
+    class Client:
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def get_me(self):
+            return SimpleNamespace(id=1)
+
+        async def iter_dialogs(self):
+            for dialog in ():
+                yield dialog
+
+    monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: Client())
+    monkeypatch.setattr(telethon_io, "StringSession", str)
+    client, _ = served_vault()
+    monkeypatch.setattr(telethon_io.TelethonTransport, "from_session_file", ORIGINAL_TRANSPORT_FACTORY)
+    holder = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import fcntl, sys; lease = open(sys.argv[1], 'a'); "
+        "fcntl.flock(lease, fcntl.LOCK_EX); print('ready', flush=True); sys.stdin.read()",
+        str(lease), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert await asyncio.wait_for(holder.stdout.readline(), 5) == b"ready\n"
+        app = client._transport.app
+        async with app.router.lifespan_context(app), client:
+            refresh = await client.post("/api/dialogs/refresh")
+            assert refresh.status_code == 409
+            assert "בתוכנה אחרת או במופע אחר" in refresh.json()["detail"]
+            assert (await client.get("/api/state")).status_code == 200
+
+            holder.stdin.close()
+            await asyncio.wait_for(holder.wait(), 5)
+            assert (await client.post("/api/dialogs/refresh")).status_code == 200
+            with lease.open("a") as probe:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with lease.open("a") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        if holder.returncode is None:
+            holder.kill()
+            await holder.wait()
