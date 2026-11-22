@@ -29,6 +29,7 @@ from typing import Any
 from . import accounts as accounts_mod
 from . import limits as limits_mod
 from . import store as store_mod
+from .message_range import validate_scan_range
 
 RANGE_SIZE = 200
 
@@ -70,6 +71,7 @@ def ensure_ranges(conn: sqlite3.Connection, job_id: str, *, min_id: int, max_id:
     ).fetchone()["c"]
     if existing:
         return
+    validate_scan_range(min_id, max_id)
     now = int(time.time())
     start = min_id
     while start <= max_id:

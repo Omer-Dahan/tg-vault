@@ -10,6 +10,7 @@ No network access: the underlying `TelegramClient` is a stand-in that records
 calls and returns canned messages.
 """
 import os
+import struct
 
 import pytest
 
@@ -57,8 +58,10 @@ class FakeClient:
 
     async def iter_messages(self, chat, min_id=0, max_id=0, **kwargs):
         self.iter_messages_calls.append(chat)
+        struct.pack("<i", max_id)  # Telethon sends this bound as a signed offset.
         for message in self._messages_by_chat.get(chat, []):
-            yield message
+            if message.id > min_id and (not max_id or message.id < max_id):
+                yield message
 
 
 @pytest.mark.asyncio
@@ -105,3 +108,17 @@ async def test_iter_messages_filename_is_none_without_a_file():
     [seen] = [m async for m in transport.iter_messages(SOURCE_CHAT)]
 
     assert seen.filename is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_id", [200, 2**31 - 1])
+async def test_iter_messages_includes_the_last_id(last_id):
+    edge = FakeMessage(last_id, file=FakeFile("edge.bin"))
+    client = FakeClient({SOURCE_CHAT: [FakeMessage(last_id - 1), edge]})
+    transport = telethon_io.TelethonTransport(client, chat=SOURCE_CHAT)
+
+    seen = [m async for m in transport.iter_messages(SOURCE_CHAT, min_id=last_id, max_id=last_id)]
+
+    assert seen == [edge]
+    assert seen[0].filename == "edge.bin"
+    assert client.iter_messages_calls == [SOURCE_CHAT]

@@ -14,6 +14,21 @@ import {
 import DemoPanel from "@/components/DemoPanel";
 
 const FORM_STORAGE_KEY = "tgvault_form";
+const MAX_MESSAGE_ID = 2_147_483_647;
+const MAX_SCAN_SPAN = 100_000;
+
+function scanRangeError(minId: string, maxId: string): string | null {
+  for (const [value, label] of [[minId, "ID מזערי"], [maxId, "ID מרבי"]]) {
+    if (!/^[0-9]+$/.test(value) || Number(value) < 1 || Number(value) > MAX_MESSAGE_ID) {
+      return `${label} חייב להיות מספר שלם בין 1 ל־2,147,483,647`;
+    }
+  }
+  if (Number(maxId) < Number(minId)) return "ID מרבי חייב להיות גדול או שווה ל־ID מזערי";
+  if (Number(maxId) - Number(minId) + 1 > MAX_SCAN_SPAN) {
+    return "יש להקטין את הערך בשדה ID מרבי. הטווח מוגבל ל־100,000 מזהים";
+  }
+  return null;
+}
 
 interface StoredForm {
   sourceChat: string;
@@ -58,7 +73,6 @@ export default function JobPanel({
   onSourceChatChange,
   targetChannel,
   onTargetChannelChange,
-  vaultInitialized,
 }: {
   config: ApiConfig;
   job: JobRecord | null;
@@ -67,7 +81,6 @@ export default function JobPanel({
   onSourceChatChange: (value: string) => void;
   targetChannel: string;
   onTargetChannelChange: (value: string) => void;
-  vaultInitialized: boolean;
 }) {
   const [minId, setMinId] = useState("");
   const [maxId, setMaxId] = useState("");
@@ -103,16 +116,11 @@ export default function JobPanel({
     window.localStorage.setItem(FORM_STORAGE_KEY, JSON.stringify(stored));
   }, [restored, sourceChat, targetChannel, minId, maxId, senderId]);
 
-  useEffect(() => {
-    if (vaultInitialized && minId === "" && maxId === "") {
-      setMinId("0");
-      setMaxId("9999999999");
-    }
-  }, [vaultInitialized, minId, maxId]);
+  const rangeError = scanRangeError(minId, maxId);
 
   useEffect(() => {
-    if (!sourceChat || !minId || !maxId) {
-      setRangePreview(null);
+    setRangePreview(null);
+    if (!sourceChat || rangeError) {
       return;
     }
     let cancelled = false;
@@ -132,7 +140,7 @@ export default function JobPanel({
     return () => {
       cancelled = true;
     };
-  }, [config, sourceChat, minId, maxId, senderId]);
+  }, [config, sourceChat, minId, maxId, senderId, rangeError]);
 
   const hasActiveJob =
     job !== null && (job.status === "running" || job.status === "paused" || isBlockedStatus(job.status));
@@ -280,7 +288,11 @@ export default function JobPanel({
         <p className="text-xs text-[var(--text-muted)]">{missingLabel}</p>
       )}
 
-      {!hasActiveJob && rangePreview && (
+      {!hasActiveJob && (minId || maxId) && rangeError && (
+        <p role="alert" className="text-sm text-[var(--danger)]">{rangeError}</p>
+      )}
+
+      {!hasActiveJob && rangePreview && !rangeError && (
         <p className="text-xs text-[var(--text-muted)]">
           בטווח: {rangePreview.mine} קבצים שלך, {rangePreview.bot} של הבוט
         </p>
@@ -293,6 +305,7 @@ export default function JobPanel({
           targetChannel={targetChannel}
           minId={minId}
           maxId={maxId}
+          rangeValid={rangeError === null}
           senderId={senderId}
           onResult={(passed, chat) => setDemoPassedChat(passed ? chat : null)}
         />
@@ -303,7 +316,7 @@ export default function JobPanel({
           <>
             <button
               type="button"
-              disabled={busy || !demoPassed}
+              disabled={busy || !demoPassed || rangeError !== null}
               onClick={handleStart}
               className="min-h-11 rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
             >

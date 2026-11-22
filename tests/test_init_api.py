@@ -178,8 +178,8 @@ async def test_missing_channel_returns_400_and_writes_nothing(conn, client_facto
     assert store.meta_get(conn, "kdf_salt") is None
 
 
-def test_dialogs_provider_returns_empty_with_no_session():
+def test_dialogs_provider_returns_empty_with_no_session(tmp_path):
     from tgvault import dialogs as dialogs_mod
 
-    cache = dialogs_mod.DialogsCache(lambda: None, refresh_interval=0.01)
+    cache = dialogs_mod.DialogsCache(lambda: None, storage_path=tmp_path / "dialogs.json")
     assert cache.provider() == []

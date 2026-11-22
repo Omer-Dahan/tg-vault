@@ -9,6 +9,7 @@ export default function DemoPanel({
   targetChannel,
   minId,
   maxId,
+  rangeValid,
   senderId,
   onResult,
 }: {
@@ -17,6 +18,7 @@ export default function DemoPanel({
   targetChannel: string;
   minId: string;
   maxId: string;
+  rangeValid: boolean;
   senderId?: string;
   onResult?: (passed: boolean, sourceChat: string) => void;
 }) {
@@ -54,7 +56,7 @@ export default function DemoPanel({
 
       <button
         type="button"
-        disabled={busy || !sourceChat || !targetChannel}
+        disabled={busy || !sourceChat || !targetChannel || !rangeValid}
         onClick={handleRunDemo}
         className="rounded-md border border-[var(--accent)] bg-[var(--accent)] min-h-11 px-4 py-2 text-base font-medium text-[#0b1310] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >

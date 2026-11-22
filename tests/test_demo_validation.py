@@ -76,7 +76,7 @@ async def test_range_preview_returns_400_on_missing_entity(conn, client_factory)
         resp = await client.post(
             "/api/range/preview",
             headers=auth_headers(),
-            json={"source_chat": SOURCE_CHAT},
+            json={"source_chat": SOURCE_CHAT, "min_id": 1, "max_id": 3},
         )
         assert resp.status_code == 400
         assert resp.json()["detail"] == CHAT_NOT_FOUND_MESSAGE

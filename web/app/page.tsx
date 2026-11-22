@@ -96,7 +96,6 @@ export default function Home() {
           onSourceChatChange={setSourceChat}
           targetChannel={targetChannel}
           onTargetChannelChange={setTargetChannel}
-          vaultInitialized={initialized === true}
         />
         <SettingsPanel config={config} />
         <div className="flex-1" />

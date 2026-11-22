@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from tgvault import chunker, demo, limits, store
+from tgvault import archive, chunker, demo, limits, store
 from tgvault.api import create_app
 
 TOKEN = "s3cr3t"
@@ -251,3 +251,42 @@ async def test_events_sse_emits_at_least_two_frames(conn):
     finally:
         server.should_exit = True
         await server_task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/api/job/start", "/api/range/preview", "/api/demo"])
+@pytest.mark.parametrize(("min_id", "max_id", "field"), [
+    (2, 1, "ID מרבי"),
+    (-1, 1, "ID מזערי"),
+    ("oops", 1, "ID מזערי"),
+    (True, 1, "ID מזערי"),
+    (1, None, "ID מרבי"),
+    (1, 2**31, "ID מרבי"),
+    (1, 100_001, "ID מרבי"),
+])
+async def test_invalid_scan_range_is_rejected_before_planning_or_telegram(
+    conn, client_factory, monkeypatch, endpoint, min_id, max_id, field,
+):
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("Invalid range reached planning or transport creation")
+
+    monkeypatch.setattr(archive, "ensure_ranges", unexpected_call)
+    demo._mark_demo_passed(conn, SOURCE_CHAT)
+    limits.Settings(window_enabled=False).save(conn)
+    app = create_app(
+        conn=conn, token=TOKEN, accounts=[], approve=True, master_key=MASTER_KEY,
+        transport_factory=unexpected_call,
+    )
+    async with client_factory(app) as client:
+        response = await client.post(
+            endpoint, headers=auth_headers(),
+            json={"source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+                  "min_id": min_id, "max_id": max_id},
+        )
+        assert response.status_code == 400
+        assert field in response.json()["detail"]
+        state = await client.get("/api/state", headers=auth_headers())
+        assert state.status_code == 200
+        assert state.json()["job"] is None
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM job_ranges").fetchone()[0] == 0

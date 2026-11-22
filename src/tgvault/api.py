@@ -40,10 +40,20 @@ from . import demo as demo_mod
 from . import limits as limits_mod
 from . import login as login_mod
 from . import store as store_mod
+from .message_range import validate_scan_range
 
 INIT_KDF_T, INIT_KDF_M, INIT_KDF_P = 3, 65536, 4
 MIN_PASSPHRASE_LEN = 12
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
+
+
+def _scan_bounds(body: dict[str, Any]) -> tuple[int, int]:
+    min_id, max_id = body.get("min_id"), body.get("max_id")
+    try:
+        validate_scan_range(min_id, max_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return min_id, max_id
 
 
 def _is_entity_not_found(exc: Exception) -> bool:
@@ -492,6 +502,7 @@ def create_app(
 
     @app.post("/api/range/preview")
     async def range_preview(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+        min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
             raise HTTPException(503, "no transport configured for preview")
         transport = transport_factory()
@@ -499,7 +510,7 @@ def create_app(
         sender_id = body.get("sender_id")
         try:
             async for message in transport.iter_messages(
-                body["source_chat"], min_id=body.get("min_id"), max_id=body.get("max_id"),
+                body["source_chat"], min_id=min_id, max_id=max_id,
             ):
                 if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
                     continue
@@ -547,13 +558,14 @@ def create_app(
     @app.post("/api/demo")
     async def run_demo(body: dict[str, Any], _: None = Depends(check_token),
                         __: None = Depends(require_approve), ___: None = Depends(require_unlocked)) -> dict[str, Any]:
+        min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
             raise HTTPException(503, "job runner has no transport configured")
         transport = transport_factory(chat=body["source_chat"])
         try:
             return await demo_mod.run_demo(
                 conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
-                master_key=app.state.master_key, min_id=body["min_id"], max_id=body["max_id"],
+                master_key=app.state.master_key, min_id=min_id, max_id=max_id,
                 sender_id=body.get("sender_id"),
                 verify_transport_factory=lambda: transport_factory(),
             )
@@ -567,11 +579,12 @@ def create_app(
     @app.post("/api/job/start")
     async def job_start(body: dict[str, Any], _: None = Depends(check_token),
                          __: None = Depends(require_approve)) -> dict[str, Any]:
+        min_id, max_id = _scan_bounds(body)
         if not demo_mod.is_demo_passed(conn, body["source_chat"]):
             raise HTTPException(409, "demo has not passed for this chat; run the 3-file demo first")
         return manager.start(
             source_chat=body["source_chat"], target_channel=body["target_channel"],
-            min_id=body["min_id"], max_id=body["max_id"], sender_id=body.get("sender_id"),
+            min_id=min_id, max_id=max_id, sender_id=body.get("sender_id"),
         )
 
     @app.post("/api/job/pause")

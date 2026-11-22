@@ -58,8 +58,8 @@ export interface DialogsResponse {
 
 export interface RangePreviewRequest {
   source_chat: number;
-  min_id?: number;
-  max_id?: number;
+  min_id: number;
+  max_id: number;
   sender_id?: number;
 }
 

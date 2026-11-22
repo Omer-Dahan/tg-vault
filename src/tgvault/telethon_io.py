@@ -21,6 +21,7 @@ from telethon.sessions import StringSession
 
 from . import accounts as accounts_mod
 from .login import SessionPasswordNeededError
+from .message_range import MAX_MESSAGE_ID
 
 
 class ConfigError(Exception):
@@ -177,9 +178,11 @@ class TelethonTransport:
     async def iter_messages(self, chat: int, min_id: int | None = None,
                              max_id: int | None = None, **kwargs: Any) -> AsyncIterator:
         await self.connect()
+        # Telethon uses exclusive bounds. At the ID ceiling, omit the upper
+        # bound because its exclusive offset would overflow a signed int.
         call_kwargs = dict(
-            min_id=(min_id - 1) if min_id is not None else 0,
-            max_id=(max_id + 1) if max_id is not None else 0,
+            min_id=max(0, min_id - 1) if min_id is not None else 0,
+            max_id=(max_id + 1) if max_id is not None and max_id != MAX_MESSAGE_ID else 0,
             **kwargs,
         )
         try:
