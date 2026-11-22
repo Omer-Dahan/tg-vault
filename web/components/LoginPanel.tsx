@@ -88,7 +88,7 @@ export default function LoginPanel({
 
   return (
     <section className="border-b border-[var(--border)] p-4">
-      <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+      <h2 className="mb-3 text-xs font-semibold tracking-wide text-[var(--text-muted)]">
         {onLoggedIn ? "התחברות לטלגרם" : "הוספת חשבון"}
       </h2>
 
@@ -125,6 +125,9 @@ export default function LoginPanel({
             value={code}
             onChange={(e) => setCode(e.target.value)}
             placeholder="קוד מטלגרם"
+            dir="ltr"
+            inputMode="numeric"
+            autoComplete="one-time-code"
           />
           <button
             type="button"
@@ -170,7 +173,7 @@ export default function LoginPanel({
         </div>
       )}
 
-      {error && <p className="mt-2 text-sm text-[var(--danger)]">{error}</p>}
+      {error && <p role="alert" className="mt-2 break-words text-sm text-[var(--danger)]">{error}</p>}
     </section>
   );
 }

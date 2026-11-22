@@ -14,8 +14,8 @@ import LoginPanel from "@/components/LoginPanel";
 function AccountRow({ account }: { account: AccountInfo }) {
   return (
     <li className="flex items-center justify-between gap-3 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2">
-      <div className="flex flex-col">
-        <span className="text-sm font-medium text-[var(--text)]">
+      <div className="flex min-w-0 flex-col">
+        <span className="break-all text-sm font-medium text-[var(--text)]">
           {account.id}
         </span>
         <span className="text-xs text-[var(--text-muted)]">
@@ -29,14 +29,14 @@ function AccountRow({ account }: { account: AccountInfo }) {
 function DialogBadge({ dialog }: { dialog: DialogInfo }) {
   if (dialog.is_bot) {
     return (
-      <span className="shrink-0 rounded-sm border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+      <span className="shrink-0 rounded-sm border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 text-xs font-medium text-[var(--text-muted)]">
         של הבוט
       </span>
     );
   }
   if (dialog.is_mine) {
     return (
-      <span className="shrink-0 rounded-sm border border-[var(--accent)] bg-[var(--panel)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+      <span className="shrink-0 rounded-sm border border-[var(--accent)] bg-[var(--panel)] px-1.5 py-0.5 text-xs font-medium text-[var(--accent)]">
         שלי
       </span>
     );
@@ -115,7 +115,7 @@ export default function Sidebar({
         <LoginPanel config={config} />
 
         <section className="border-b border-[var(--border)] p-4">
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+          <h2 className="mb-3 text-xs font-semibold tracking-wide text-[var(--text-muted)]">
             חשבונות
           </h2>
           <ul className="flex flex-col gap-2">
@@ -130,7 +130,7 @@ export default function Sidebar({
 
         <section className="border-b border-[var(--border)] p-4">
           <div className="mb-3 flex items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+            <h2 className="text-xs font-semibold tracking-wide text-[var(--text-muted)]">
               צ׳אטים למקור
             </h2>
             <button
@@ -151,11 +151,11 @@ export default function Sidebar({
                     type="button"
                     onClick={() => onPick?.(dialog)}
                     className={
-                      "flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)] " +
+                      "flex min-h-11 w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)] " +
                       (selected ? "bg-[var(--panel-raised)] ring-1 ring-[var(--accent)]" : "")
                     }
                   >
-                    <span className="truncate text-sm text-[var(--text)]">
+                    <span className="min-w-0 truncate text-sm text-[var(--text)]">
                       {dialog.title}
                     </span>
                     <DialogBadge dialog={dialog} />
@@ -170,7 +170,7 @@ export default function Sidebar({
         </section>
 
         <section className="p-4">
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+          <h2 className="mb-3 text-xs font-semibold tracking-wide text-[var(--text-muted)]">
             ערוצי יעד
           </h2>
           <ul className="flex flex-col gap-1">
@@ -184,11 +184,11 @@ export default function Sidebar({
                       type="button"
                       onClick={() => onPickTarget?.(dialog)}
                       className={
-                        "flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)] " +
+                        "flex min-h-11 w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-right transition-colors hover:bg-[var(--panel-raised)] " +
                         (selected ? "bg-[var(--panel-raised)] ring-1 ring-[var(--accent)]" : "")
                       }
                     >
-                      <span className="truncate text-sm text-[var(--text)]">
+                      <span className="min-w-0 truncate text-sm text-[var(--text)]">
                         {dialog.title}
                       </span>
                       <DialogBadge dialog={dialog} />

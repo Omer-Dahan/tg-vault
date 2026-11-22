@@ -65,7 +65,7 @@ export default function Home() {
 
   if (initialized === false) {
     return (
-      <div className="flex h-screen items-center justify-center overflow-y-auto">
+      <div className="flex min-h-dvh items-center justify-center">
         <InitPanel
           config={config}
           onInitialized={() => {
@@ -80,12 +80,12 @@ export default function Home() {
   }
 
   if (initialized === null || (initialized && unlocked === null)) {
-    return <div className="h-screen" />;
+    return <div className="h-dvh" />;
   }
 
   if (initialized && unlocked === false) {
     return (
-      <div className="flex h-screen items-center justify-center overflow-y-auto">
+      <div className="flex min-h-dvh items-center justify-center">
         <UnlockPanel config={config} onUnlocked={refreshState} />
       </div>
     );
@@ -93,7 +93,7 @@ export default function Home() {
 
   if (hasSession === false) {
     return (
-      <div className="flex h-screen items-center justify-center overflow-y-auto">
+      <div className="flex min-h-dvh items-center justify-center">
         <div className="w-full max-w-sm">
           {job?.status === "session_expired" && (
             <p role="status" className="px-4 text-sm text-[var(--danger)]">{job.error}</p>
@@ -105,7 +105,7 @@ export default function Home() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-y-auto md:flex-row md:overflow-hidden">
+    <div className="flex h-dvh flex-col overflow-y-auto md:flex-row md:overflow-hidden">
       <Sidebar
         config={config}
         onPick={(dialog) => setSourceChat(String(dialog.id))}
@@ -113,7 +113,7 @@ export default function Home() {
         sourceChat={sourceChat}
         targetChannel={targetChannel}
       />
-      <main className="flex min-w-0 w-full flex-1 flex-col">
+      <main className="scrollbar-thin flex min-w-0 w-full flex-1 flex-col md:overflow-y-auto">
         <JobPanel
           config={config}
           job={job}

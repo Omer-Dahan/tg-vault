@@ -54,7 +54,7 @@ export default function UnlockPanel({
         פתח
       </button>
 
-      {error && <p className="text-sm text-[var(--danger)]">{error}</p>}
+      {error && <p role="alert" className="break-words text-sm text-[var(--danger)]">{error}</p>}
     </div>
   );
 }

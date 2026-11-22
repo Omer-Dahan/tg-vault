@@ -23,18 +23,18 @@ export default function LogPanel({ config }: { config: ApiConfig }) {
 
   return (
     <details
-      className="border-t border-[var(--border)] px-4 py-3"
+      className="border-b border-[var(--border)] bg-[var(--panel)] p-4 md:p-6"
       onToggle={(event) => {
         if ((event.currentTarget as HTMLDetailsElement).open) load();
       }}
     >
       <summary className="min-h-11 cursor-pointer text-sm font-medium">יומן פעולות טלגרם</summary>
-      <div className="flex flex-col gap-2">
+      <div className="mt-3 flex flex-col gap-3">
         <button
           type="button"
           onClick={load}
           disabled={busy}
-          className="min-h-11 w-full self-start rounded border border-[var(--border)] px-3 text-sm md:w-auto"
+          className="min-h-11 w-full self-start rounded-md border border-[var(--border)] px-3 text-sm md:w-auto"
         >
           {busy ? "טוען…" : "רענן"}
         </button>

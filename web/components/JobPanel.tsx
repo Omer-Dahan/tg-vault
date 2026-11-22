@@ -64,6 +64,26 @@ function statusLabel(status: JobRecord["status"]): string {
   }
 }
 
+function statusTone(status: JobStatus): string {
+  switch (status) {
+    case "running":
+    case "done":
+      return "border-[var(--accent)] text-[var(--accent)]";
+    case "error":
+    case "blocked":
+    case "session_expired":
+      return "border-[var(--danger)] text-[var(--danger)]";
+    case "paused":
+    case "stopping":
+    case "waiting":
+    case "quota":
+    case "interrupted":
+      return "border-[var(--warn)] text-[var(--warn)]";
+    default:
+      return "border-[var(--border)] text-[var(--text-muted)]";
+  }
+}
+
 function isBlockedStatus(status: JobStatus): boolean {
   return status === "quota" || status === "waiting" || status === "blocked";
 }
@@ -194,7 +214,7 @@ export default function JobPanel({
       <div className="flex items-center justify-between">
         <h1 className="text-lg font-semibold text-[var(--text)]">ארכוב</h1>
         {job && (
-          <span className="rounded-sm border border-[var(--border)] px-2 py-1 text-xs font-medium text-[var(--text-muted)]">
+          <span className={`shrink-0 rounded-sm border px-2 py-1 text-xs font-medium ${statusTone(job.status)}`}>
             {statusLabel(job.status)}
           </span>
         )}
@@ -208,7 +228,7 @@ export default function JobPanel({
               className="w-full min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={sourceChat}
               onChange={(e) => onSourceChatChange(e.target.value)}
-              placeholder="בחר מהרשימה מימין"
+              placeholder="בחר מהרשימה"
               dir="ltr"
               inputMode="numeric"
             />
@@ -219,7 +239,7 @@ export default function JobPanel({
               className="min-h-11 rounded-md border border-[var(--border)] bg-[var(--panel-raised)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
               value={targetChannel}
               onChange={(e) => onTargetChannelChange(e.target.value)}
-              placeholder="בחר מהרשימה מימין"
+              placeholder="בחר מהרשימה"
               dir="ltr"
               inputMode="numeric"
             />
@@ -282,7 +302,7 @@ export default function JobPanel({
 
       {job && isBlockedStatus(job.status) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--danger)] bg-[var(--danger)]/10 p-3">
-          <p className="text-sm text-[var(--danger)]">
+          <p className="min-w-0 break-words text-sm text-[var(--danger)]">
             {job.error ?? "הארכיון הושהה"}
           </p>
           <button
@@ -297,7 +317,7 @@ export default function JobPanel({
       )}
 
       {job?.error && !isBlockedStatus(job.status) && (
-        <p className="text-sm text-[var(--danger)]">{job.error}</p>
+        <p role="alert" className="break-words text-sm text-[var(--danger)]">{job.error}</p>
       )}
 
       {!hasActiveJob && missingLabel && (
@@ -374,7 +394,7 @@ export default function JobPanel({
         )}
       </div>
 
-      {error && <p className="text-sm text-[var(--danger)]">{error}</p>}
+      {error && <p role="alert" className="break-words text-sm text-[var(--danger)]">{error}</p>}
     </section>
   );
 }

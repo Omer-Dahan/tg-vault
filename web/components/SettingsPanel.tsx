@@ -229,7 +229,7 @@ export default function SettingsPanel({ config }: { config: ApiConfig }) {
         {saved && <span className="text-xs text-[var(--accent)]">נשמר</span>}
       </div>
 
-      {error && <p className="text-sm text-[var(--danger)]">{error}</p>}
+      {error && <p role="alert" className="break-words text-sm text-[var(--danger)]">{error}</p>}
     </section>
   );
 }
