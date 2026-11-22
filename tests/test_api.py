@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 
 import httpx
 import pytest
@@ -147,7 +148,6 @@ async def test_job_start_rejected_without_approve(conn, client_factory):
 @pytest.mark.asyncio
 async def test_job_start_pause_resume_stop_without_network(conn, client_factory):
     chunk_size = store.pinned_chunk_size(conn)
-    import os
     transport = FakeTransport([
         FakeMessage(1, data=os.urandom(chunk_size)),
         FakeMessage(2, data=os.urandom(chunk_size)),
@@ -194,7 +194,6 @@ async def test_events_sse_emits_at_least_two_frames(conn):
     # live, never-ending SSE stream. A real (loopback-only) socket is needed
     # to see frames arrive progressively; this still never touches Telegram
     # or any other real network, just 127.0.0.1.
-    import os
 
     import uvicorn
 
@@ -290,3 +289,45 @@ async def test_invalid_scan_range_is_rejected_before_planning_or_telegram(
         assert state.json()["job"] is None
         assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM job_ranges").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_job_uses_same_chunk_quota_as_usage_endpoint(conn, client_factory):
+    size = store.pinned_chunk_size(conn)
+    first_file = os.urandom(size + 1)
+    transport = FakeTransport([
+        FakeMessage(1, data=first_file),
+        FakeMessage(2, data=first_file),
+        FakeMessage(3, data=b"another file"),
+    ])
+    demo._mark_demo_passed(conn, SOURCE_CHAT)
+    limits.Settings(
+        messages_per_day=2, window_enabled=False, delay_min_s=0, delay_max_s=0,
+    ).save(conn)
+    app = make_app(conn, approve=True, transport=transport)
+    async with client_factory(app) as client:
+        resp = await client.post(
+            "/api/job/start", headers=auth_headers(),
+            json={
+                "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+                "min_id": 1, "max_id": 3,
+            },
+        )
+        assert resp.status_code == 200
+        async with asyncio.timeout(3):
+            while True:
+                state = await client.get("/api/state", headers=auth_headers())
+                job = state.json()["job"]
+                if job["status"] != "running":
+                    break
+                await asyncio.sleep(0.01)
+        assert job["status"] == "quota"
+        assert "נותרו 0 הודעות" in job["error"]
+        usage = await client.get("/api/usage", headers=auth_headers())
+        assert usage.json()["usage_today"] == {
+            "bytes": sum(map(len, transport.sent_payloads)), "messages": 2,
+        }
+        assert len(transport.sent_payloads) == 2
+        assert [row["message_id"] for row in conn.execute(
+            "SELECT message_id FROM processed_messages ORDER BY message_id"
+        )] == [1, 2]

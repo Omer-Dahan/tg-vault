@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from tgvault import chunker, store
+from tgvault import chunker, store, limits
 from tgvault.api import create_app
 
 TOKEN = "s3cr3t"
@@ -56,7 +56,9 @@ def conn(tmp_path, monkeypatch):
 
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
     monkeypatch.setattr(login_mod, "SESSIONS_DIR", tmp_path / "sessions")
-    return store.connect(tmp_path / "index.db")
+    conn = store.connect(tmp_path / "index.db")
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
+    return conn
 
 
 def auth_headers():

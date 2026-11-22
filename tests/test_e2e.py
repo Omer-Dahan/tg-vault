@@ -8,7 +8,7 @@ import os
 
 import pytest
 
-from tgvault import archive, chunker, crypto, manifest as manifest_mod, restore, store
+from tgvault import archive, chunker, crypto, manifest as manifest_mod, restore, store, limits
 
 SOURCE_CHAT = 100
 TARGET_CHANNEL = -1001111111111
@@ -59,7 +59,9 @@ class FakeTransport:
 @pytest.fixture()
 def conn(tmp_path, monkeypatch):
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
-    return store.connect(tmp_path / "index.db")
+    conn = store.connect(tmp_path / "index.db")
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
+    return conn
 
 
 @pytest.mark.asyncio

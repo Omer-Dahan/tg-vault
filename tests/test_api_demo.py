@@ -56,7 +56,9 @@ class FakeTransport:
 @pytest.fixture()
 def conn(tmp_path, monkeypatch):
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
-    return store.connect(tmp_path / "index.db")
+    conn = store.connect(tmp_path / "index.db")
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
+    return conn
 
 
 def auth_headers():
@@ -134,7 +136,6 @@ async def test_full_job_refused_until_demo_passes_then_allowed(conn, client_fact
         FakeMessage(2, data=os.urandom(chunk_size), filename="b.bin"),
         FakeMessage(3, data=os.urandom(chunk_size), filename="c.bin"),
     ])
-    limits.Settings(window_enabled=False).save(conn)
     app = make_app(conn, transport=transport)
     async with client_factory(app) as client:
         resp = await client.post(

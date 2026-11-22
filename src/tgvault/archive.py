@@ -150,38 +150,33 @@ def _is_wanted(message: Any, sender_id: int | None) -> bool:
 async def _store_with_flood_handling(conn: sqlite3.Connection, transport, path: Path,
                                       master_key: bytes, target_channel: int, *, name: str,
                                       source_chat: int, source_msg_id: int,
-                                      settings: limits_mod.Settings | None) -> dict[str, Any]:
+                                      settings: limits_mod.Settings) -> dict[str, Any]:
     """Wraps `store.store_file`, converting a transport `FloodWait`/`PeerFloodError`
     into either a slept-and-retried send or a `limits.Blocked` that stops the job."""
-    flood_wait_max_s = settings.flood_wait_max_s if settings is not None else limits_mod.Settings().flood_wait_max_s
-    try:
-        return await store_mod.store_file(
-            conn, transport, path, master_key, target_channel,
-            name=name, source_chat=source_chat, source_msg_id=source_msg_id,
-        )
-    except accounts_mod.FloodWait as exc:
-        if exc.seconds > flood_wait_max_s:
-            raise limits_mod.Blocked(
-                f"flood wait of {exc.seconds}s exceeds the configured limit; "
-                "pause this account and retry manually later"
-            ) from exc
-        jitter = random.uniform(5.0, 10.0)
-        await asyncio.sleep(exc.seconds + jitter)
-        return await store_mod.store_file(
-            conn, transport, path, master_key, target_channel,
-            name=name, source_chat=source_chat, source_msg_id=source_msg_id,
-        )
-    except accounts_mod.PeerFloodError as exc:
-        raise limits_mod.Blocked(
-            "peer flood detected; stop sending to this chat and verify the account manually"
-        ) from exc
+    async with limits_mod.upload_lock(conn):
+        for attempt in range(2):
+            try:
+                return await store_mod.store_file(
+                    conn, transport, path, master_key, target_channel, name=name,
+                    source_chat=source_chat, source_msg_id=source_msg_id, settings=settings,
+                )
+            except accounts_mod.FloodWait as exc:
+                if attempt or exc.seconds > settings.flood_wait_max_s:
+                    raise limits_mod.Blocked(
+                        f"flood wait of {exc.seconds}s; pause this account and retry manually later"
+                    ) from exc
+                await asyncio.sleep(exc.seconds + random.uniform(5.0, 10.0))
+            except accounts_mod.PeerFloodError as exc:
+                raise limits_mod.Blocked(
+                    "peer flood detected; stop sending to this chat and verify the account manually"
+                ) from exc
 
 
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
                           sender_id: int | None,
-                          settings: limits_mod.Settings | None = None) -> None:
+                          settings: limits_mod.Settings) -> None:
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     async for message in transport.iter_messages(source_chat, min_id=start_id, max_id=end_id):
         if message.id < start_id or message.id > end_id:
@@ -196,10 +191,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         if already is not None:
             continue
 
-        if settings is not None:
-            limits_mod.check_window(conn, settings)
-            limits_mod.check_quota(conn, settings)
-            await asyncio.sleep(random.uniform(settings.delay_min_s, settings.delay_max_s))
+        limits_mod.check_window(conn, settings)
 
         data = await transport.download_media(message.id)
         filename = (message.file.name if getattr(message, "file", None) else None) or f"{message.id}.bin"
@@ -218,9 +210,6 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             (job_id, message.id, row["id"], int(time.time())),
         )
         conn.commit()
-
-        if settings is not None:
-            limits_mod.charge(conn, nbytes=len(data), messages=1)
 
 
 async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_chat: int,
@@ -249,14 +238,11 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id, range_size=range_size)
     _requeue_stale_claims(conn, job_id)
 
-    if settings is not None:
-        try:
-            limits_mod.check_window(conn, settings)
-            limits_mod.check_quota(conn, settings)
-        except limits_mod.OutsideWindow as exc:
-            return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
-        except limits_mod.QuotaExceeded as exc:
-            return {"job_id": job_id, "status": "quota", "reason": str(exc)}
+    settings = settings if settings is not None else limits_mod.Settings.load(conn)
+    try:
+        limits_mod.check_window(conn, settings)
+    except limits_mod.OutsideWindow as exc:
+        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
 
     while True:
         range_row = claim_range(conn, job_id, worker_id)

@@ -5,6 +5,7 @@ import {
   type ApiConfig,
   type SettingsResponse,
   getSettings,
+  getUsage,
   putSettings,
 } from "@/lib/api";
 
@@ -40,6 +41,27 @@ export default function SettingsPanel({ config }: { config: ApiConfig }) {
         setForm(toForm(result));
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+  }, [config]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function refreshUsage() {
+      try {
+        const { usage_today } = await getUsage(config);
+        if (!cancelled) {
+          setSettings((current) => current && { ...current, usage_today });
+        }
+      } catch {
+        // Keep the last successful reading until the next refresh.
+      }
+    }
+
+    const interval = setInterval(refreshUsage, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [config]);
 
   if (form === null || settings === null) {

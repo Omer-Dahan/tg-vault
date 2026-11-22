@@ -1,3 +1,4 @@
+import asyncio
 import os
 import types
 from datetime import datetime
@@ -14,6 +15,7 @@ def _patch_sleep(monkeypatch, fake_sleep):
     just `sleep`, so patching never touches the real asyncio module (which
     other concurrently-running code, e.g. background threads, also uses)."""
     monkeypatch.setattr(archive, "asyncio", types.SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(limits, "asyncio", types.SimpleNamespace(sleep=fake_sleep))
 
 MASTER_KEY = b"\x11" * 32
 SOURCE_CHAT = 100
@@ -124,16 +126,14 @@ def test_in_window_handles_wrap_and_non_wrap():
 @pytest.mark.asyncio
 async def test_pacing_sleeps_within_bounds_before_each_chunk(conn, monkeypatch):
     chunk_size = store.pinned_chunk_size(conn)
-    messages = [
-        FakeMessage(1, data=os.urandom(chunk_size)),
-        FakeMessage(2, data=os.urandom(chunk_size)),
-    ]
+    messages = [FakeMessage(1, data=os.urandom(chunk_size * 2))]
     transport = FakeTransport(messages)
     settings = limits.Settings(delay_min_s=3.0, delay_max_s=8.0, window_enabled=False)
 
     slept: list[float] = []
 
     async def fake_sleep(seconds):
+        assert transport.send_count == len(slept)
         slept.append(seconds)
 
     _patch_sleep(monkeypatch, fake_sleep)
@@ -146,7 +146,8 @@ async def test_pacing_sleeps_within_bounds_before_each_chunk(conn, monkeypatch):
     )
 
     assert result["status"] == "done"
-    assert len(slept) == 2
+    assert len(slept) == transport.send_count == 2
+    assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
     for seconds in slept:
         assert 3.0 <= seconds <= 8.0
 
@@ -170,7 +171,7 @@ async def test_daily_quota_stops_job_and_leaves_range_resumable(conn, monkeypatc
     )
 
     assert result["status"] == "quota"
-    assert "quota" in result["reason"]
+    assert "מכסת" in result["reason"]
     assert conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"] == 1
     statuses = {row["status"] for row in conn.execute(
         "SELECT status FROM job_ranges WHERE job_id = ?", (job_id,)
@@ -207,9 +208,9 @@ async def test_outside_window_stops_job_without_real_sleep(conn, monkeypatch):
 @pytest.mark.asyncio
 async def test_flood_wait_under_max_is_slept_and_retried(conn, monkeypatch):
     chunk_size = store.pinned_chunk_size(conn)
-    messages = [FakeMessage(1, data=os.urandom(chunk_size))]
+    messages = [FakeMessage(1, data=os.urandom(chunk_size + 1))]
     transport = FakeTransport(
-        messages, flood_at=1, flood_error=accounts_mod.FloodWait(2),
+        messages, flood_at=2, flood_error=accounts_mod.FloodWait(2),
     )
     settings = limits.Settings(window_enabled=False, flood_wait_max_s=300)
 
@@ -229,8 +230,11 @@ async def test_flood_wait_under_max_is_slept_and_retried(conn, monkeypatch):
 
     assert result["status"] == "done"
     assert conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"] == 1
-    # one pacing sleep + one flood-recovery sleep (2s + 5-10s jitter)
-    flood_sleep = slept[-1]
+    # Each send attempt is paced around the flood wait (2s + 5-10s jitter).
+    assert len(slept) == 4
+    assert transport.send_count == 3
+    assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
+    flood_sleep = slept[2]
     assert 7.0 <= flood_sleep <= 12.0
 
 
@@ -281,20 +285,6 @@ async def _noop():
 
 
 @pytest.mark.asyncio
-async def test_job_manager_start_refuses_on_quota_before_network_call(conn):
-    limits.Settings(messages_per_day=1, window_enabled=False).save(conn)
-    limits.charge(conn, nbytes=1, messages=1)
-
-    def never_call(*_args, **_kwargs):
-        raise AssertionError("must not touch the transport when quota is spent")
-
-    manager = JobManager(conn, transport_factory=never_call, master_key=MASTER_KEY)
-    with pytest.raises(Exception) as excinfo:
-        manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=1)
-    assert "מכסה" in str(excinfo.value.detail) or "מכסת" in str(excinfo.value.detail)
-
-
-@pytest.mark.asyncio
 async def test_job_manager_start_refuses_outside_window_before_network_call(conn, monkeypatch):
     limits.Settings(window_enabled=True, window_start="01:00", window_end="08:00").save(conn)
     monkeypatch.setattr(limits, "in_window", lambda *_a, **_k: False)
@@ -307,3 +297,67 @@ async def test_job_manager_start_refuses_outside_window_before_network_call(conn
     with pytest.raises(Exception) as excinfo:
         manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=1)
     assert "חלון" in str(excinfo.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("messages_cap, bytes_cap, expected", [
+    (1, 100_000, "quota"),
+    (10, 4097, "quota"),
+    (2, 100_000, "done"),
+])
+async def test_multichunk_admission_and_dedup(conn, messages_cap, bytes_cap, expected):
+    chunk = os.urandom(store.pinned_chunk_size(conn))
+    data = chunk + b"x"
+    transport = FakeTransport([
+        FakeMessage(1, data=data),
+        FakeMessage(2, data=data),
+        FakeMessage(3, data=chunk * 2),
+    ])
+    settings = limits.Settings(
+        messages_per_day=messages_cap, bytes_per_day=bytes_cap,
+        window_enabled=False, delay_min_s=0, delay_max_s=0,
+    )
+    job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+    result = await archive.run_job(
+        conn, transport, job_id=job_id, source_chat=SOURCE_CHAT,
+        target_channel=TARGET_CHANNEL, master_key=MASTER_KEY,
+        min_id=1, max_id=3, settings=settings,
+    )
+
+    assert result["status"] == expected
+    if expected == "quota":
+        assert "מכסת" in result["reason"]
+        assert transport.send_count == 0
+        assert limits.usage_today(conn) == (0, 0)
+    else:
+        assert transport.send_count == 2
+        assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_jobs_share_file_admission_budget(conn):
+    other_conn = store.connect(conn.execute("PRAGMA database_list").fetchone()["file"])
+    size = store.pinned_chunk_size(conn)
+    transport = FakeTransport([
+        FakeMessage(1, data=os.urandom(size + 1)),
+        FakeMessage(2, data=os.urandom(size + 1)),
+    ])
+    settings = limits.Settings(
+        messages_per_day=3, window_enabled=False, delay_min_s=0, delay_max_s=0,
+    )
+
+    async def run(db, msg_id):
+        job_id = archive.create_job(db, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+        return await archive.run_job(
+            db, transport, job_id=job_id, source_chat=SOURCE_CHAT,
+            target_channel=TARGET_CHANNEL, master_key=MASTER_KEY,
+            min_id=msg_id, max_id=msg_id, settings=settings,
+        )
+
+    try:
+        first, second = await asyncio.gather(run(conn, 1), run(other_conn, 2))
+        assert sorted([first["status"], second["status"]]) == ["done", "quota"]
+        assert transport.send_count == 2
+        assert limits.usage_today(conn)[1] == limits.usage_today(other_conn)[1] == 2
+    finally:
+        other_conn.close()

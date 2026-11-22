@@ -134,16 +134,10 @@ class JobManager:
         if self._master_key is None:
             raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
         settings = limits_mod.Settings.load(self._conn)
-        if settings.window_enabled and not limits_mod.in_window(settings):
-            raise HTTPException(
-                409,
-                "מחוץ לחלון הפעולה המותר ("
-                f"{settings.window_start}-{settings.window_end}"
-                f"); הארכיון יתחדש ב-{limits_mod.next_window_start(settings)}",
-            )
-        used_bytes, used_messages = limits_mod.usage_today(self._conn)
-        if used_bytes >= settings.bytes_per_day or used_messages >= settings.messages_per_day:
-            raise HTTPException(409, "חריגה ממכסת ההעלאה היומית; הארכיון יתחדש מחר")
+        try:
+            limits_mod.check_window(self._conn, settings)
+        except limits_mod.OutsideWindow as exc:
+            raise HTTPException(409, str(exc)) from exc
         archive_mod._ensure_schema(self._conn)
         job_id = archive_mod.create_job(self._conn, source_chat=source_chat, target_channel=target_channel)
         archive_mod.ensure_ranges(self._conn, job_id, min_id=min_id, max_id=max_id)
@@ -573,6 +567,8 @@ def create_app(
             if _is_entity_not_found(exc):
                 raise HTTPException(400, CHAT_NOT_FOUND_MESSAGE) from exc
             raise
+        except (limits_mod.OutsideWindow, limits_mod.QuotaExceeded, limits_mod.Blocked) as exc:
+            raise HTTPException(409, str(exc)) from exc
         except demo_mod.DemoVerifyError as exc:
             raise HTTPException(400, f"אימות הקובץ \"{exc.filename}\" נכשל") from exc
 

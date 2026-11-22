@@ -9,7 +9,11 @@ midnight without any background job.
 """
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import random
 import sqlite3
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime, time as dt_time, timedelta
 from typing import Any
@@ -155,15 +159,48 @@ def check_window(conn: sqlite3.Connection, settings: Settings) -> None:
     """Raise `OutsideWindow` if the run window currently forbids work."""
     if settings.window_enabled and not in_window(settings):
         raise OutsideWindow(
-            f"outside run window ({settings.window_start}-{settings.window_end}); "
-            f"next start {next_window_start(settings)}"
+            f"מחוץ לחלון הפעולה המותר ({settings.window_start}-{settings.window_end}). "
+            f"חלון הפעולה הבא ייפתח ב-{next_window_start(settings)}"
         )
 
 
-def check_quota(conn: sqlite3.Connection, settings: Settings) -> None:
-    """Raise `QuotaExceeded` if today's byte or message cap is already spent."""
+def check_quota(conn: sqlite3.Connection, settings: Settings, *,
+                nbytes: int, messages: int) -> None:
+    """Check whether the pending uploads fit in today's remaining budget."""
+    if not messages:
+        return
     used_bytes, used_messages = usage_today(conn)
-    if used_bytes >= settings.bytes_per_day:
-        raise QuotaExceeded("daily byte quota reached; resumable tomorrow")
-    if used_messages >= settings.messages_per_day:
-        raise QuotaExceeded("daily message quota reached; resumable tomorrow")
+    bytes_left = max(0, settings.bytes_per_day - used_bytes)
+    messages_left = max(0, settings.messages_per_day - used_messages)
+    if nbytes > bytes_left:
+        raise QuotaExceeded(
+            f"מכסת ההעלאה היומית אינה מספיקה לקובץ: נדרשים {nbytes:,} בתים, "
+            f"נותרו {bytes_left:,} בתים"
+        )
+    if messages > messages_left:
+        raise QuotaExceeded(
+            f"מכסת ההודעות היומית אינה מספיקה לקובץ: נדרשות {messages:,} הודעות, "
+            f"נותרו {messages_left:,} הודעות"
+        )
+
+
+@asynccontextmanager
+async def upload_lock(conn: sqlite3.Connection):
+    # A separate lock file keeps admission and sending serialized across
+    # processes without holding a SQLite write transaction during uploads.
+    db_path = conn.execute("PRAGMA database_list").fetchone()["file"]
+    if not db_path:  # An in-memory database belongs to this connection alone.
+        yield
+        return
+    with open(f"{db_path}.upload.lock", "a") as lock_file:
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.1)
+        yield
+
+
+async def pace(settings: Settings) -> None:
+    await asyncio.sleep(random.uniform(settings.delay_min_s, settings.delay_max_s))

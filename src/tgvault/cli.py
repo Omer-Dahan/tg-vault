@@ -203,6 +203,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
         conn, transport, job_id=job_id, source_chat=args.source_chat,
         target_channel=target_channel, master_key=master_key,
         min_id=args.min_id, max_id=args.max_id, sender_id=args.sender_id,
+        settings=limits_mod.Settings.load(conn),
     ))
     print(f"job {job_id} {result['status']}" + (f": {result['reason']}" if result["reason"] else ""))
     return 0

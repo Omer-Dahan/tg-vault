@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import archive as archive_mod
+from . import limits as limits_mod
 from . import restore as restore_mod
 from . import store as store_mod
 
@@ -69,6 +70,8 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
     files were archived and every one verified; a short or failed demo never
     sets the flag, so a later `start_full_run` for the same chat still refuses.
     """
+    settings = limits_mod.Settings.load(conn)
+    limits_mod.check_window(conn, settings)
     archive_mod._ensure_schema(conn)
     job_id = archive_mod.create_job(conn, source_chat=source_chat, target_channel=target_channel)
     verify_transport = verify_transport_factory() if verify_transport_factory is not None else transport
@@ -86,9 +89,9 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)
-            row = await store_mod.store_file(
+            row = await archive_mod._store_with_flood_handling(
                 conn, transport, path, master_key, target_channel,
-                name=filename, source_chat=source_chat, source_msg_id=message.id,
+                name=filename, source_chat=source_chat, source_msg_id=message.id, settings=settings,
             )
 
         conn.execute(

@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from tgvault import chunker, demo, store
+from tgvault import chunker, demo, store, limits
 
 MASTER_KEY = b"\x22" * 32
 SOURCE_CHAT = 200
@@ -56,7 +56,9 @@ class FakeTransport:
 @pytest.fixture()
 def conn(tmp_path, monkeypatch):
     monkeypatch.setattr(chunker, "CHUNK_SIZE", 4096)
-    return store.connect(tmp_path / "index.db")
+    conn = store.connect(tmp_path / "index.db")
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
+    return conn
 
 
 @pytest.mark.asyncio

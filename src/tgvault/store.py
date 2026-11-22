@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import AsyncIterator, Protocol
 
-from . import chunker, crypto
+from . import chunker, crypto, limits
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -100,9 +100,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     conn.commit()
 
-    from . import limits as limits_mod
-
-    limits_mod.ensure_schema(conn)
+    limits.ensure_schema(conn)
     return conn
 
 
@@ -155,7 +153,8 @@ class Transport(Protocol):
 
 async def store_file(conn: sqlite3.Connection, transport: Transport, path: str | Path,
                       master_key: bytes, channel_id: int, *, name: str | None = None,
-                      source_chat: int | None = None, source_msg_id: int | None = None) -> dict:
+                      source_chat: int | None = None, source_msg_id: int | None = None,
+                      settings: limits.Settings | None = None) -> dict:
     """Chunk, encrypt, dedup-upload and index one file. Returns the `files` row.
 
     Each chunk is resolved against `chunk_store` (by its own transaction) before
@@ -173,6 +172,17 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
     if existing is not None:
         return dict(existing)
 
+    if settings is not None:
+        missing: dict[str, int] = {}
+        for plain_chunk in chunker.iter_chunks(path, chunk_size):
+            chunk_hash = hashlib.sha256(plain_chunk).hexdigest()
+            if chunk_hash not in missing and conn.execute(
+                "SELECT 1 FROM chunk_store WHERE chunk_hash = ? AND channel_id = ?",
+                (chunk_hash, channel_id),
+            ).fetchone() is None:
+                missing[chunk_hash] = crypto.encrypted_size(len(plain_chunk))
+        limits.check_quota(conn, settings, nbytes=sum(missing.values()), messages=len(missing))
+
     resolved: list[tuple[str, int, int]] = []  # (chunk_hash, message_id, size)
     for plain_chunk in chunker.iter_chunks(path, chunk_size):
         chunk_hash = hashlib.sha256(plain_chunk).hexdigest()
@@ -184,13 +194,19 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
             message_id = int(row["message_id"])
         else:
             payload = crypto.encrypt_chunk(plain_chunk, master_key)
+            if settings is not None:
+                await limits.pace(settings)
+                limits.check_window(conn, settings)
+                limits.check_quota(conn, settings, nbytes=len(payload), messages=1)
             message_id = await transport.send_file(payload, f"{chunk_hash}.bin", chunk_hash)
-            conn.execute(
-                "INSERT INTO chunk_store (chunk_hash, channel_id, message_id, size, refcount) "
-                "VALUES (?, ?, ?, ?, 0)",
-                (chunk_hash, channel_id, message_id, len(plain_chunk)),
-            )
-            conn.commit()
+            with conn:
+                conn.execute(
+                    "INSERT INTO chunk_store (chunk_hash, channel_id, message_id, size, refcount) "
+                    "VALUES (?, ?, ?, ?, 0)",
+                    (chunk_hash, channel_id, message_id, len(plain_chunk)),
+                )
+                if settings is not None:
+                    limits.charge(conn, nbytes=len(payload))
         resolved.append((chunk_hash, message_id, len(plain_chunk)))
 
     file_id = str(uuid.uuid4())

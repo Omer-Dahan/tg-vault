@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from tgvault import chunker, cli, store
+from tgvault import chunker, cli, limits, store
 
 MASTER_KEY_ENV = "TGVAULT_TEST_PASSPHRASE"
 SOURCE_CHAT = 100
@@ -71,7 +71,10 @@ def passphrase_env(monkeypatch):
     return MASTER_KEY_ENV
 
 
-def test_init_then_archive_through_cli_fake_transport(db_path, passphrase_env, monkeypatch, capsys):
+@pytest.mark.parametrize("message_cap", [1, 2])
+def test_init_then_archive_through_cli_fake_transport(
+    db_path, passphrase_env, monkeypatch, capsys, message_cap,
+):
     rc = cli.main([
         "init", "--db", db_path,
         "--target-channel", str(TARGET_CHANNEL),
@@ -82,6 +85,9 @@ def test_init_then_archive_through_cli_fake_transport(db_path, passphrase_env, m
 
     conn = store.connect(db_path)
     chunk_size = store.pinned_chunk_size(conn)
+    limits.Settings(
+        window_enabled=False, delay_min_s=0, delay_max_s=0, messages_per_day=message_cap,
+    ).save(conn)
     messages = [
         FakeMessage(1, out=True, data=os.urandom(chunk_size), sender_id=42),
         FakeMessage(2, out=False, data=os.urandom(chunk_size), sender_id=7),
@@ -99,7 +105,13 @@ def test_init_then_archive_through_cli_fake_transport(db_path, passphrase_env, m
     assert rc == 0
 
     files = conn.execute("SELECT source_msg_id FROM files ORDER BY source_msg_id").fetchall()
+    if message_cap == 1:
+        assert [f["source_msg_id"] for f in files] == [1]
+        assert "מכסת ההודעות" in capsys.readouterr().out
+        assert len(transport.sent_payloads) == limits.usage_today(conn)[1] == 1
+        return
     assert [f["source_msg_id"] for f in files] == [1, 3]
+    assert limits.usage_today(conn) == (sum(map(len, transport.sent_payloads)), 2)
     assert 2 not in transport.downloaded_ids
 
     capsys.readouterr()
