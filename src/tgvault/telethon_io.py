@@ -179,7 +179,7 @@ class TelethonTransport:
         await self.connect()
         call_kwargs = dict(
             min_id=(min_id - 1) if min_id is not None else 0,
-            max_id=max_id if max_id is not None else 0,
+            max_id=(max_id + 1) if max_id is not None else 0,
             **kwargs,
         )
         try:
