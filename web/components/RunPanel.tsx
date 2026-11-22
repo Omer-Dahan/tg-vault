@@ -165,10 +165,9 @@ export default function RunPanel({
     }
   }
 
-  function start(trial: boolean) {
+  function start() {
     act(() =>
       startJob(config, {
-        trial,
         source_chat: Number(sourceChat),
         target_channel: Number(targetChannel),
         min_id: Number(minId),
@@ -295,14 +294,9 @@ export default function RunPanel({
 
       <div className="flex flex-col gap-[var(--s-2)]">
         {!active && (
-          <div className="grid grid-cols-1 gap-[var(--s-2)] sm:grid-cols-2">
-            <button type="button" className="key key-accent key-l" disabled={startBlocked !== null} onClick={() => start(true)}>
-              ריצת ניסיון
-            </button>
-            <button type="button" className="key key-l" disabled={startBlocked !== null} onClick={() => start(false)}>
-              גיבוי מלא
-            </button>
-          </div>
+          <button type="button" className="key key-accent key-l" disabled={startBlocked !== null} onClick={() => start()}>
+            התחל גיבוי
+          </button>
         )}
         {active && job && (
           <div className="grid grid-cols-1 gap-[var(--s-2)] sm:grid-cols-2">
@@ -338,7 +332,7 @@ export default function RunPanel({
         ) : !active && startBlocked ? (
           <p className="note">{startBlocked}</p>
         ) : !active ? (
-          <p className="note">ריצת ניסיון שומרת עד 3 קבצים ומאמתת אותם מערוץ האחסון. גם בגיבוי מלא הקבצים הראשונים מאומתים.</p>
+          <p className="note">הקבצים הראשונים מאומתים מערוץ האחסון.</p>
         ) : null}
       </div>
     </section>
