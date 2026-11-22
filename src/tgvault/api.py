@@ -21,7 +21,6 @@ import base64
 import json
 import logging
 import sqlite3
-from concurrent.futures import Future
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable
@@ -642,11 +641,7 @@ def create_app(
         if refresh is not None:
             if session_provider is not None:
                 session_provider()
-            future = refresh()
-            if isinstance(future, Future):
-                await asyncio.wrap_future(future)
-            elif future is not None:
-                await future
+            await refresh()
         provider = app.state.dialogs_provider
         return {"dialogs": provider() if provider else []}
 

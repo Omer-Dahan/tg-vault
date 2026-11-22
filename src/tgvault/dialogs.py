@@ -6,7 +6,7 @@ with no network, and `DialogsCache` as the piece `cli.py` wires to a real
 Telethon client for `tgvault serve`.
 
 `DialogsCache` fetches once on `start()` and otherwise only on demand via
-`refresh_now()` — it never polls Telegram on a timer unless a caller opts
+`refresh()` — it never polls Telegram on a timer unless a caller opts
 into one by passing `refresh_interval`. The last good snapshot is persisted
 to disk so a restart has chats to show before any network call is made.
 """
@@ -16,7 +16,6 @@ import asyncio
 import json
 import logging
 import threading
-from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
@@ -76,12 +75,13 @@ async def fetch_dialogs(client: DialogsClient) -> list[dict[str, Any]]:
 
 
 class DialogsCache:
-    """Serves the last fetched dialogs list synchronously (safe to call from
-    `api.py`'s event loop) while fetches happen on a background thread with
-    its own asyncio loop (Telethon clients are loop-bound).
+    """Serves the last fetched dialogs list synchronously while fetches run
+    as tasks on the server's own event loop. Telethon clients are loop-bound
+    and the saved-session pool refuses a foreign loop, so no fetch may ever
+    run on a loop or thread of its own.
 
     With the default `refresh_interval` of `None`, Telegram is only touched
-    once on `start()` and then only when `refresh_now()` is called — no
+    once on `start()` and then only when `refresh()` is awaited — no
     polling. Passing a `refresh_interval` additionally re-fetches on that
     cadence, floored at `MIN_REFRESH_INTERVAL` to keep accidental fast
     polling off the account.
@@ -98,80 +98,55 @@ class DialogsCache:
         self._dialogs: list[dict[str, Any]] = self._load_snapshot()
         self._fetching = False
         self._refresh_task: asyncio.Task[None] | None = None
+        self._background: list[asyncio.Task[None]] = []
         self._lock = threading.Lock()
-        self._stopping = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
 
     @asynccontextmanager
     async def lifespan(self):
-        # The server shares its Telethon client with these fetches.
-        async def initial_refresh() -> None:
-            try:
-                await self.refresh()
-            except SessionBusy as exc:
-                logger.warning("%s", exc)
-            except (SessionExpired, Blocked, TimeoutError):
-                pass
-
-        startup = asyncio.create_task(initial_refresh())
+        self.start()
         try:
             yield
         finally:
-            startup.cancel()
-            tasks = [startup]
-            if self._refresh_task is not None:
-                self._refresh_task.cancel()
-                tasks.append(self._refresh_task)
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self._refresh_task = None
+            await self.stop()
+
+    def start(self) -> None:
+        """Schedule the first fetch (and the optional cadence) on the running loop."""
+        if self._background:
+            return
+        loop = asyncio.get_running_loop()
+        self._background.append(loop.create_task(self._initial_refresh()))
+        if self._refresh_interval is not None:
+            self._background.append(loop.create_task(self._periodic()))
+
+    async def stop(self) -> None:
+        tasks, self._background = self._background, []
+        if self._refresh_task is not None:
+            tasks.append(self._refresh_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._refresh_task = None
 
     async def refresh(self) -> None:
         if self._refresh_task is None or self._refresh_task.done():
             self._refresh_task = asyncio.create_task(self._refresh_coro(report_expired=True))
         await asyncio.shield(self._refresh_task)
 
-    def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._stopping.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+    async def _initial_refresh(self) -> None:
+        await self._quiet_refresh()
 
-    def stop(self) -> None:
-        if self._thread is None:
-            return
-        with self._lock:
-            self._stopping.set()
-            if self._loop is not None:
-                self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join()
-        self._thread = None
-        self._loop = None
-
-    def _run(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        with self._lock:
-            if not self._stopping.is_set():
-                self._loop = loop
-        if self._loop is not None:
-            loop.create_task(self._refresh_coro())
-            if self._refresh_interval is not None:
-                loop.create_task(self._periodic())
-            loop.run_forever()
-        tasks = asyncio.all_tasks(loop)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
-        loop.run_until_complete(loop.shutdown_asyncgens())
-        loop.close()
+    async def _quiet_refresh(self) -> None:
+        try:
+            await self.refresh()
+        except SessionBusy as exc:
+            logger.warning("%s", exc)
+        except (SessionExpired, Blocked, TimeoutError):
+            pass
 
     async def _periodic(self) -> None:
         while True:
             await asyncio.sleep(self._refresh_interval)
-            await self._refresh_coro()
+            await self._quiet_refresh()
 
     async def _refresh_coro(self, *, report_expired: bool = False) -> None:
         try:
@@ -212,13 +187,6 @@ class DialogsCache:
             finally:
                 with self._lock:
                     self._fetching = False
-
-    def refresh_now(self) -> Future | None:
-        """Schedules exactly one fetch on the cache's own loop. No-op (but
-        still returns a resolvable future) when a fetch is already running."""
-        if self._loop is None:
-            return None
-        return asyncio.run_coroutine_threadsafe(self._refresh_coro(report_expired=True), self._loop)
 
     def provider(self) -> list[dict[str, Any]]:
         with self._lock:
