@@ -42,6 +42,8 @@ function statusLabel(status: JobRecord["status"]): string {
   switch (status) {
     case "running":
       return "רץ";
+    case "interrupted":
+      return "נקטע באתחול";
     case "paused":
       return "מושהה";
     case "stopping":
@@ -148,9 +150,10 @@ export default function JobPanel({
     };
   }, [config, sourceChat, minId, maxId, senderId, rangeError]);
 
-  const canResume = job?.status === "paused" || job?.status === "session_expired";
+  const interrupted = job?.status === "interrupted";
+  const canResume = interrupted || job?.status === "paused" || job?.status === "session_expired";
   const hasActiveJob =
-    job !== null && (job.status === "running" || canResume || isBlockedStatus(job.status));
+    job !== null && (job.status === "running" || job.status === "stopping" || canResume || isBlockedStatus(job.status));
   const demoPassed = sourceChat !== "" && demoPassedChat === sourceChat;
   const missingLabel =
     sourceChat === "" && targetChannel === ""
@@ -257,6 +260,14 @@ export default function JobPanel({
         </div>
       )}
 
+      {interrupted && job && (
+        <p className="text-sm text-[var(--text)]">
+          מקור <bdi dir="ltr">{job.source_chat}</bdi>, יעד <bdi dir="ltr">{job.target_channel}</bdi>,
+          טווח <bdi dir="ltr">{job.min_id}–{job.max_id}</bdi>
+          {job.sender_id !== null && <>, שולח <bdi dir="ltr">{job.sender_id}</bdi></>}
+        </p>
+      )}
+
       {job && job.total_ranges > 0 && (
         <div className="flex flex-col gap-1.5">
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel-raised)]">
@@ -353,17 +364,17 @@ export default function JobPanel({
             onClick={() => run(() => resumeJob(config))}
             className="min-h-11 rounded-md border border-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--panel-raised)] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            המשך
+            {interrupted ? "המשך ארכוב" : "המשך"}
           </button>
         )}
-        {hasActiveJob && (
+        {hasActiveJob && job?.status !== "stopping" && (
           <button
             type="button"
             disabled={busy}
             onClick={() => run(() => stopJob(config))}
             className="min-h-11 rounded-md border border-[var(--danger)] px-4 py-2 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-hover)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            עצור
+            {interrupted ? "בטל משימה" : "עצור"}
           </button>
         )}
       </div>

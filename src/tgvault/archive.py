@@ -22,7 +22,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import limits as limits_mod
 from . import store as store_mod
@@ -47,15 +47,23 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def create_job(conn: sqlite3.Connection, *, source_chat: int, target_channel: int) -> str:
-    """Start a new job row and return its id."""
+def create_job(conn: sqlite3.Connection, *, source_chat: int, target_channel: int,
+               api_range: tuple[int, int] | None = None, sender_id: int | None = None) -> str:
+    """Start a job, with its full scan plan when launched through the API."""
     job_id = str(uuid.uuid4())
-    conn.execute(
-        "INSERT INTO jobs (id, source_chat, target_channel, status, created_at) "
-        "VALUES (?, ?, ?, 'running', ?)",
-        (job_id, source_chat, target_channel, int(time.time())),
-    )
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT INTO jobs (id, source_chat, target_channel, status, created_at) "
+            "VALUES (?, ?, ?, 'running', ?)",
+            (job_id, source_chat, target_channel, int(time.time())),
+        )
+        if api_range is not None:
+            min_id, max_id = api_range
+            conn.execute(
+                "INSERT INTO api_jobs (job_id, min_id, max_id, sender_id) VALUES (?, ?, ?, ?)",
+                (job_id, min_id, max_id, sender_id),
+            )
+            ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id)
     return job_id
 
 
@@ -148,11 +156,13 @@ def _is_wanted(message: Any, sender_id: int | None) -> bool:
 async def _store_locked(conn: sqlite3.Connection, transport, path: Path,
                         master_key: bytes, target_channel: int, *, name: str,
                         source_chat: int, source_msg_id: int,
-                        settings: limits_mod.Settings) -> dict[str, Any]:
+                        settings: limits_mod.Settings,
+                        on_stored: Callable[[str], None] | None = None) -> dict[str, Any]:
     async with limits_mod.upload_lock(conn):
         return await store_mod.store_file(
             conn, transport, path, master_key, target_channel, name=name,
             source_chat=source_chat, source_msg_id=source_msg_id, settings=settings,
+            on_stored=on_stored,
         )
 
 
@@ -179,21 +189,22 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
 
         data = await transport.download_media(message.id)
         filename = (message.file.name if getattr(message, "file", None) else None) or f"{message.id}.bin"
+
+        def checkpoint(file_id: str) -> None:
+            conn.execute(
+                "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
+                "VALUES (?, ?, ?, ?)",
+                (job_id, message.id, file_id, int(time.time())),
+            )
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)
-            row = await _store_locked(
+            await _store_locked(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id,
-                settings=settings,
+                settings=settings, on_stored=checkpoint,
             )
-
-        conn.execute(
-            "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
-            "VALUES (?, ?, ?, ?)",
-            (job_id, message.id, row["id"], int(time.time())),
-        )
-        conn.commit()
         await publisher.publish()
 
 

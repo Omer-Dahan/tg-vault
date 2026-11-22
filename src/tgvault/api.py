@@ -67,7 +67,7 @@ class JobRecord:
     min_id: int
     max_id: int
     sender_id: int | None = None
-    status: str = "running"  # running | paused | stopping | stopped | done | error | waiting | quota | blocked | session_expired
+    status: str = "running"  # running | interrupted | paused | stopping | stopped | done | error | waiting | quota | blocked | session_expired
     done_ranges: int = 0
     total_ranges: int = 0
     error: str | None = None
@@ -87,13 +87,35 @@ class JobManager:
         self._conn = conn
         self._transport_factory = transport_factory
         self._master_key = master_key
-        self._job: JobRecord | None = None
+        self._job = self._recover_job()
         self._task: asyncio.Task | None = None
         self._transport: Any = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._stop_requested = False
         self._subscribers: list[asyncio.Queue] = []
+
+    def _recover_job(self) -> JobRecord | None:
+        row = self._conn.execute(
+            """SELECT j.id, j.source_chat, j.target_channel, j.status, a.min_id, a.max_id, a.sender_id
+               FROM jobs j JOIN api_jobs a ON a.job_id = j.id
+               ORDER BY j.rowid DESC LIMIT 1"""
+        ).fetchone()
+        if row is None or row["status"] in ("done", "stopped", "error"):
+            return None
+        archive_mod._requeue_stale_claims(self._conn, row["id"])
+        if row["status"] == "stopping":
+            archive_mod._set_job_status(self._conn, row["id"], "stopped")
+            return None
+        job = JobRecord(**dict(row))
+        job.status = "interrupted"
+        counts = self._conn.execute(
+            "SELECT COUNT(*) AS total, COUNT(CASE WHEN status = 'done' THEN 1 END) AS done "
+            "FROM job_ranges WHERE job_id = ?", (job.id,),
+        ).fetchone()
+        job.total_ranges, job.done_ranges = counts["total"], counts["done"]
+        archive_mod._set_job_status(self._conn, job.id, job.status)
+        return job
 
     def set_master_key(self, key: bytes) -> None:
         self._master_key = key
@@ -130,7 +152,7 @@ class JobManager:
     def start(self, *, source_chat: int, target_channel: int, min_id: int, max_id: int,
                sender_id: int | None = None) -> dict[str, Any]:
         if ((self._task is not None and not self._task.done())
-                or (self._job is not None and self._job.status in ("blocked", "session_expired"))):
+                or (self._job is not None and self._job.status in ("blocked", "session_expired", "interrupted"))):
             raise HTTPException(409, "a job is already active")
         if self._transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
@@ -143,8 +165,10 @@ class JobManager:
             raise HTTPException(409, str(exc)) from exc
         transport = self._transport_factory(chat=source_chat)
         archive_mod._ensure_schema(self._conn)
-        job_id = archive_mod.create_job(self._conn, source_chat=source_chat, target_channel=target_channel)
-        archive_mod.ensure_ranges(self._conn, job_id, min_id=min_id, max_id=max_id)
+        job_id = archive_mod.create_job(
+            self._conn, source_chat=source_chat, target_channel=target_channel,
+            api_range=(min_id, max_id), sender_id=sender_id,
+        )
         total = self._conn.execute(
             "SELECT COUNT(*) AS c FROM job_ranges WHERE job_id = ?", (job_id,)
         ).fetchone()["c"]
@@ -166,7 +190,6 @@ class JobManager:
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             settings = limits_mod.Settings.load(self._conn)
-            archive_mod._set_job_status(self._conn, job.id, "running")
             publisher = ManifestPublisher(self._conn, transport, job.target_channel)
             while not self._stop_requested:
                 await self._pause_event.wait()
@@ -192,14 +215,10 @@ class JobManager:
                 job.done_ranges += 1
                 self._publish()
             await publisher.publish(final=True)
-            if self._stop_requested:
-                status, reason = "stopped", None
-            archive_mod._set_job_status(self._conn, job.id, status)
         except login_mod.SessionExpired as exc:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             status, reason = "session_expired", str(exc)
         except limits_mod.Blocked as exc:
-            archive_mod._set_job_status(self._conn, job.id, "blocked")
             status, reason = "blocked", str(exc)
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             status, reason = "error", str(exc)
@@ -211,6 +230,10 @@ class JobManager:
                     status, reason = "error", str(exc)
             job.flood_wait_seconds += getattr(transport, "flood_wait_seconds", 0)
             self._transport = None
+        if self._stop_requested:
+            archive_mod._requeue_stale_claims(self._conn, job.id)
+            status, reason = "stopped", None
+        archive_mod._set_job_status(self._conn, job.id, status)
         job.status, job.error = status, reason
         self._publish()
 
@@ -223,6 +246,7 @@ class JobManager:
         job = self._require_job()
         if job.status != "running":
             raise HTTPException(409, f"cannot pause a job in status {job.status!r}")
+        archive_mod._set_job_status(self._conn, job.id, "paused")
         job.status = "paused"
         self._pause_event.clear()
         self._publish()
@@ -231,14 +255,20 @@ class JobManager:
     def resume(self) -> dict[str, Any]:
         job = self._require_job()
         if job.status == "paused":
+            archive_mod._set_job_status(self._conn, job.id, "running")
             job.status = "running"
             self._pause_event.set()
             self._publish()
             return self.snapshot()
-        if job.status in ("waiting", "quota", "blocked", "session_expired"):
+        if job.status in ("waiting", "quota", "blocked", "session_expired", "interrupted"):
             if self._task is not None and not self._task.done():
                 raise HTTPException(409, "פעולת הטלגרם הקודמת עדיין מסתיימת.")
+            if self._transport_factory is None:
+                raise HTTPException(409, NO_SESSION_MESSAGE)
+            if self._master_key is None:
+                raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
             transport = self._transport_factory(chat=job.source_chat)
+            archive_mod._set_job_status(self._conn, job.id, "running")
             job.status = "running"
             job.error = None
             self._stop_requested = False
@@ -251,13 +281,16 @@ class JobManager:
 
     def stop(self) -> dict[str, Any]:
         job = self._require_job()
-        if job.status in ("waiting", "quota", "blocked", "session_expired"):
+        if job.status in ("waiting", "quota", "blocked", "session_expired", "interrupted"):
+            archive_mod._requeue_stale_claims(self._conn, job.id)
             archive_mod._set_job_status(self._conn, job.id, "stopped")
+            job.error = None
             job.status = "stopped"
             self._publish()
             return self.snapshot()
         if job.status not in ("running", "paused"):
             raise HTTPException(409, f"cannot stop a job in status {job.status!r}")
+        archive_mod._set_job_status(self._conn, job.id, "stopping")
         self._stop_requested = True
         job.status = "stopping"
         self._pause_event.set()

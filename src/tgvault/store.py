@@ -17,7 +17,7 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import AsyncIterator, Protocol
+from typing import AsyncIterator, Callable, Protocol
 
 from . import chunker, crypto, limits
 
@@ -59,6 +59,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     target_channel  INTEGER,
     status          TEXT NOT NULL,
     created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_jobs (
+    job_id          TEXT PRIMARY KEY REFERENCES jobs(id),
+    min_id          INTEGER NOT NULL,
+    max_id          INTEGER NOT NULL,
+    sender_id       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS job_ranges (
@@ -186,7 +193,8 @@ class Transport(Protocol):
 async def store_file(conn: sqlite3.Connection, transport: Transport, path: str | Path,
                       master_key: bytes, channel_id: int, *, name: str | None = None,
                       source_chat: int | None = None, source_msg_id: int | None = None,
-                      settings: limits.Settings | None = None) -> dict:
+                      settings: limits.Settings | None = None,
+                      on_stored: Callable[[str], None] | None = None) -> dict:
     """Chunk, encrypt, dedup-upload and index one file. Returns the `files` row.
 
     Each chunk is resolved against `chunk_store` (by its own transaction) before
@@ -195,6 +203,7 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
     chunk used are written together in ONE final transaction, so a crash or
     cancellation partway through leaves no `files` row and no refcount bump —
     only the (reusable, correctly deduped) chunk bytes already uploaded.
+    on_stored can write a source checkpoint in the same transaction as the index.
     """
     path = Path(path)
     chunk_size = pinned_chunk_size(conn)
@@ -202,6 +211,9 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
 
     existing = conn.execute("SELECT * FROM files WHERE sha256 = ?", (file_hash,)).fetchone()
     if existing is not None:
+        if on_stored is not None:
+            with conn:
+                on_stored(existing["id"])
         return dict(existing)
 
     if settings is not None:
@@ -265,6 +277,8 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
                 "WHERE chunk_hash = ? AND channel_id = ?",
                 (chunk_hash, channel_id),
             )
+        if on_stored is not None:
+            on_stored(file_id)
         conn.commit()
     except Exception:
         conn.rollback()

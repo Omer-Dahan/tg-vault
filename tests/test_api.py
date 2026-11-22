@@ -184,7 +184,7 @@ async def test_job_start_pause_resume_stop_without_network(conn, client_factory)
         # The job state machine never touched a real network: only our
         # in-memory FakeTransport ever saw a send/download call.
         row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        assert row["status"] in ("running", "done")
+        assert row["status"] in ("stopping", "stopped")
 
 
 @pytest.mark.asyncio
@@ -396,3 +396,143 @@ async def test_preview_disconnect_cancels_scan_and_closes_before_next_preview(co
         if not first.done():
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandon", [False, True])
+async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_factory, abandon):
+    in_flight = asyncio.Event()
+
+    class RestartTransport(FakeTransport):
+        def __init__(self):
+            super().__init__([
+                FakeMessage(id, sender_id=sender, data=f"file {id}".encode())
+                for id, sender in [(1, 7), (201, 7), (202, 8), (203, 7)]
+            ])
+            self.downloads = []
+            self.ranges = []
+            self.interrupt = True
+
+        async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
+            assert chat == SOURCE_CHAT
+            self.ranges.append((min_id, max_id))
+            async for message in super().iter_messages(chat, min_id, max_id):
+                yield message
+
+        async def download_media(self, message_id):
+            if self.interrupt and message_id == 203:
+                in_flight.set()
+                await asyncio.Future()
+            self.downloads.append(message_id)
+            return self._messages[message_id].data
+
+    transport = RestartTransport()
+    demo._mark_demo_passed(conn, SOURCE_CHAT)
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
+    db_path = conn.execute("PRAGMA database_list").fetchone()["file"]
+    app = make_app(conn, approve=True, transport=transport)
+    params = {
+        "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+        "min_id": 1, "max_id": 203, "sender_id": 7,
+    }
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        response = await client.post("/api/job/start", headers=auth_headers(), json=params)
+        assert response.status_code == 200
+        job_id = response.json()["job"]["id"]
+        await asyncio.wait_for(in_flight.wait(), timeout=3)
+    assert transport.downloads == [1, 201]
+    assert len(transport.sent_payloads) == 2
+
+    transport.interrupt = False
+    reopened = store.connect(db_path)
+    try:
+        app = make_app(reopened, approve=True, transport=transport)
+        async with app.router.lifespan_context(app), client_factory(app) as client:
+            state = await client.get("/api/state", headers=auth_headers())
+            job = state.json()["job"]
+            assert job["status"] == "interrupted"
+            assert job["id"] == job_id
+            assert {key: job[key] for key in params} == params
+            assert (job["done_ranges"], job["total_ranges"]) == (1, 2)
+            assert reopened.execute(
+                "SELECT status, claimed_by FROM job_ranges WHERE job_id = ? AND start_id = 201",
+                (job_id,),
+            ).fetchone()[:] == ("pending", None)
+            assert (await client.post(
+                "/api/job/start", headers=auth_headers(), json=params,
+            )).status_code == 409
+
+            if abandon:
+                response = await client.post("/api/job/stop", headers=auth_headers())
+                assert response.json()["job"]["status"] == "stopped"
+                assert (await client.post("/api/job/resume", headers=auth_headers())).status_code == 409
+                assert transport.downloads == [1, 201]
+                assert len(transport.sent_payloads) == 2
+            else:
+                response = await client.post("/api/job/resume", headers=auth_headers())
+                assert response.status_code == 200
+                assert response.json()["job"]["id"] == job_id
+                async with asyncio.timeout(3):
+                    while True:
+                        state = await client.get("/api/state", headers=auth_headers())
+                        if state.json()["job"]["status"] != "running":
+                            break
+                        await asyncio.sleep(0.01)
+                assert state.json()["job"]["status"] == "done"
+                assert transport.ranges == [(1, 200), (201, 203), (201, 203)]
+                assert transport.downloads == [1, 201, 203]
+                assert len(transport.sent_payloads) == 3
+                assert {row["channel_id"] for row in reopened.execute("SELECT channel_id FROM chunks")} == {
+                    TARGET_CHANNEL,
+                }
+
+        status = reopened.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()[0]
+        assert status == ("stopped" if abandon else "done")
+        assert make_app(reopened, approve=True, transport=transport).state.manager.snapshot()["job"] is None
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_after_final_manifest_does_not_upload_it_again(conn, client_factory):
+    disconnecting = asyncio.Event()
+
+    class ManifestTransport(FakeTransport):
+        interrupt = True
+
+        async def send_file(self, data, filename, caption, *, channel=None):
+            return await super().send_file(data, filename, caption)
+
+        async def disconnect(self):
+            if self.interrupt:
+                disconnecting.set()
+                await asyncio.Future()
+
+    transport = ManifestTransport([FakeMessage(1, data=b"file")])
+    store.meta_set(conn, "index_channel", "300")
+    store.meta_set(conn, "kdf_salt", "c2FsdA==")
+    demo._mark_demo_passed(conn, SOURCE_CHAT)
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
+    app = make_app(conn, approve=True, transport=transport)
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        response = await client.post("/api/job/start", headers=auth_headers(), json={
+            "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+            "min_id": 1, "max_id": 1,
+        })
+        assert response.status_code == 200
+        await asyncio.wait_for(disconnecting.wait(), timeout=3)
+    assert len(transport.sent_payloads) == 2
+
+    transport.interrupt = False
+    app = make_app(conn, approve=True, transport=transport)
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        response = await client.post("/api/job/resume", headers=auth_headers())
+        assert response.status_code == 200
+        async with asyncio.timeout(3):
+            while True:
+                state = await client.get("/api/state", headers=auth_headers())
+                if state.json()["job"]["status"] != "running":
+                    break
+                await asyncio.sleep(0.01)
+        assert state.json()["job"]["status"] == "done"
+    assert len(transport.sent_payloads) == 2

@@ -13,6 +13,7 @@ fresh per archive and must be stored, not assumed.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 
@@ -219,8 +220,15 @@ class ManifestPublisher:
                 chunk_size=store.pinned_chunk_size(self.conn), frame_size=crypto.FRAME_SIZE,
                 target_channel=self.target_channel,
             )
-            # Keep the recovery snapshot available when chunk uploads hit their quota.
-            await mirror_manifest(self.transport, int(self.index_channel), manifest)
+            payload = serialize_manifest(manifest)
+            digest = hashlib.sha256(payload).hexdigest()
+            mirror_key = f"manifest_digest:{self.index_channel}"
+            if store.meta_get(self.conn, mirror_key) != digest:
+                # Publish even when chunk uploads have hit their quota.
+                await self.transport.send_file(
+                    payload, MANIFEST_FILENAME, MANIFEST_CAPTION, channel=int(self.index_channel),
+                )
+                store.meta_set(self.conn, mirror_key, digest)
             self.last_count = count
 
 

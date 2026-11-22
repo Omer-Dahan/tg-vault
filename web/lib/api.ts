@@ -1,5 +1,6 @@
 export type JobStatus =
   | "running"
+  | "interrupted"
   | "paused"
   | "stopping"
   | "stopped"
