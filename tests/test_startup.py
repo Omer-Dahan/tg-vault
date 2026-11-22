@@ -123,13 +123,14 @@ def served_vault(tmp_path, monkeypatch):
         stop_cache(cache)
 
 
-SCAN = {"source_chat": 200, "target_channel": 2, "min_id": 1, "max_id": 3}
+PREVIEW = {"source_chat": 200, "min_id": 1, "max_id": 3}
+SCAN = {**PREVIEW, "target_channel": 2}
 ORIGINAL_TRANSPORT_FACTORY = telethon_io.TelethonTransport.from_session_file
 START_DIALOGS_CACHE = dialogs.DialogsCache.start
 
 
 async def assert_archive_flow(client, session_name):
-    preview = await client.post("/api/range/preview", json=SCAN)
+    preview = await client.post("/api/range/preview", json=PREVIEW)
     assert preview.status_code == 200, preview.text
     assert preview.json()["out_true"] == {"count": 3, "bytes": 3 * (len(session_name) + 1)}
     demo = await client.post("/api/demo", json=SCAN)
@@ -175,7 +176,7 @@ async def test_serve_picks_up_changes_to_saved_session_selection(served_vault):
     env_file.write_text("TGVAULT_SESSION=alice\n")
     client, used_sessions = served_vault()
     async with client:
-        assert (await client.post("/api/range/preview", json=SCAN)).status_code == 200
+        assert (await client.post("/api/range/preview", json=PREVIEW)).status_code == 200
         env_file.write_text("TGVAULT_SESSION=bob\n")
         await assert_archive_flow(client, "bob")
         assert [a["id"] for a in (await client.get("/api/accounts")).json()["accounts"]] == ["bob"]
@@ -193,7 +194,8 @@ async def test_serve_picks_up_changes_to_saved_session_selection(served_vault):
 async def test_serve_explains_missing_session_in_hebrew(served_vault, endpoint):
     client, used_sessions = served_vault()
     async with client:
-        response = await client.post(endpoint, json=SCAN)
+        body = PREVIEW if endpoint == "/api/range/preview" else SCAN
+        response = await client.post(endpoint, json=body)
         assert response.status_code == 409
         assert "יש להתחבר לטלגרם" in response.json()["detail"]
         assert (await client.get("/api/state")).json()["job"] is None
@@ -309,10 +311,10 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
     async with client:
         if failure == "network":
             with pytest.raises(OSError, match="network unavailable"):
-                await client.post("/api/range/preview", json=SCAN)
+                await client.post("/api/range/preview", json=PREVIEW)
             assert session.read_text() == "original"
         else:
-            response = await client.post("/api/range/preview", json=SCAN)
+            response = await client.post("/api/range/preview", json=PREVIEW)
             assert response.status_code == 409
             assert response.json()["code"] == "session_expired"
             assert "להתחבר מחדש" in response.json()["detail"]

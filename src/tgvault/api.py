@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import sqlite3
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
@@ -27,8 +28,10 @@ from typing import Any, Callable
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import archive as archive_mod
 from . import crypto as crypto_mod
@@ -36,21 +39,88 @@ from . import demo as demo_mod
 from . import limits as limits_mod
 from . import login as login_mod
 from . import store as store_mod
+from .api_requests import (
+    ArchiveBody, InitBody, LoginCodeBody, LoginPasswordBody, LoginStartBody,
+    ScanBody, SettingsBody, UnlockBody,
+)
 from .manifest import ManifestPublisher
 from .message_range import validate_scan_range
 
-MIN_PASSPHRASE_LEN = 12
+logger = logging.getLogger(__name__)
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
 NO_SESSION_MESSAGE = "אין חיבור פעיל לטלגרם. יש להתחבר לטלגרם דרך אשף ההתחברות."
 
 
-def _scan_bounds(body: dict[str, Any]) -> tuple[int, int]:
-    min_id, max_id = body.get("min_id"), body.get("max_id")
+def _scan_bounds(body: ScanBody) -> tuple[int, int]:
+    min_id, max_id = body.min_id, body.max_id
     try:
         validate_scan_range(min_id, max_id)
     except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(400, f"{exc} (max_id)") from exc
     return min_id, max_id
+
+
+_FIELD_LABELS = {
+    "min_id": "ID מזערי",
+    "max_id": "ID מרבי",
+    "bytes_per_day": "מכסת הנתונים היומית",
+    "messages_per_day": "מכסת ההודעות היומית",
+}
+
+_FORMAT_ERRORS = {
+    "name": "יש להזין שם חשבון ללא לוכסנים או תווי בקרה",
+    "phone": "יש להזין מספר טלפון תקין",
+    "code": "יש להזין קוד שמכיל ספרות בלבד",
+    "window_start": "יש להזין שעה בפורמט HH:MM",
+    "window_end": "יש להזין שעה בפורמט HH:MM",
+}
+
+_BODY_PARSE_ERROR = "לא ניתן לקרוא את גוף הבקשה (body) כ־JSON תקין."
+
+
+def _validation_message(error: dict[str, Any]) -> str:
+    location = error["loc"]
+    kind = error["type"]
+    if kind == "json_invalid":
+        return _BODY_PARSE_ERROR
+    if len(location) < 2:
+        return "יש לשלוח גוף בקשה (body) שמכיל אובייקט JSON."
+
+    field = str(location[1]).encode("utf-8", errors="backslashreplace").decode("utf-8")
+    label = _FIELD_LABELS.get(field, "השדה")
+    context = error.get("ctx", {})
+    if kind == "missing":
+        reason = "הוא שדה חובה"
+    elif kind == "extra_forbidden":
+        reason = "אינו שדה מוכר"
+    elif kind == "null_value" or error.get("input") is None:
+        reason = "חייב להכיל ערך"
+    elif kind == "int_type":
+        reason = "חייב להיות מספר שלם"
+    elif kind == "zero_id":
+        reason = "חייב להיות מזהה שאינו אפס"
+    elif kind in {"float_type", "finite_number"}:
+        reason = "חייב להיות מספר סופי"
+    elif kind == "bool_type":
+        reason = "חייב להיות ערך בוליאני (true או false)"
+    elif kind in {"string_type", "string_unicode"}:
+        reason = "חייב להכיל טקסט תקין"
+    elif kind == "blank":
+        reason = "חייב להכיל טקסט"
+    elif kind == "string_too_short":
+        reason = f"חייב להכיל לפחות {context['min_length']} תווים"
+    elif kind == "session_name_length":
+        reason = "ארוך מדי לשם חשבון"
+    elif kind == "greater_than_equal":
+        reason = f"חייב להיות גדול או שווה ל־{context['ge']}"
+    elif kind == "less_than_equal":
+        reason = f"חייב להיות קטן או שווה ל־{context['le']}"
+    elif kind == "string_pattern_mismatch":
+        guidance = _FORMAT_ERRORS.get(field, "יש לבדוק את פורמט הערך")
+        return f"הערך בשדה ({field}) אינו תקין. {guidance}."
+    else:
+        reason = "מכיל ערך שאינו תקין"
+    return f"{label} ({field}) {reason}."
 
 
 def _is_entity_not_found(exc: Exception) -> bool:
@@ -151,7 +221,7 @@ class JobManager:
                sender_id: int | None = None) -> dict[str, Any]:
         if ((self._task is not None and not self._task.done())
                 or (self._job is not None and self._job.status in ("blocked", "session_expired", "interrupted"))):
-            raise HTTPException(409, "a job is already active")
+            raise HTTPException(409, "כבר יש משימת גיבוי פעילה")
         if self._transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
         if self._master_key is None:
@@ -240,13 +310,13 @@ class JobManager:
 
     def _require_job(self) -> JobRecord:
         if self._job is None:
-            raise HTTPException(404, "no job has been started")
+            raise HTTPException(404, "טרם הופעלה משימת גיבוי")
         return self._job
 
     def pause(self) -> dict[str, Any]:
         job = self._require_job()
         if job.status != "running":
-            raise HTTPException(409, f"cannot pause a job in status {job.status!r}")
+            raise HTTPException(409, f"אי אפשר להשהות את משימת הגיבוי במצב הנוכחי ({job.status})")
         archive_mod._set_job_status(self._conn, job.id, "paused")
         job.status = "paused"
         self._pause_event.clear()
@@ -278,7 +348,7 @@ class JobManager:
             self._task = asyncio.ensure_future(self._run(transport))
             self._publish()
             return self.snapshot()
-        raise HTTPException(409, f"cannot resume a job in status {job.status!r}")
+        raise HTTPException(409, f"אי אפשר להמשיך את משימת הגיבוי במצב הנוכחי ({job.status})")
 
     def stop(self) -> dict[str, Any]:
         job = self._require_job()
@@ -290,7 +360,7 @@ class JobManager:
             self._publish()
             return self.snapshot()
         if job.status not in ("running", "paused"):
-            raise HTTPException(409, f"cannot stop a job in status {job.status!r}")
+            raise HTTPException(409, f"אי אפשר לעצור את משימת הגיבוי במצב הנוכחי ({job.status})")
         archive_mod._set_job_status(self._conn, job.id, "stopping")
         self._stop_requested = True
         job.status = "stopping"
@@ -334,6 +404,29 @@ def create_app(
             await app.state.login_manager.close()
 
     app = FastAPI(title="tgvault control API", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        detail = " ".join(_validation_message(error) for error in exc.errors())
+        return JSONResponse(status_code=400, content={"detail": detail})
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        detail = exc.detail
+        if exc.status_code == 400 and detail == "There was an error parsing the body":
+            detail = _BODY_PARSE_ERROR
+        elif request.url.path.startswith("/api/"):
+            if exc.status_code == 404 and detail == "Not Found":
+                detail = "נתיב הבקשה לא נמצא."
+            elif exc.status_code == 405 and detail == "Method Not Allowed":
+                detail = "שיטת הבקשה אינה נתמכת בנתיב הזה."
+        return JSONResponse(status_code=exc.status_code, content={"detail": detail}, headers=exc.headers)
+
+    @app.exception_handler(Exception)
+    async def unexpected_failure(request: Request, exc: Exception) -> JSONResponse:
+        logger.error("Unhandled error serving %s %s", request.method, request.url.path, exc_info=exc)
+        return JSONResponse(status_code=500, content={"detail": "אירעה שגיאה פנימית בשרת. יש לנסות שוב."})
+
     @app.exception_handler(login_mod.SessionExpired)
     async def session_expired(_request, exc: login_mod.SessionExpired) -> JSONResponse:
         return JSONResponse(status_code=409, content={"code": "session_expired", "detail": str(exc)})
@@ -369,11 +462,11 @@ def create_app(
         # in addition to the Authorization header every other endpoint uses.
         if authorization == f"Bearer {token}" or token_qs == token:
             return
-        raise HTTPException(401, "invalid or missing token")
+        raise HTTPException(401, "אסימון הגישה (token) חסר או אינו תקין")
 
     def require_approve() -> None:
         if not app.state.approve:
-            raise HTTPException(403, "server is read-only; restart with approve=True to allow writes")
+            raise HTTPException(403, "השרת במצב קריאה בלבד. יש להפעיל אותו מחדש עם הרשאת כתיבה (approve)")
 
     def require_unlocked() -> None:
         # Mirrors the check in JobManager.start; /api/unlock is the only way
@@ -435,20 +528,13 @@ def create_app(
         return {"initialized": initialized, "has_session": has_session}
 
     @app.post("/api/init")
-    async def init_vault(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+    async def init_vault(body: InitBody, _: None = Depends(check_token)) -> dict[str, Any]:
         if store_mod.meta_get(conn, "kdf_salt") is not None:
             raise HTTPException(409, "הכספת כבר מאותחלת")
-        passphrase = body.get("passphrase") or ""
-        target_channel = body.get("target_channel")
-        index_channel = body.get("index_channel")
-        if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE_LEN:
-            raise HTTPException(400, "הסיסמה חייבת להיות לפחות 12 תווים")
-        if target_channel is None or index_channel is None:
-            raise HTTPException(400, "יש לבחור ערוץ מטרה וערוץ אינדקס")
         try:
             key = store_mod.initialize_vault(
-                conn, passphrase=passphrase,
-                target_channel=int(target_channel), index_channel=int(index_channel),
+                conn, passphrase=body.passphrase,
+                target_channel=body.target_channel, index_channel=body.index_channel,
             )
         except store_mod.VaultAlreadyInitialized as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -457,21 +543,18 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/unlock")
-    async def unlock_vault(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+    async def unlock_vault(body: UnlockBody, _: None = Depends(check_token)) -> dict[str, Any]:
         """Install the master key after a restart; see check_token for why /api/unlock needs no `approve`."""
         salt_b64 = store_mod.meta_get(conn, "kdf_salt")
         if salt_b64 is None:
             raise HTTPException(409, "הכספת אינה מאותחלת")
-        passphrase = body.get("passphrase") or ""
         salt = base64.b64decode(salt_b64)
         t = int(store_mod.meta_get(conn, "kdf_t") or crypto_mod.DEFAULT_KDF_T)
         m = int(store_mod.meta_get(conn, "kdf_m") or crypto_mod.DEFAULT_KDF_M)
         p = int(store_mod.meta_get(conn, "kdf_p") or crypto_mod.DEFAULT_KDF_P)
-        if not isinstance(passphrase, str):
-            raise HTTPException(401, "סיסמה שגויה")
         try:
             key = crypto_mod.unlock_key(
-                passphrase, salt, t, m, p, store_mod.meta_get(conn, "kdf_check"),
+                body.passphrase, salt, t, m, p, store_mod.meta_get(conn, "kdf_check"),
             )
         except crypto_mod.MissingVerifier as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -490,57 +573,16 @@ def create_app(
             "job": {"status": job["status"] if job else None},
         }
 
-    def _validate_settings(body: dict[str, Any]) -> str | None:
-        try:
-            delay_min = float(body["delay_min_s"])
-            delay_max = float(body["delay_max_s"])
-            bytes_per_day = int(body["bytes_per_day"])
-            messages_per_day = int(body["messages_per_day"])
-            window_start = str(body["window_start"])
-            window_end = str(body["window_end"])
-            flood_wait_max_s = int(body["flood_wait_max_s"])
-        except (KeyError, TypeError, ValueError):
-            return "ערכי ההגדרות חסרים או אינם תקינים"
-        if not (0.5 <= delay_min <= 120):
-            return "ההשהיה המזערית חייבת להיות בין 0.5 ל-120 שניות"
-        if not (0.5 <= delay_max <= 120):
-            return "ההשהיה המרבית חייבת להיות בין 0.5 ל-120 שניות"
-        if not (1 * 1024 ** 3 <= bytes_per_day <= 200 * 1024 ** 3):
-            return "מכסת הנתונים היומית חייבת להיות בין 1 ל-200 GiB"
-        if not (50 <= messages_per_day <= 20000):
-            return "מכסת ההודעות היומית חייבת להיות בין 50 ל-20000"
-        for value in (window_start, window_end):
-            try:
-                limits_mod._parse_time(value)
-            except (ValueError, AttributeError):
-                return "שעות החלון חייבות להיות בפורמט HH:MM"
-        if not (10 <= flood_wait_max_s <= 3600):
-            return "זמן ההמתנה המרבי לפלוד חייב להיות בין 10 ל-3600 שניות"
-        return None
-
     @app.get("/api/settings")
     async def get_settings(_: None = Depends(check_token)) -> dict[str, Any]:
         limits_mod.ensure_schema(conn)
         return _settings_payload(limits_mod.Settings.load(conn))
 
     @app.put("/api/settings")
-    async def put_settings(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+    async def put_settings(body: SettingsBody, _: None = Depends(check_token)) -> dict[str, Any]:
         limits_mod.ensure_schema(conn)
-        error = _validate_settings(body)
-        if error:
-            raise HTTPException(400, error)
         current = limits_mod.Settings.load(conn)
-        updated = replace(
-            current,
-            delay_min_s=float(body["delay_min_s"]),
-            delay_max_s=float(body["delay_max_s"]),
-            bytes_per_day=int(body["bytes_per_day"]),
-            messages_per_day=int(body["messages_per_day"]),
-            window_enabled=bool(body.get("window_enabled", current.window_enabled)),
-            window_start=str(body["window_start"]),
-            window_end=str(body["window_end"]),
-            flood_wait_max_s=int(body["flood_wait_max_s"]),
-        )
+        updated = replace(current, **body.model_dump(exclude_unset=True))
         updated.save(conn)
         return _settings_payload(updated)
 
@@ -576,7 +618,7 @@ def create_app(
     preview_lock = asyncio.Lock()
 
     @app.post("/api/range/preview")
-    async def range_preview(body: dict[str, Any], request: Request,
+    async def range_preview(body: ScanBody, request: Request,
                             _: None = Depends(check_token)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
@@ -586,10 +628,10 @@ def create_app(
             async with preview_lock:
                 transport = transport_factory()
                 breakdown = {True: {"count": 0, "bytes": 0}, False: {"count": 0, "bytes": 0}}
-                sender_id = body.get("sender_id")
+                sender_id = body.sender_id
                 try:
                     async for message in transport.iter_messages(
-                        body["source_chat"], min_id=min_id, max_id=max_id,
+                        body.source_chat, min_id=min_id, max_id=max_id,
                     ):
                         if sender_id is not None and getattr(message, "sender_id", None) != sender_id:
                             continue
@@ -623,43 +665,43 @@ def create_app(
 
     def require_login_manager() -> login_mod.LoginManager:
         if app.state.login_manager is None:
-            raise HTTPException(503, "login is not configured")
+            raise HTTPException(503, "התחברות לטלגרם אינה זמינה בהגדרות השרת")
         return app.state.login_manager
 
     @app.post("/api/login/start")
-    async def login_start(body: dict[str, Any], _: None = Depends(check_token),
+    async def login_start(body: LoginStartBody, _: None = Depends(check_token),
                            __: None = Depends(require_approve)) -> dict[str, Any]:
         manager = require_login_manager()
         try:
-            return await manager.start(body["name"], body["phone"])
+            return await manager.start(body.name, body.phone)
         except login_mod.LoginError as exc:
             raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/login/code")
-    async def login_code(body: dict[str, Any], _: None = Depends(check_token),
+    async def login_code(body: LoginCodeBody, _: None = Depends(check_token),
                           __: None = Depends(require_approve)) -> dict[str, Any]:
         manager = require_login_manager()
         try:
-            return await manager.submit_code(body["login_id"], body["code"])
+            return await manager.submit_code(body.login_id, body.code)
         except login_mod.LoginError as exc:
             raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/login/password")
-    async def login_password(body: dict[str, Any], _: None = Depends(check_token),
+    async def login_password(body: LoginPasswordBody, _: None = Depends(check_token),
                               __: None = Depends(require_approve)) -> dict[str, Any]:
         manager = require_login_manager()
         try:
-            return await manager.submit_password(body["login_id"], body["password"])
+            return await manager.submit_password(body.login_id, body.password)
         except login_mod.LoginError as exc:
             raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/demo")
-    async def run_demo(body: dict[str, Any], _: None = Depends(check_token),
+    async def run_demo(body: ArchiveBody, _: None = Depends(check_token),
                         __: None = Depends(require_approve), ___: None = Depends(require_unlocked)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
         if transport_factory is None:
             raise HTTPException(409, NO_SESSION_MESSAGE)
-        transport = transport_factory(chat=body["source_chat"])
+        transport = transport_factory(chat=body.source_chat)
         try:
             async with AsyncExitStack() as cleanup:
                 cleanup.push_async_callback(store_mod.disconnect_transport, transport)
@@ -671,9 +713,9 @@ def create_app(
                     return verifier
 
                 return await demo_mod.run_demo(
-                    conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
+                    conn, transport, source_chat=body.source_chat, target_channel=body.target_channel,
                     master_key=app.state.master_key, min_id=min_id, max_id=max_id,
-                    sender_id=body.get("sender_id"),
+                    sender_id=body.sender_id,
                     verify_transport_factory=verification_transport,
                 )
         except ValueError as exc:
@@ -686,16 +728,16 @@ def create_app(
             raise HTTPException(400, f"אימות הקובץ \"{exc.filename}\" נכשל") from exc
 
     @app.post("/api/job/start")
-    async def job_start(body: dict[str, Any], _: None = Depends(check_token),
+    async def job_start(body: ArchiveBody, _: None = Depends(check_token),
                          __: None = Depends(require_approve)) -> dict[str, Any]:
         min_id, max_id = _scan_bounds(body)
-        if not demo_mod.is_demo_passed(conn, body["source_chat"]):
+        if not demo_mod.is_demo_passed(conn, body.source_chat):
             if session_provider is not None:
                 session_provider()
-            raise HTTPException(409, "demo has not passed for this chat; run the 3-file demo first")
+            raise HTTPException(409, "יש להשלים את הדגמת שלושת הקבצים עבור הצ׳אט שנבחר (source_chat)")
         return manager.start(
-            source_chat=body["source_chat"], target_channel=body["target_channel"],
-            min_id=min_id, max_id=max_id, sender_id=body.get("sender_id"),
+            source_chat=body.source_chat, target_channel=body.target_channel,
+            min_id=min_id, max_id=max_id, sender_id=body.sender_id,
         )
 
     @app.post("/api/job/pause")

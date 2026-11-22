@@ -275,12 +275,11 @@ async def test_invalid_scan_range_is_rejected_before_planning_or_telegram(
         conn=conn, token=TOKEN, approve=True, master_key=MASTER_KEY,
         transport_factory=unexpected_call,
     )
+    body = {"source_chat": SOURCE_CHAT, "min_id": min_id, "max_id": max_id}
+    if endpoint != "/api/range/preview":
+        body["target_channel"] = TARGET_CHANNEL
     async with client_factory(app) as client:
-        response = await client.post(
-            endpoint, headers=auth_headers(),
-            json={"source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
-                  "min_id": min_id, "max_id": max_id},
-        )
+        response = await client.post(endpoint, headers=auth_headers(), json=body)
         assert response.status_code == 400
         assert field in response.json()["detail"]
         state = await client.get("/api/state", headers=auth_headers())

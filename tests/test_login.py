@@ -185,7 +185,7 @@ async def test_api_wrong_code_returns_400_without_session(conn, client_factory, 
         login_id = resp.json()["login_id"]
 
         resp = await client.post(
-            "/api/login/code", json={"login_id": login_id, "code": "wrong"},
+            "/api/login/code", json={"login_id": login_id, "code": "00000"},
             headers=auth_headers(),
         )
         assert resp.status_code == 400

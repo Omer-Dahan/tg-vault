@@ -116,7 +116,7 @@ class LoginManager:
             raise
         except Exception as exc:
             await client.disconnect()
-            raise LoginError("failed to send login code") from exc
+            raise LoginError("שליחת קוד התחברות למספר הטלפון (phone) נכשלה") from exc
         self._pending[login_id] = {
             "client": client, "name": name, "phone": phone, "session_path": session_path,
         }
@@ -136,7 +136,7 @@ class LoginManager:
             raise
         except Exception as exc:
             await self._abort(login_id)
-            raise LoginError("invalid code") from exc
+            raise LoginError("קוד ההתחברות (code) אינו תקין") from exc
         return await self._finish(login_id)
 
     async def submit_password(self, login_id: str, password: str) -> dict[str, Any]:
@@ -150,7 +150,7 @@ class LoginManager:
             raise
         except Exception as exc:
             await self._abort(login_id)
-            raise LoginError("invalid password") from exc
+            raise LoginError("סיסמת הטלגרם (password) אינה תקינה") from exc
         return await self._finish(login_id)
 
     async def close(self) -> None:
@@ -160,7 +160,7 @@ class LoginManager:
     def _require_pending(self, login_id: str) -> dict[str, Any]:
         pending = self._pending.get(login_id)
         if pending is None:
-            raise LoginError("unknown or expired login id")
+            raise LoginError("מזהה ההתחברות (login_id) אינו מוכר או שפג תוקפו")
         return pending
 
     async def _finish(self, login_id: str) -> dict[str, Any]:

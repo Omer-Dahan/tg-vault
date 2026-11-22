@@ -8,6 +8,7 @@ dependencies = [
     "cryptography",
     "argon2-cffi",
     "fastapi",
+    "pydantic>=2",
     "uvicorn[standard]",
 ]
 
