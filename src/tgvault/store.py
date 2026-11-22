@@ -53,6 +53,16 @@ CREATE TABLE IF NOT EXISTS chunk_store (
     PRIMARY KEY (chunk_hash, channel_id)
 );
 
+-- Written before a chunk is sent and cleared once its message id is indexed.
+-- A row that survives a restart means the send may have reached Telegram
+-- without being recorded, so the channel is searched before sending again.
+CREATE TABLE IF NOT EXISTS pending_uploads (
+    chunk_hash  TEXT NOT NULL,
+    channel_id  INTEGER NOT NULL,
+    started_at  INTEGER NOT NULL,
+    PRIMARY KEY (chunk_hash, channel_id)
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
     id              TEXT PRIMARY KEY,
     source_chat     INTEGER,
@@ -180,6 +190,29 @@ class Transport(Protocol):
         ...
 
 
+async def _find_orphan_upload(transport, channel_id: int, chunk_hash: str,
+                              payload_size: int) -> int | None:
+    """Message id of a chunk that reached the channel but was never indexed.
+
+    A kill or a dropped connection between Telegram accepting the upload and
+    the local index recording it leaves exactly this orphan. The chunk's hash is
+    its caption, so a caption search finds it without downloading anything.
+    """
+    iter_messages = getattr(transport, "iter_messages", None)
+    if iter_messages is None:
+        return None
+    async for message in iter_messages(channel_id, search=chunk_hash, limit=20):
+        if getattr(message, "raw_text", None) != chunk_hash:
+            continue
+        if getattr(message, "document", None) is None:
+            continue
+        size = getattr(getattr(message, "file", None), "size", None)
+        if isinstance(size, int) and size != payload_size:
+            continue
+        return int(message.id)
+    return None
+
+
 async def store_file(conn: sqlite3.Connection, transport: Transport, path: str | Path,
                       master_key: bytes, channel_id: int, *, name: str | None = None,
                       source_chat: int | None = None, source_msg_id: int | None = None,
@@ -236,14 +269,33 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
             if settings is not None:
                 limits.check_window(conn, settings)
                 limits.check_quota(conn, settings, nbytes=len(payload), messages=1)
-            message_id = await transport.send_file(payload, f"{chunk_hash}.bin", chunk_hash)
+            interrupted = conn.execute(
+                "SELECT 1 FROM pending_uploads WHERE chunk_hash = ? AND channel_id = ?",
+                (chunk_hash, channel_id),
+            ).fetchone() is not None
+            if not interrupted:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO pending_uploads (chunk_hash, channel_id, started_at) "
+                        "VALUES (?, ?, ?)", (chunk_hash, channel_id, int(time.time())),
+                    )
+            recovered = (await _find_orphan_upload(transport, channel_id, chunk_hash, len(payload))
+                         if interrupted else None)
+            if recovered is not None:
+                message_id = recovered
+            else:
+                message_id = await transport.send_file(payload, f"{chunk_hash}.bin", chunk_hash)
             with conn:
+                conn.execute(
+                    "DELETE FROM pending_uploads WHERE chunk_hash = ? AND channel_id = ?",
+                    (chunk_hash, channel_id),
+                )
                 conn.execute(
                     "INSERT INTO chunk_store (chunk_hash, channel_id, message_id, size, refcount) "
                     "VALUES (?, ?, ?, ?, 0)",
                     (chunk_hash, channel_id, message_id, len(plain_chunk)),
                 )
-                if settings is not None:
+                if settings is not None and recovered is None:
                     limits.charge(conn, nbytes=len(payload))
         resolved.append((chunk_hash, message_id, len(plain_chunk)))
         bytes_done += len(plain_chunk)
@@ -273,7 +325,9 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
         if on_stored is not None:
             on_stored(file_id)
         conn.commit()
-    except Exception:
+    except BaseException:
+        # Also Ctrl-C and task cancellation: never leave a half-written file
+        # transaction open for a later commit on this connection to finish.
         conn.rollback()
         raise
 
