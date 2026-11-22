@@ -66,7 +66,7 @@ def make_app(conn, *, approve=False, transport=None):
         token=TOKEN,
         accounts=[],
         dialogs_provider=lambda: [{"id": 1, "title": "Saved Messages"}],
-        transport_factory=(lambda: transport) if transport is not None else None,
+        transport_factory=(lambda chat=None: transport) if transport is not None else None,
         master_key=MASTER_KEY,
         approve=approve,
     )
@@ -91,7 +91,9 @@ async def test_state_requires_token(conn, client_factory):
         resp = await client.get("/api/state", headers=auth_headers())
         assert resp.status_code == 200
         body = resp.json()
-        assert body == {"approve": False, "job": None}
+        assert body == {
+            "approve": False, "job": None, "initialized": False, "unlocked": True,
+        }
 
 
 @pytest.mark.asyncio

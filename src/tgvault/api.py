@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -112,8 +114,10 @@ class JobManager:
                sender_id: int | None = None) -> dict[str, Any]:
         if self._job is not None and self._job.status in ("running", "paused"):
             raise HTTPException(409, "a job is already active")
-        if self._transport_factory is None or self._master_key is None:
+        if self._transport_factory is None:
             raise HTTPException(503, "job runner has no transport configured")
+        if self._master_key is None:
+            raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
         settings = limits_mod.Settings.load(self._conn)
         if settings.window_enabled and not limits_mod.in_window(settings):
             raise HTTPException(
@@ -263,9 +267,23 @@ def create_app(
         if not app.state.approve:
             raise HTTPException(403, "server is read-only; restart with approve=True to allow writes")
 
+    def require_unlocked() -> None:
+        # Mirrors the check in JobManager.start; /api/unlock is the only way
+        # to clear this once the process has restarted with no passphrase.
+        if app.state.master_key is None:
+            raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
+
+    def _kdf_check(key: bytes) -> str:
+        return base64.b64encode(hmac.new(key, b"tgvault", hashlib.sha256).digest()).decode("ascii")
+
     @app.get("/api/state")
     async def get_state(_: None = Depends(check_token)) -> dict[str, Any]:
-        return {"approve": app.state.approve, **manager.snapshot()}
+        return {
+            "approve": app.state.approve,
+            "initialized": store_mod.meta_get(conn, "kdf_salt") is not None,
+            "unlocked": app.state.master_key is not None,
+            **manager.snapshot(),
+        }
 
     @app.get("/api/accounts")
     async def get_accounts(_: None = Depends(check_token)) -> dict[str, Any]:
@@ -313,6 +331,29 @@ def create_app(
         store_mod.meta_set(conn, "kdf_p", str(INIT_KDF_P))
         store_mod.meta_set(conn, "target_channel", str(int(target_channel)))
         store_mod.meta_set(conn, "index_channel", str(int(index_channel)))
+        store_mod.meta_set(conn, "kdf_check", _kdf_check(key))
+        manager.set_master_key(key)
+        app.state.master_key = key
+        return {"ok": True}
+
+    @app.post("/api/unlock")
+    async def unlock_vault(body: dict[str, Any], _: None = Depends(check_token)) -> dict[str, Any]:
+        """Install the master key after a restart; see check_token for why /api/unlock needs no `approve`."""
+        salt_b64 = store_mod.meta_get(conn, "kdf_salt")
+        if salt_b64 is None:
+            raise HTTPException(409, "הכספת אינה מאותחלת")
+        passphrase = body.get("passphrase") or ""
+        salt = base64.b64decode(salt_b64)
+        t = int(store_mod.meta_get(conn, "kdf_t") or INIT_KDF_T)
+        m = int(store_mod.meta_get(conn, "kdf_m") or INIT_KDF_M)
+        p = int(store_mod.meta_get(conn, "kdf_p") or INIT_KDF_P)
+        key = crypto_mod.derive_master_key(passphrase, salt, t, m, p)
+        check = _kdf_check(key)
+        stored_check = store_mod.meta_get(conn, "kdf_check")
+        if stored_check is None:
+            store_mod.meta_set(conn, "kdf_check", check)
+        elif not hmac.compare_digest(check, stored_check):
+            raise HTTPException(401, "סיסמה שגויה")
         manager.set_master_key(key)
         app.state.master_key = key
         return {"ok": True}
@@ -373,13 +414,13 @@ def create_app(
 
     @app.post("/api/demo")
     async def run_demo(body: dict[str, Any], _: None = Depends(check_token),
-                        __: None = Depends(require_approve)) -> dict[str, Any]:
-        if transport_factory is None or master_key is None:
+                        __: None = Depends(require_approve), ___: None = Depends(require_unlocked)) -> dict[str, Any]:
+        if transport_factory is None:
             raise HTTPException(503, "job runner has no transport configured")
-        transport = transport_factory()
+        transport = transport_factory(chat=body["source_chat"])
         return await demo_mod.run_demo(
             conn, transport, source_chat=body["source_chat"], target_channel=body["target_channel"],
-            master_key=master_key, min_id=body["min_id"], max_id=body["max_id"],
+            master_key=app.state.master_key, min_id=body["min_id"], max_id=body["max_id"],
             sender_id=body.get("sender_id"),
         )
 

@@ -22,6 +22,8 @@ export interface JobRecord {
 export interface StateResponse {
   approve: boolean;
   job: JobRecord | null;
+  initialized: boolean;
+  unlocked: boolean;
 }
 
 export interface AccountInfo {
@@ -253,6 +255,16 @@ export function initVault(
   body: InitRequest,
 ): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(config, "/api/init", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function unlockVault(
+  config: ApiConfig,
+  body: { passphrase: string },
+): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(config, "/api/unlock", {
     method: "POST",
     body: JSON.stringify(body),
   });

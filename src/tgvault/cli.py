@@ -309,13 +309,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     master_key = None
     if args.passphrase_env:
         master_key = _master_key(conn, _resolve_passphrase(args))
-    target_channel = None
-    if store.meta_get(conn, "target_channel") is not None:
-        target_channel = _target_channel(conn)
     session_name = _resolve_session(args)
+
+    def _current_target_channel() -> int | None:
+        value = store.meta_get(conn, "target_channel")
+        return int(value) if value is not None else None
+
     transport_factory = (
         (lambda chat=None: telethon_io.TelethonTransport.from_session_file(
-            str(login_mod.SESSIONS_DIR / f"{session_name}.session"), channel=target_channel, chat=chat,
+            str(login_mod.SESSIONS_DIR / f"{session_name}.session"),
+            channel=_current_target_channel(), chat=chat,
         ))
         if session_name else None
     )

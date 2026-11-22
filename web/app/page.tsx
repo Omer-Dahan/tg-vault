@@ -6,12 +6,14 @@ import Sidebar from "@/components/Sidebar";
 import JobPanel from "@/components/JobPanel";
 import LiveState from "@/components/LiveState";
 import InitPanel from "@/components/InitPanel";
+import UnlockPanel from "@/components/UnlockPanel";
 
 export default function Home() {
   const [config] = useState(() => readApiConfig());
   const [job, setJob] = useState<JobRecord | null>(null);
   const [sourceChat, setSourceChat] = useState("");
   const [initialized, setInitialized] = useState<boolean | null>(null);
+  const [unlocked, setUnlocked] = useState<boolean | null>(null);
 
   useEffect(() => {
     getInitStatus(config)
@@ -19,11 +21,18 @@ export default function Home() {
       .catch(() => setInitialized(true));
   }, [config]);
 
+  function refreshState() {
+    getState(config)
+      .then((snapshot) => {
+        setJob(snapshot.job);
+        setUnlocked(snapshot.unlocked);
+      })
+      .catch(() => undefined);
+  }
+
   useEffect(() => {
     if (!initialized) return;
-    getState(config)
-      .then((snapshot) => setJob(snapshot.job))
-      .catch(() => undefined);
+    refreshState();
   }, [config, initialized]);
 
   function handleSnapshot(snapshot: StateResponse) {
@@ -38,8 +47,16 @@ export default function Home() {
     );
   }
 
-  if (initialized === null) {
+  if (initialized === null || (initialized && unlocked === null)) {
     return <div className="h-screen" />;
+  }
+
+  if (initialized && unlocked === false) {
+    return (
+      <div className="flex h-screen items-center justify-center overflow-y-auto">
+        <UnlockPanel config={config} onUnlocked={refreshState} />
+      </div>
+    );
   }
 
   return (
