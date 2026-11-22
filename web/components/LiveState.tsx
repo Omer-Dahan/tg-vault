@@ -9,6 +9,7 @@ interface LogLine {
 }
 
 function describe(snapshot: StateResponse): string {
+  if (snapshot.activity) return snapshot.activity.text;
   if (!snapshot.job) return "אין עבודה פעילה";
   const j = snapshot.job;
   return `עבודה ${j.id}: ${j.status} (${j.done_ranges}/${j.total_ranges})${

@@ -45,6 +45,7 @@ from .api_requests import (
 )
 from .manifest import ManifestPublisher
 from .message_range import validate_scan_range
+from .progress import ProgressTracker
 
 logger = logging.getLogger(__name__)
 DEMO_IDLE_TIMEOUT_SECONDS = 45
@@ -174,6 +175,7 @@ class JobManager:
         self._pause_event.set()
         self._stop_requested = False
         self._subscribers: list[asyncio.Queue] = []
+        self.progress = ProgressTracker(self._publish)
 
     def _recover_job(self) -> JobRecord | None:
         row = self._conn.execute(
@@ -201,6 +203,13 @@ class JobManager:
         self._master_key = key
 
     def snapshot(self) -> dict[str, Any]:
+        snap = self._job_snapshot()
+        activity = self.progress.snapshot()
+        if activity is not None:
+            snap["activity"] = activity
+        return snap
+
+    def _job_snapshot(self) -> dict[str, Any]:
         if self._job is None:
             return {"job": None}
         j = self._job
@@ -267,6 +276,7 @@ class JobManager:
         job = self._job
         assert job is not None
         status, reason = "done", None
+        self.progress.start("job", total_ranges=job.total_ranges, done_ranges=job.done_ranges)
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             settings = limits_mod.Settings.load(self._conn)
@@ -284,6 +294,7 @@ class JobManager:
                         source_chat=job.source_chat, target_channel=job.target_channel,
                         master_key=self._master_key, sender_id=job.sender_id,
                         settings=settings, publisher=publisher,
+                        progress=self.progress,
                     )
                 except limits_mod.QuotaExceeded:
                     # A smaller manifest may still fit after a file hits the byte cap.
@@ -292,7 +303,7 @@ class JobManager:
                     raise
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
                 job.done_ranges += 1
-                self._publish()
+                self.progress.range_done()
             await publisher.publish(final=True)
         except limits_mod.OutsideWindow as exc:
             status, reason = "waiting", str(exc)
@@ -315,6 +326,7 @@ class JobManager:
                     status, reason = "error", str(exc)
             job.flood_wait_seconds += getattr(transport, "flood_wait_seconds", 0)
             self._transport = None
+            self.progress.finish()
         if self._stop_requested:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             status, reason = "stopped", None
@@ -761,6 +773,9 @@ def create_app(
             except Exception:
                 logger.exception("Demo transport cleanup failed")
 
+        # A running job owns the live state; a demo launched beside it stays silent.
+        tracker = manager.progress if not manager.progress.active else ProgressTracker(lambda: None)
+        tracker.start("demo", total_files=demo_mod.DEMO_FILE_LIMIT)
         slow_log = loop.call_later(DEMO_LOG_INTERVAL_SECONDS, log_slow_demo)
         try:
             async with AsyncExitStack() as cleanup:
@@ -788,7 +803,7 @@ def create_app(
                             conn, transport, source_chat=body.source_chat, target_channel=body.target_channel,
                             master_key=app.state.master_key, min_id=min_id, max_id=max_id,
                             sender_id=body.sender_id, verify_transport_factory=verification_transport,
-                            on_step=step,
+                            on_step=step, progress=tracker,
                         )
                 finally:
                     active = False
@@ -820,6 +835,7 @@ def create_app(
             raise HTTPException(500, f"ההדגמה נכשלה בשלב {label}. פרטי התקלה נרשמו ביומן השרת.") from exc
         finally:
             slow_log.cancel()
+            tracker.finish()
 
     @app.post("/api/job/start")
     async def job_start(body: ArchiveBody, _: None = Depends(check_token),

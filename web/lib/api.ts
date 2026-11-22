@@ -24,9 +24,30 @@ export interface JobRecord {
   error: string | null;
 }
 
+export interface ActivityFile {
+  message_id: number;
+  name: string;
+  size: number;
+  bytes_done: number;
+  chunks_done: number;
+  chunks_total: number;
+}
+
+export interface Activity {
+  kind: "job" | "demo";
+  step: string;
+  step_label: string;
+  file: ActivityFile | null;
+  files_done: number;
+  bytes_archived: number;
+  overall_percent: number;
+  text: string;
+}
+
 export interface StateResponse {
   approve: boolean;
   job: JobRecord | null;
+  activity?: Activity;
   initialized: boolean;
   unlocked: boolean;
 }

@@ -184,7 +184,8 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
                       master_key: bytes, channel_id: int, *, name: str | None = None,
                       source_chat: int | None = None, source_msg_id: int | None = None,
                       settings: limits.Settings | None = None,
-                      on_stored: Callable[[str], None] | None = None) -> dict:
+                      on_stored: Callable[[str], None] | None = None,
+                      on_progress: Callable[[int, int, int], None] | None = None) -> dict:
     """Chunk, encrypt, dedup-upload and index one file. Returns the `files` row.
 
     Each chunk is resolved against `chunk_store` (by its own transaction) before
@@ -194,6 +195,8 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
     cancellation partway through leaves no `files` row and no refcount bump —
     only the (reusable, correctly deduped) chunk bytes already uploaded.
     on_stored can write a source checkpoint in the same transaction as the index.
+    on_progress(chunks_done, chunks_total, bytes_done) fires after each chunk is
+    resolved, whether it was uploaded or reused.
     """
     path = Path(path)
     chunk_size = pinned_chunk_size(conn)
@@ -218,6 +221,8 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
         limits.check_quota(conn, settings, nbytes=sum(missing.values()), messages=len(missing))
 
     resolved: list[tuple[str, int, int]] = []  # (chunk_hash, message_id, size)
+    total_chunks = -(-path.stat().st_size // chunk_size)
+    bytes_done = 0
     for plain_chunk in chunker.iter_chunks(path, chunk_size):
         chunk_hash = hashlib.sha256(plain_chunk).hexdigest()
         row = conn.execute(
@@ -241,6 +246,9 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
                 if settings is not None:
                     limits.charge(conn, nbytes=len(payload))
         resolved.append((chunk_hash, message_id, len(plain_chunk)))
+        bytes_done += len(plain_chunk)
+        if on_progress is not None:
+            on_progress(len(resolved), total_chunks, bytes_done)
 
     file_id = str(uuid.uuid4())
     now = int(time.time())

@@ -28,6 +28,7 @@ from typing import Any, Callable
 from . import limits as limits_mod
 from . import store as store_mod
 from .manifest import ManifestPublisher
+from .progress import ProgressTracker
 from .message_range import validate_scan_range
 
 RANGE_SIZE = 200
@@ -158,21 +159,33 @@ async def _store_locked(conn: sqlite3.Connection, transport, path: Path,
                         master_key: bytes, target_channel: int, *, name: str,
                         source_chat: int, source_msg_id: int,
                         settings: limits_mod.Settings,
-                        on_stored: Callable[[str], None] | None = None) -> dict[str, Any]:
+                        on_stored: Callable[[str], None] | None = None,
+                        on_progress: Callable[[int, int, int], None] | None = None) -> dict[str, Any]:
     async with limits_mod.upload_lock(conn):
         return await store_mod.store_file(
             conn, transport, path, master_key, target_channel, name=name,
             source_chat=source_chat, source_msg_id=source_msg_id, settings=settings,
-            on_stored=on_stored,
+            on_stored=on_stored, on_progress=on_progress,
         )
+
+
+def announced_size(message: Any) -> int:
+    """Size the source message advertises, or 0 when it does not say."""
+    size = getattr(getattr(message, "file", None), "size", None)
+    if size is None:
+        size = getattr(message, "file_size", None)
+    return size if isinstance(size, int) else 0
 
 
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
                           sender_id: int | None,
-                          settings: limits_mod.Settings, publisher: ManifestPublisher) -> None:
+                          settings: limits_mod.Settings, publisher: ManifestPublisher,
+                          progress: ProgressTracker | None = None) -> None:
     start_id, end_id = range_row["start_id"], range_row["end_id"]
+    if progress is not None:
+        progress.range_started(start_id, end_id)
     async for message in transport.iter_messages(source_chat, min_id=start_id, max_id=end_id):
         if message.id < start_id or message.id > end_id:
             continue
@@ -188,8 +201,13 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
 
         limits_mod.check_window(conn, settings)
 
-        data = await transport.download_media(message.id)
         filename = (message.file.name if getattr(message, "file", None) else None) or f"{message.id}.bin"
+        if progress is not None:
+            progress.step("download", message.id)
+            progress.file_info(filename, announced_size(message))
+        data = await transport.download_media(message.id)
+        if progress is not None:
+            progress.file_info(filename, len(data))
 
         def checkpoint(file_id: str) -> None:
             conn.execute(
@@ -201,11 +219,17 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / filename
             path.write_bytes(data)
+            if progress is not None:
+                progress.step("archive")
             await _store_locked(
                 conn, transport, path, master_key, target_channel,
                 name=filename, source_chat=source_chat, source_msg_id=message.id,
                 settings=settings, on_stored=checkpoint,
+                on_progress=progress.chunk if progress is not None else None,
             )
+        if progress is not None:
+            progress.file_done(len(data))
+            progress.step("manifest")
         await publisher.publish()
 
 
