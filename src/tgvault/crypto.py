@@ -41,13 +41,15 @@ NONCE_LEN = 12
 # Changing it would fork the ciphertext layout of every existing chunk.
 FRAME_SIZE = 256 * 1024
 
+DEFAULT_KDF_T, DEFAULT_KDF_M, DEFAULT_KDF_P = 3, 65536, 4
+
 _HKDF_SALT = b"tgvault-chunk-v1"
 _MASTER_KEY_LEN = 32
 
 
 # ── key derivation ───────────────────────────────────────────────────────────
-def derive_master_key(passphrase: str, salt: bytes, t: int = 3, m: int = 65536,
-                       p: int = 4) -> bytes:
+def derive_master_key(passphrase: str, salt: bytes, t: int = DEFAULT_KDF_T,
+                       m: int = DEFAULT_KDF_M, p: int = DEFAULT_KDF_P) -> bytes:
     """32-byte master key from a passphrase via argon2id.
 
     `salt`, `t` (time cost), `m` (memory cost in KiB) and `p` (parallelism)

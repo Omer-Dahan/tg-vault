@@ -21,6 +21,7 @@ from . import archive as archive_mod
 from . import limits as limits_mod
 from . import restore as restore_mod
 from . import store as store_mod
+from .manifest import ManifestPublisher
 
 DEMO_FILE_LIMIT = 3
 
@@ -76,6 +77,7 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
     job_id = archive_mod.create_job(conn, source_chat=source_chat, target_channel=target_channel)
     verify_transport = verify_transport_factory() if verify_transport_factory is not None else transport
 
+    publisher = ManifestPublisher(conn, transport, target_channel)
     results: list[dict[str, Any]] = []
     async for message in transport.iter_messages(source_chat, min_id=min_id, max_id=max_id):
         if len(results) >= DEMO_FILE_LIMIT:
@@ -126,6 +128,7 @@ async def run_demo(conn, transport, *, source_chat: int, target_channel: int,
             "elapsed_seconds": time.monotonic() - started,
         })
 
+    await publisher.publish(final=True)
     conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job_id,))
     conn.commit()
 

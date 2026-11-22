@@ -26,11 +26,15 @@ class FakeTransport:
     def __init__(self, messages, *, chat=None, uploads=None):
         self._messages = {m.id: m for m in messages}
         self._uploads: dict[int, bytes] = uploads if uploads is not None else {}
+        self.index_uploads = []
         self._next_upload_id = 5000
         self.sent_payloads = []
         self.chat = chat
 
-    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+    async def send_file(self, data: bytes, filename: str, caption: str, *, channel=None) -> int:
+        if channel is not None:
+            self.index_uploads.append((channel, data))
+            return len(self.index_uploads)
         self._next_upload_id += 1
         self.sent_payloads.append(data)
         self._uploads[self._next_upload_id] = data
@@ -184,3 +188,5 @@ async def test_unlock_then_demo_reaches_fake_transport_with_source_chat(conn, cl
         assert demo_resp.json()["passed"] is True
 
     assert [t.chat for t in holder] == [SOURCE_CHAT, None]
+    [(channel, _)] = holder[0].index_uploads
+    assert channel == INDEX_CHANNEL

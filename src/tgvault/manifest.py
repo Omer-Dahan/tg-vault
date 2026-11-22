@@ -16,6 +16,8 @@ import base64
 import json
 import sqlite3
 
+from . import crypto, limits, store
+
 
 class ManifestError(ValueError):
     """Raised when manifest bytes do not parse into a valid tgvault manifest."""
@@ -125,6 +127,8 @@ def parse_manifest(data: bytes | str) -> dict:
         if not isinstance(file_entry["chunks"], list):
             raise ManifestError("file entry's chunks must be a list")
         for chunk_entry in file_entry["chunks"]:
+            if not isinstance(chunk_entry, dict):
+                raise ManifestError("chunk entries must be objects")
             for key in ("idx", "message_id", "hash", "size"):
                 if key not in chunk_entry:
                     raise ManifestError(f"chunk entry missing {key!r}")
@@ -149,13 +153,19 @@ def due_for_mirror(file_count: int, interval: int = MIRROR_INTERVAL) -> bool:
     return file_count > 0 and file_count % interval == 0
 
 
+MANIFEST_FILENAME = "manifest.json"
+MANIFEST_CAPTION = "tgvault-manifest"
+
+
 async def mirror_manifest(transport, index_channel: int, manifest: dict) -> int:
     """Upload the manifest as a document to the index channel's chat.
 
     Returns the message_id so a caller can record it (e.g. for `status`).
     """
     payload = serialize_manifest(manifest)
-    return await transport.send_file(payload, "manifest.json", "tgvault-manifest")
+    return await transport.send_file(
+        payload, MANIFEST_FILENAME, MANIFEST_CAPTION, channel=index_channel,
+    )
 
 
 async def mirror_manifest_if_due(conn: sqlite3.Connection, transport, index_channel: int,
@@ -167,3 +177,53 @@ async def mirror_manifest_if_due(conn: sqlite3.Connection, transport, index_chan
     if not due_for_mirror(file_count):
         return None
     return await mirror_manifest(transport, index_channel, manifest)
+
+
+class ManifestPublisher:
+    """Publish cumulative snapshots of committed files during an archive run."""
+
+    def __init__(self, conn: sqlite3.Connection, transport, target_channel: int) -> None:
+        self.conn = conn
+        self.transport = transport
+        self.target_channel = target_channel
+        self.index_channel = store.meta_get(conn, "index_channel")
+        self.last_count = None
+        if self.index_channel is not None:
+            configured_target = store.meta_get(conn, "target_channel")
+            if configured_target is not None and target_channel != int(configured_target):
+                raise ManifestError("archive target does not match the configured vault channel")
+
+    async def publish(self, *, final: bool = False) -> None:
+        if self.index_channel is None:
+            return
+        if not final:
+            count = self.conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"]
+            if count == self.last_count or not due_for_mirror(count):
+                return
+        async with limits.upload_lock(self.conn):
+            count = self.conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"]
+            if count == 0 or (not final and count == self.last_count):
+                return
+            salt = store.meta_get(self.conn, "kdf_salt")
+            if salt is None:
+                raise ManifestError("vault is missing its KDF salt")
+            manifest = build_manifest(
+                self.conn, kdf_salt=base64.b64decode(salt),
+                kdf_t=int(store.meta_get(self.conn, "kdf_t") or crypto.DEFAULT_KDF_T),
+                kdf_m=int(store.meta_get(self.conn, "kdf_m") or crypto.DEFAULT_KDF_M),
+                kdf_p=int(store.meta_get(self.conn, "kdf_p") or crypto.DEFAULT_KDF_P),
+                chunk_size=store.pinned_chunk_size(self.conn), frame_size=crypto.FRAME_SIZE,
+                target_channel=self.target_channel,
+            )
+            # Keep the recovery snapshot available when chunk uploads hit their quota.
+            await mirror_manifest(self.transport, int(self.index_channel), manifest)
+            self.last_count = count
+
+
+async def fetch_latest_manifest(transport, index_channel: int) -> dict:
+    # Telethon iterates newest first. Ignore ordinary channel traffic.
+    async for message in transport.iter_messages(index_channel):
+        if (message.raw_text == MANIFEST_CAPTION and message.document
+                and getattr(message.file, "name", None) == MANIFEST_FILENAME):
+            return parse_manifest(await transport.download_media(message.id))
+    raise ManifestError(f"no tgvault manifest found in index channel {index_channel}")

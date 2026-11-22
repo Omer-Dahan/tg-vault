@@ -29,6 +29,7 @@ from typing import Any
 from . import accounts as accounts_mod
 from . import limits as limits_mod
 from . import store as store_mod
+from .manifest import ManifestPublisher
 from .message_range import validate_scan_range
 
 RANGE_SIZE = 200
@@ -176,7 +177,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
                           sender_id: int | None,
-                          settings: limits_mod.Settings) -> None:
+                          settings: limits_mod.Settings, publisher: ManifestPublisher) -> None:
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     async for message in transport.iter_messages(source_chat, min_id=start_id, max_id=end_id):
         if message.id < start_id or message.id > end_id:
@@ -210,6 +211,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
             (job_id, message.id, row["id"], int(time.time())),
         )
         conn.commit()
+        await publisher.publish()
 
 
 async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_chat: int,
@@ -244,6 +246,7 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     except limits_mod.OutsideWindow as exc:
         return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
 
+    publisher = ManifestPublisher(conn, transport, target_channel)
     while True:
         range_row = claim_range(conn, job_id, worker_id)
         if range_row is None:
@@ -252,16 +255,19 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
             await _process_range(
                 conn, transport, job_id, range_row,
                 source_chat=source_chat, target_channel=target_channel,
-                master_key=master_key, sender_id=sender_id, settings=settings,
+                master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
             )
         except limits_mod.OutsideWindow as exc:
+            await publisher.publish(final=True)
             return {"job_id": job_id, "status": "waiting", "reason": str(exc)}
         except limits_mod.QuotaExceeded as exc:
+            await publisher.publish(final=True)
             return {"job_id": job_id, "status": "quota", "reason": str(exc)}
         except limits_mod.Blocked as exc:
             return {"job_id": job_id, "status": "blocked", "reason": str(exc)}
         complete_range(conn, job_id, range_row["start_id"])
 
+    await publisher.publish(final=True)
     conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job_id,))
     conn.commit()
     return {"job_id": job_id, "status": "done", "reason": None}

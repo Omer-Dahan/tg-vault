@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from tgvault import chunker, cli, limits, store
+from tgvault import chunker, cli, limits, manifest, store
 
 MASTER_KEY_ENV = "TGVAULT_TEST_PASSPHRASE"
 SOURCE_CHAT = 100
@@ -27,11 +27,15 @@ class FakeMessage:
 class FakeTransport:
     def __init__(self, messages: list[FakeMessage]):
         self._messages = {m.id: m for m in messages}
+        self.index_uploads = []
         self._next_upload_id = 1000
         self.sent_payloads: list[bytes] = []
         self.downloaded_ids: list[int] = []
 
-    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+    async def send_file(self, data: bytes, filename: str, caption: str, *, channel=None) -> int:
+        if channel is not None:
+            self.index_uploads.append((channel, data))
+            return len(self.index_uploads)
         self._next_upload_id += 1
         self.sent_payloads.append(data)
         return self._next_upload_id
@@ -103,6 +107,10 @@ def test_init_then_archive_through_cli_fake_transport(
         "--passphrase-env", passphrase_env,
     ])
     assert rc == 0
+
+    [(channel, snapshot)] = transport.index_uploads
+    assert channel == INDEX_CHANNEL
+    assert len(manifest.parse_manifest(snapshot)["files"]) == message_cap
 
     files = conn.execute("SELECT source_msg_id FROM files ORDER BY source_msg_id").fetchall()
     if message_cap == 1:

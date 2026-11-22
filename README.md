@@ -32,26 +32,26 @@ python -m tgvault archive \
 ```
 
 Run `tgvault init` first to create the index database and pick the target
-and index channels. `tgvault manifest --out manifest.json` then builds the
-manifest you'll need for `verify` and `restore`.
+and index channels. Archive jobs publish a compact JSON snapshot to the
+index channel every 50 indexed files and again at the end of the run.
+The snapshot contains the file and chunk hashes, chunk message IDs, and
+the Argon2id salt and parameters. You can also export a local copy with
+`tgvault manifest --out manifest.json`.
 
 ### `tgvault restore`
 
-Restores every file in a manifest from *any* account with read access to
-the chunks' channel — no local index database and no particular uploading
-account required. This is the drill you should actually practice:
+On a fresh machine, sign in with any Telegram account that can read both
+the index and chunk-storage channels. The restore command finds the latest
+manifest, derives the key from your passphrase, and reads the chunk channel
+named in the manifest. It does not need the original machine's database.
 
-```python
-import asyncio
-from tgvault import manifest as manifest_mod, restore, crypto
-
-manifest = manifest_mod.parse_manifest(open("manifest.json", "rb").read())
-master_key = crypto.derive_master_key(
-    passphrase, manifest_mod.kdf_salt_bytes(manifest),
-    manifest["kdf"]["t"], manifest["kdf"]["m"], manifest["kdf"]["p"],
-)
-asyncio.run(restore.restore(manifest, transport, master_key, "restored/"))
+```bash
+tgvault restore --index-channel <index_channel_id> \
+  --session <reader_session> --out restored/
 ```
+
+Use `--manifest manifest.json` in place of `--index-channel` to restore from
+a local manifest copy.
 
 Each file is written to a `.part` path first and only renamed into place
 once its reassembled plaintext's sha256 matches the manifest, so a killed
@@ -97,13 +97,11 @@ account:
 
 1. Log in with a *different* Telegram account/session that only has read
    access to the target and index channels — not the one that archived.
-2. Pull the latest manifest from the index channel (or use a local copy of
-   `manifest.json`).
-3. Run `tgvault verify` against that manifest to sample-check chunk health
-   without pulling everything back down.
-4. Run `tgvault restore` into a scratch directory and compare sha256 for
-   every restored file against the manifest.
-5. If anything fails, treat it as an incident: the whole point of a
+2. Run `tgvault restore --index-channel` into a scratch directory and compare
+   SHA-256 for every restored file against the manifest.
+3. To sample-check chunk health, save a local copy of the manifest and run
+   `tgvault verify --manifest manifest.json`.
+4. If anything fails, treat it as an incident: the whole point of a
    separate uploading account and passphrase-derived keys is that restore
    works even when the original account is gone, so a failure here means
    the archive itself — not just one account — is broken.

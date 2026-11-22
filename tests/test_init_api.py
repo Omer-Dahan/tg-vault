@@ -3,7 +3,7 @@ import asyncio
 import httpx
 import pytest
 
-from tgvault import chunker, store
+from tgvault import chunker, manifest, store
 from tgvault.api import create_app
 
 TOKEN = "s3cr3t"
@@ -27,10 +27,14 @@ class FakeMessage:
 class FakeTransport:
     def __init__(self, messages):
         self._messages = {m.id: m for m in messages}
+        self.index_uploads = []
         self._next_upload_id = 5000
         self.sent_payloads = []
 
-    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+    async def send_file(self, data: bytes, filename: str, caption: str, *, channel=None) -> int:
+        if channel is not None:
+            self.index_uploads.append((channel, data))
+            return len(self.index_uploads)
         self._next_upload_id += 1
         self.sent_payloads.append(data)
         return self._next_upload_id
@@ -127,6 +131,9 @@ async def test_init_writes_meta_and_lets_a_job_start(conn, client_factory):
     while manager.snapshot()["job"]["status"] == "running":
         await asyncio.sleep(0.01)
     assert manager.snapshot()["job"]["status"] == "done"
+    [(channel, snapshot)] = transport.index_uploads
+    assert channel == INDEX_CHANNEL
+    assert len(manifest.parse_manifest(snapshot)["files"]) == 1
 
 
 @pytest.mark.asyncio

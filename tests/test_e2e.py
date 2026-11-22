@@ -3,8 +3,11 @@ test_e2e.py — end-to-end: archive 3 files under one session, restore them
 with a different session (no shared local index DB, no shared account),
 and confirm every restored file's sha256 matches the original.
 """
+import asyncio
+import base64
 import hashlib
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -116,3 +119,104 @@ async def test_archive_then_restore_with_different_session_matches_sha256(conn, 
         assert hashlib.sha256(restored_bytes).hexdigest() == file_entry["sha256"]
         original = files_data[int(file_entry["name"].removeprefix("file").removesuffix(".bin"))]
         assert hashlib.sha256(restored_bytes).hexdigest() == hashlib.sha256(original).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore(
+    conn, tmp_path, monkeypatch,
+):
+    from tgvault import cli, telethon_io
+
+    index_channel = -1002222222222
+    metadata = {
+        "index_channel": index_channel,
+        "target_channel": TARGET_CHANNEL,
+        "kdf_salt": base64.b64encode(KDF_SALT).decode(),
+        "kdf_t": KDF_T, "kdf_m": KDF_M, "kdf_p": KDF_P,
+    }
+    for key, value in metadata.items():
+        store.meta_set(conn, key, str(value))
+
+    originals = {i: os.urandom(4096) for i in range(1, 52)}
+    source = [
+        SimpleNamespace(id=i, out=True, document=True, file=SimpleNamespace(name=f"{i}.bin"))
+        for i in originals
+    ]
+    channels = {SOURCE_CHAT: {}, TARGET_CHANNEL: {}, index_channel: {}}
+
+    class TelegramClient:
+        def __init__(self, *, writer):
+            self.writer = writer
+
+        async def connect(self):
+            pass
+
+        async def get_dialogs(self, limit):
+            pass
+
+        async def send_file(self, channel, payload, *, caption, force_document):
+            assert self.writer and force_document
+            messages = channels[channel]
+            message = SimpleNamespace(
+                id=len(messages) + 1, document=True, raw_text=caption,
+                file=SimpleNamespace(name=payload.name),
+            )
+            messages[message.id] = (message, payload.read())
+            return message
+
+        async def get_messages(self, channel, *, ids):
+            if channel == SOURCE_CHAT:
+                assert self.writer
+                if ids == 51:
+                    assert len(channels[index_channel]) == 1
+                return originals[ids]
+            return channels[channel][ids][1]
+
+        async def download_media(self, message, *, file):
+            assert file is bytes
+            return message
+
+        async def iter_messages(self, chat, **kwargs):
+            if chat == SOURCE_CHAT:
+                assert self.writer
+                for message in source:
+                    yield message
+            else:
+                for message, _ in reversed(list(channels[chat].values())):
+                    yield message
+
+    writer = telethon_io.TelethonTransport(
+        TelegramClient(writer=True), channel=TARGET_CHANNEL, chat=SOURCE_CHAT,
+    )
+    key = crypto.derive_master_key(PASSPHRASE, KDF_SALT, KDF_T, KDF_M, KDF_P)
+    job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+    result = await archive.run_job(
+        conn, writer, job_id=job_id, source_chat=SOURCE_CHAT,
+        target_channel=TARGET_CHANNEL, master_key=key, min_id=1, max_id=51,
+    )
+    assert result["status"] == "done"
+    snapshots = [payload for _, payload in channels[index_channel].values()]
+    assert [len(manifest_mod.parse_manifest(payload)["files"]) for payload in snapshots] == [50, 51]
+    assert len(snapshots[-1]) < sum(map(len, originals.values())) / 10
+
+    # The restore process has a different account and an empty working directory.
+    index_writer = telethon_io.TelethonTransport(TelegramClient(writer=True), channel=index_channel)
+    await index_writer.send_file(b"unrelated", "notes.txt", "notes")
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    monkeypatch.chdir(fresh)
+    monkeypatch.setenv("TEST_VAULT_PASSPHRASE", PASSPHRASE)
+    monkeypatch.setattr(
+        cli, "build_transport",
+        lambda args: telethon_io.TelethonTransport(TelegramClient(writer=False), channel=args.channel),
+    )
+    status = await asyncio.to_thread(
+        cli.main, ["restore", "--index-channel", str(index_channel), "--session", "reader",
+                   "--out", "restored", "--passphrase-env", "TEST_VAULT_PASSPHRASE"],
+    )
+    assert status == 0
+    assert not (fresh / "tgvault.db").exists()
+    assert {path.name: hashlib.sha256(path.read_bytes()).digest()
+            for path in (fresh / "restored").iterdir()} == {
+                f"{i}.bin": hashlib.sha256(data).digest() for i, data in originals.items()
+            }

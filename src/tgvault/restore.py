@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -42,29 +43,34 @@ async def restore_file(transport: Any, master_key: bytes, file_entry: dict,
                         dest_dir: str | Path) -> Path:
     """Restore one manifest file entry into `dest_dir`.
 
-    Writes to `<name>.part` first, then renames to `<name>` only after the
+    Writes to a temporary `.part` file first, then renames to `<name>` only after the
     reassembled plaintext's sha256 matches the manifest's recorded hash.
     """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    final_path = dest_dir / file_entry["name"]
-    part_path = dest_dir / (file_entry["name"] + ".part")
+    name = file_entry["name"]
+    if (not isinstance(name, str) or name in ("", ".", "..")
+            or "/" in name or "\\" in name or "\x00" in name):
+        raise RestoreError(f"invalid filename in manifest: {name!r}")
+    final_path = dest_dir / name
 
     hasher = hashlib.sha256()
-    with open(part_path, "wb") as f:
-        for chunk in sorted(file_entry["chunks"], key=lambda c: c["idx"]):
-            plaintext = await _download_chunk_plaintext(transport, master_key, chunk)
-            hasher.update(plaintext)
-            f.write(plaintext)
-
-    if hasher.hexdigest() != file_entry["sha256"]:
+    part = tempfile.NamedTemporaryFile(dir=dest_dir, suffix=".part", delete=False)
+    part_path = Path(part.name)
+    try:
+        with part:
+            for chunk in sorted(file_entry["chunks"], key=lambda c: c["idx"]):
+                plaintext = await _download_chunk_plaintext(transport, master_key, chunk)
+                hasher.update(plaintext)
+                part.write(plaintext)
+        if hasher.hexdigest() != file_entry["sha256"]:
+            raise RestoreError(
+                f"restored {name!r} hash mismatch: "
+                f"expected {file_entry['sha256']}, got {hasher.hexdigest()}"
+            )
+        part_path.rename(final_path)
+    finally:
         part_path.unlink(missing_ok=True)
-        raise RestoreError(
-            f"restored {file_entry['name']!r} hash mismatch: "
-            f"expected {file_entry['sha256']}, got {hasher.hexdigest()}"
-        )
-
-    part_path.rename(final_path)
     return final_path
 
 

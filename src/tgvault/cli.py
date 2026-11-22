@@ -145,7 +145,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     conn = store.connect(args.db)
     passphrase = _resolve_passphrase(args)
     salt = os.urandom(16)
-    t, m, p = 3, 65536, 4
+    t, m, p = crypto.DEFAULT_KDF_T, crypto.DEFAULT_KDF_M, crypto.DEFAULT_KDF_P
     crypto.derive_master_key(passphrase, salt, t, m, p)  # sanity-check it derives
     store.meta_set(conn, "kdf_salt", base64.b64encode(salt).decode("ascii"))
     store.meta_set(conn, "kdf_t", str(t))
@@ -254,16 +254,27 @@ def _read_manifest(path: str) -> dict:
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    manifest = _read_manifest(args.manifest)
+    _load_env_file(Path.cwd() / ENV_FILE_NAME)
+    args.session = _resolve_session(args)
     passphrase = _resolve_passphrase(args)
+    paths = asyncio.run(_restore(args, passphrase))
+    print(f"restored {len(paths)} file(s) to {args.out}")
+    return 0
+
+
+async def _restore(args: argparse.Namespace, passphrase: str) -> list[Path]:
+    if args.manifest is not None:
+        manifest = _read_manifest(args.manifest)
+    else:
+        args.channel = args.index_channel
+        index_transport = build_transport(args)
+        manifest = await manifest_mod.fetch_latest_manifest(index_transport, args.index_channel)
     salt = manifest_mod.kdf_salt_bytes(manifest)
     kdf = manifest["kdf"]
     master_key = crypto.derive_master_key(passphrase, salt, kdf["t"], kdf["m"], kdf["p"])
     args.channel = manifest["target_channel"]
     transport = build_transport(args)
-    paths = asyncio.run(restore_mod.restore(manifest, transport, master_key, args.out))
-    print(f"restored {len(paths)} file(s) to {args.out}")
-    return 0
+    return await restore_mod.restore(manifest, transport, master_key, args.out)
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -407,7 +418,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.set_defaults(func=cmd_status)
 
     p_restore = sub.add_parser("restore", help="restore every file in a manifest from the archive")
-    p_restore.add_argument("--manifest", required=True, help="path to a manifest file")
+    manifest_source = p_restore.add_mutually_exclusive_group(required=True)
+    manifest_source.add_argument("--manifest", help="path to a manifest file")
+    manifest_source.add_argument("--index-channel", type=int, help="read the newest manifest from this channel")
     p_restore.add_argument("--session", default=None, help="name of a saved login session to restore with")
     p_restore.add_argument("--out", required=True, help="directory to restore files into")
     add_passphrase_arg(p_restore)
@@ -439,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except CliError as exc:
+    except (CliError, manifest_mod.ManifestError, restore_mod.RestoreError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

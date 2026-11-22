@@ -40,9 +40,9 @@ from . import demo as demo_mod
 from . import limits as limits_mod
 from . import login as login_mod
 from . import store as store_mod
+from .manifest import ManifestPublisher
 from .message_range import validate_scan_range
 
-INIT_KDF_T, INIT_KDF_M, INIT_KDF_P = 3, 65536, 4
 MIN_PASSPHRASE_LEN = 12
 CHAT_NOT_FOUND_MESSAGE = "הצ׳אט לא נמצא בחשבון הזה; בחר אותו מהרשימה מימין"
 
@@ -161,35 +161,38 @@ class JobManager:
         transport = self._transport_factory(chat=job.source_chat)
         settings = limits_mod.Settings.load(self._conn)
         try:
-            while True:
-                if self._stop_requested:
-                    job.status = "stopped"
-                    return
+            publisher = ManifestPublisher(self._conn, transport, job.target_channel)
+            status, reason = "done", None
+            while not self._stop_requested:
                 await self._pause_event.wait()
                 if self._stop_requested:
-                    job.status = "stopped"
-                    return
+                    break
                 range_row = archive_mod.claim_range(self._conn, job.id, "api")
                 if range_row is None:
                     break
-                await archive_mod._process_range(
-                    self._conn, transport, job.id, range_row,
-                    source_chat=job.source_chat, target_channel=job.target_channel,
-                    master_key=self._master_key, sender_id=job.sender_id,
-                    settings=settings,
-                )
+                try:
+                    await archive_mod._process_range(
+                        self._conn, transport, job.id, range_row,
+                        source_chat=job.source_chat, target_channel=job.target_channel,
+                        master_key=self._master_key, sender_id=job.sender_id,
+                        settings=settings, publisher=publisher,
+                    )
+                except limits_mod.OutsideWindow as exc:
+                    status, reason = "waiting", str(exc)
+                    break
+                except limits_mod.QuotaExceeded as exc:
+                    status, reason = "quota", str(exc)
+                    break
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
                 job.done_ranges += 1
                 self._publish()
-            job.status = "done"
-            self._conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job.id,))
-            self._conn.commit()
-        except limits_mod.OutsideWindow as exc:
-            job.status = "waiting"
-            job.error = str(exc)
-        except limits_mod.QuotaExceeded as exc:
-            job.status = "quota"
-            job.error = str(exc)
+            await publisher.publish(final=True)
+            if self._stop_requested:
+                status, reason = "stopped", None
+            if status == "done":
+                self._conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (job.id,))
+                self._conn.commit()
+            job.status, job.error = status, reason
         except limits_mod.Blocked as exc:
             job.status = "blocked"
             job.error = str(exc)
@@ -369,11 +372,11 @@ def create_app(
         if target_channel is None or index_channel is None:
             raise HTTPException(400, "יש לבחור ערוץ מטרה וערוץ אינדקס")
         salt = os.urandom(16)
-        key = crypto_mod.derive_master_key(passphrase, salt, INIT_KDF_T, INIT_KDF_M, INIT_KDF_P)
+        key = crypto_mod.derive_master_key(passphrase, salt)
         store_mod.meta_set(conn, "kdf_salt", base64.b64encode(salt).decode("ascii"))
-        store_mod.meta_set(conn, "kdf_t", str(INIT_KDF_T))
-        store_mod.meta_set(conn, "kdf_m", str(INIT_KDF_M))
-        store_mod.meta_set(conn, "kdf_p", str(INIT_KDF_P))
+        store_mod.meta_set(conn, "kdf_t", str(crypto_mod.DEFAULT_KDF_T))
+        store_mod.meta_set(conn, "kdf_m", str(crypto_mod.DEFAULT_KDF_M))
+        store_mod.meta_set(conn, "kdf_p", str(crypto_mod.DEFAULT_KDF_P))
         store_mod.meta_set(conn, "target_channel", str(int(target_channel)))
         store_mod.meta_set(conn, "index_channel", str(int(index_channel)))
         store_mod.meta_set(conn, "kdf_check", _kdf_check(key))
@@ -389,9 +392,9 @@ def create_app(
             raise HTTPException(409, "הכספת אינה מאותחלת")
         passphrase = body.get("passphrase") or ""
         salt = base64.b64decode(salt_b64)
-        t = int(store_mod.meta_get(conn, "kdf_t") or INIT_KDF_T)
-        m = int(store_mod.meta_get(conn, "kdf_m") or INIT_KDF_M)
-        p = int(store_mod.meta_get(conn, "kdf_p") or INIT_KDF_P)
+        t = int(store_mod.meta_get(conn, "kdf_t") or crypto_mod.DEFAULT_KDF_T)
+        m = int(store_mod.meta_get(conn, "kdf_m") or crypto_mod.DEFAULT_KDF_M)
+        p = int(store_mod.meta_get(conn, "kdf_p") or crypto_mod.DEFAULT_KDF_P)
         key = crypto_mod.derive_master_key(passphrase, salt, t, m, p)
         check = _kdf_check(key)
         stored_check = store_mod.meta_get(conn, "kdf_check")

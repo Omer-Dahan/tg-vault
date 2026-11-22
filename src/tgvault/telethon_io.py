@@ -89,8 +89,8 @@ def client_from_session_file(session_path: str) -> TelegramClient:
 class TelethonTransport:
     """Wraps an already-authorized `TelegramClient` for archive/scan/restore.
 
-    `send_file` always acts on the `channel` this instance is bound to (the
-    vault's chunk-storage channel). `download_media` acts on `chat` when one
+    `send_file` defaults to the bound chunk-storage channel. Manifest
+    uploads explicitly select the index channel. `download_media` acts on `chat` when one
     is bound — the *source* chat archiving/scanning read from, which is
     generally not the storage channel — falling back to `channel` when it
     isn't, which is the restore/verify path's download of its own
@@ -148,13 +148,15 @@ class TelethonTransport:
     def _is_entity_error(exc: ValueError) -> bool:
         return "input entity" in str(exc).lower()
 
-    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+    async def send_file(self, data: bytes, filename: str, caption: str, *,
+                        channel: int | None = None) -> int:
         await self.connect()
         buf = BytesIO(data)
         buf.name = filename
         try:
             message = await self._client.send_file(
-                self._require_channel(), buf, caption=caption, force_document=True,
+                self._require_channel() if channel is None else channel,
+                buf, caption=caption, force_document=True,
             )
         except FloodWaitError as exc:
             raise accounts_mod.FloodWait(exc.seconds) from exc

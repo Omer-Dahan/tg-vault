@@ -17,7 +17,7 @@ class FakeTransport:
         self._next_id = 1
         self.sent: list[tuple[bytes, str, str]] = []
 
-    async def send_file(self, data: bytes, filename: str, caption: str) -> int:
+    async def send_file(self, data: bytes, filename: str, caption: str, *, channel: int | None = None) -> int:
         message_id = self._next_id
         self._next_id += 1
         self.messages[message_id] = data
