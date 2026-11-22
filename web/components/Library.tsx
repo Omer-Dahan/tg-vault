@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { type ApiConfig, type ArchivedFile, getFiles, getPlayAddress } from "@/lib/api";
+import { type ApiConfig, type ArchivedFile, getDownloadAddress, getFiles, getPlayAddress } from "@/lib/api";
 import { KIND_LABEL, type MediaKind, bytes, clock, count, dateTime, mediaKind, monthKey, monthLabel } from "@/lib/format";
 
 const PAGE = 60;
@@ -37,6 +37,7 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
   const [failed, setFailed] = useState(false);
   const [src, setSrc] = useState<string | null>(null);
   const [renewals, setRenewals] = useState(0);
+  const [saving, setSaving] = useState(false);
   const fileId = file?.id ?? null;
   const kind = file ? mediaKind(file.type) : "other";
   const playable = kind === "video" || kind === "image" || kind === "audio";
@@ -66,6 +67,20 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
     },
     [config, fileId, renewals],
   );
+
+  const download = useCallback(() => {
+    if (!fileId) return;
+    setSaving(true);
+    getDownloadAddress(config, fileId)
+      .then((address) => {
+        const link = document.createElement("a");
+        link.href = `${config.baseUrl}${address.url}`;
+        link.download = "";
+        link.click();
+      })
+      .catch(() => setFailed(true))
+      .finally(() => setSaving(false));
+  }, [config, fileId]);
 
   if (!file) {
     return (
@@ -112,6 +127,12 @@ function Viewer({ config, file }: { config: ApiConfig; file: ArchivedFile | null
             {file.source_msg_id !== null && <> · הודעה <span className="ltr mono">{count(file.source_msg_id)}</span>
               {file.source_chat !== null && <> בצ׳אט <span className="ltr mono">{file.source_chat}</span></>}</>}
           </span>
+        </div>
+        <div className="flex flex-col gap-[var(--s-1)] sm:items-end">
+          <button type="button" className="key key-accent" onClick={download} disabled={saving}>
+            {saving ? "מכין הורדה…" : "הורדה"}
+          </button>
+          <span className="note">הקובץ נשאר בארכיון. רק העותק המוגש להורדה זמני, נשלח פעם אחת ואינו נשמר בשרת.</span>
         </div>
       </div>
     </section>

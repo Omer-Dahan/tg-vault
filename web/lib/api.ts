@@ -384,6 +384,11 @@ export function getPlayAddress(config: ApiConfig, fileId: string): Promise<PlayA
   return request<PlayAddress>(config, `/api/files/${encodeURIComponent(fileId)}/play`, { method: "POST" });
 }
 
+/** A single-use address that hands the browser the real bytes of the file being viewed. */
+export function getDownloadAddress(config: ApiConfig, fileId: string): Promise<PlayAddress> {
+  return request<PlayAddress>(config, `/api/files/${encodeURIComponent(fileId)}/download`, { method: "POST" });
+}
+
 export interface LogResponse {
   available: boolean;
   lines: string[];

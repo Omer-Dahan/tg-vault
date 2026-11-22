@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
 import secrets
 import sqlite3
 import time
@@ -792,6 +793,7 @@ def create_app(
 
     # Play tickets live only in this process: a restart (a new session) voids all of them.
     tickets: dict[str, tuple[str, float]] = {}
+    downloads: dict[str, tuple[str, float]] = {}  # single-use: popped on first request
 
     def playable(row) -> str | None:
         mime = catalog_mod.media_type(row)
@@ -828,7 +830,33 @@ def create_app(
         if entry is None or entry[1] <= clock():
             tickets.pop(ticket, None)
             raise HTTPException(410, "כתובת הניגון פגה; יש לבקש כתובת חדשה")
-        file_id = entry[0]
+        return await serve_file(entry[0], request, "inline")
+
+    @app.post("/api/files/{file_id}/download")
+    async def issue_download_address(file_id: str, _: None = Depends(check_token),
+                                     __: None = Depends(require_unlocked)) -> dict[str, Any]:
+        try:
+            streaming_mod.load_file(conn, file_id)
+        except streaming_mod.UnknownFile as exc:
+            raise HTTPException(404, "הקובץ לא נמצא בארכיון") from exc
+        now = clock()
+        for stale in [t for t, (_f, exp) in downloads.items() if exp <= now]:
+            del downloads[stale]
+        ticket = secrets.token_urlsafe(32)
+        downloads[ticket] = (file_id, now + play_ttl)
+        return {"url": f"/api/download/{ticket}", "expires_in": play_ttl}
+
+    @app.get("/api/download/{ticket}")
+    async def download(ticket: str, request: Request,
+                       __: None = Depends(require_unlocked)) -> Response:
+        # One transfer per address: it is spent the moment it is used. The bytes are decrypted
+        # frame by frame in memory and sent; nothing is written to disk, so nothing is left behind.
+        entry = downloads.pop(ticket, None)
+        if entry is None or entry[1] <= clock():
+            raise HTTPException(410, "כתובת ההורדה פגה או נוצלה; יש לבקש כתובת חדשה")
+        return await serve_file(entry[0], request, "attachment")
+
+    async def serve_file(file_id: str, request: Request, disposition: str) -> Response:
         try:
             row, _chunks = streaming_mod.load_file(conn, file_id)
         except streaming_mod.UnknownFile as exc:
@@ -846,8 +874,11 @@ def create_app(
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": "inline",
+            "Content-Disposition": disposition,
         }
+        if disposition == "attachment":
+            ext = mimetypes.guess_extension(media) or ""
+            headers["Content-Disposition"] = f'attachment; filename="{row["name"]}{ext}"'
         if size == 0:
             return Response(b"", media_type=media, headers=headers)
         if span is not None:
