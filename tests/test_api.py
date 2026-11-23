@@ -608,7 +608,8 @@ async def test_unlock_recovers_interrupted_job_unless_stopped(conn, client_facto
                 await asyncio.wait_for(app.state.manager._task, 3)
                 job = await current_job(client)
                 assert (job["id"], job["status"]) == (job_id, "done")
-                assert transport.ranges == [(1, 200), (201, 203), (202, 203)]
+                scans = [r for r in transport.ranges if r not in {(0, 2), (200, 202)}]  # not backfill reads
+                assert scans == [(1, 200), (201, 203), (202, 203)]
                 assert transport.downloads == [1, 201, 203]
                 assert len(transport.sent_payloads) == 4  # three chunks plus the final manifest
                 assert {row["channel_id"] for row in reopened.execute("SELECT channel_id FROM chunks")} == {
@@ -657,3 +658,65 @@ async def test_restart_after_final_manifest_does_not_upload_it_again(conn, clien
         await asyncio.wait_for(app.state.manager._task, 3)
         assert (await current_job(client))["status"] == "done"
     assert len(transport.sent_payloads) == 2
+
+
+class _Media:
+    def __init__(self, id):
+        self.id = id
+
+
+class _Sized:
+    def __init__(self, size):
+        self.size = size
+
+
+def _identified(msg_id, data, media_id):
+    message = FakeMessage(msg_id, data=data, document=False)
+    message.video = True
+    message.document = _Media(media_id)
+    message.file = _Sized(len(data))
+    return message
+
+
+class MetaCountingTransport(CountingTransport):
+    def __init__(self, messages):
+        super().__init__(messages)
+        self.reads = []
+
+    async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
+        self.reads.append((min_id, max_id))
+        async for m in super().iter_messages(chat, min_id=min_id, max_id=max_id, **kwargs):
+            yield m
+
+
+@pytest.mark.asyncio
+async def test_panel_job_backfills_identities_before_scanning(conn, client_factory):
+    size = store.pinned_chunk_size(conn)
+    old = [_identified(i, os.urandom(size), 100 + i) for i in range(1, 4)]
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
+    app = make_app(conn, approve=True, transport=CountingTransport(old))
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        await start_run(client, 3)
+        await asyncio.wait_for(app.state.manager._task, 5)
+    assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 3
+    conn.execute("DELETE FROM source_identities")  # index built before identities existed
+    conn.commit()
+
+    copy = _identified(10, os.urandom(size), 102)
+    new = _identified(11, os.urandom(size), 999)
+    transport = MetaCountingTransport(old + [copy, new])
+    app = make_app(conn, approve=True, transport=transport)
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        await start_run(client, 11)
+        await asyncio.wait_for(app.state.manager._task, 5)
+    ids = {r[0] for r in conn.execute("SELECT identity FROM source_identities")}
+    assert {"document:101", "document:102", "document:103"} <= ids      # (a)
+    assert 10 not in transport.downloads                                # (b)
+    assert transport.downloads == [11]                                  # (c)
+
+    second = MetaCountingTransport([])
+    app = make_app(conn, approve=True, transport=second)
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        await start_run(client, 11)
+        await asyncio.wait_for(app.state.manager._task, 5)
+    assert not any(r == (m - 1, m + 1) for r in second.reads for m in range(1, 12))

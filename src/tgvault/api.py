@@ -516,6 +516,16 @@ class JobManager:
                         raise
                     raise login_mod.SessionExpired() from exc
             self._transport = transport
+
+            async def backfill():
+                # Once per job, metadata only, no quota charge. It stops quietly while the
+                # quota is spent (no `wait`), so it never holds the job.
+                with suppress(limits_mod.QuotaExceeded):
+                    await archive_mod.backfill_identities(self._conn, transport, settings=settings)
+
+            if not await self._run_range(backfill):
+                self._finish_stopped(job)
+                return
             publisher = ManifestPublisher(self._conn, transport, job.target_channel, settings,
                                           self._master_key)
 
