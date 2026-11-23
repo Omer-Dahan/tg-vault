@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS job_ranges (
     status      TEXT NOT NULL,
     claimed_by  TEXT,
     updated_at  INTEGER NOT NULL,
+    walked_end  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (job_id, start_id)
 );
 
@@ -161,6 +162,8 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     _add_missing_chunk_columns(conn)
     if "trial" not in {row["name"] for row in conn.execute("PRAGMA table_info(api_jobs)")}:
         conn.execute("ALTER TABLE api_jobs ADD COLUMN trial INTEGER NOT NULL DEFAULT 0")
+    if "walked_end" not in {row["name"] for row in conn.execute("PRAGMA table_info(job_ranges)")}:
+        conn.execute("ALTER TABLE job_ranges ADD COLUMN walked_end INTEGER NOT NULL DEFAULT 0")
     _renumber_legacy_names(conn)
     conn.commit()
 

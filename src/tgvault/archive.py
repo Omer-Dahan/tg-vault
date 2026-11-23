@@ -264,21 +264,29 @@ def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str) -> None:
 
 
 def reconcile_ranges(conn: sqlite3.Connection, job_id: str) -> None:
-    """Close every range the walk already passed, so the counters match the index.
+    """Close every range whose owner recorded that it walked it to its end.
 
-    Ranges are walked in ascending order and every archived id is recorded, so a
-    range ending at or below the highest recorded id has been fully walked even
-    when the run was cut before `complete_range` ran for it.
+    The evidence is the per-range `walked_end` marker, written by the claiming run
+    when its walk finished. A higher recorded message id says nothing about a
+    range that nobody walked, so it is never used as proof.
     """
-    last = last_completed_id(conn, job_id)
-    if last is None:
-        return
     conn.execute(
         "UPDATE job_ranges SET status = 'done', claimed_by = NULL, updated_at = ? "
-        "WHERE job_id = ? AND status != 'done' AND end_id <= ?",
-        (int(time.time()), job_id, last),
+        "WHERE job_id = ? AND status != 'done' AND walked_end = 1",
+        (int(time.time()), job_id),
     )
     conn.commit()
+
+
+def mark_walked(conn: sqlite3.Connection, job_id: str, start_id: int, worker_id: str) -> bool:
+    """Record that the owner walked this range to its end. Refused for a non-owner."""
+    cur = conn.execute(
+        "UPDATE job_ranges SET walked_end = 1, updated_at = ? "
+        "WHERE job_id = ? AND start_id = ? AND status = 'claimed' AND claimed_by = ?",
+        (int(time.time()), job_id, start_id, worker_id),
+    )
+    conn.commit()
+    return cur.rowcount == 1
 
 
 def range_counts(conn: sqlite3.Connection, job_id: str) -> tuple[int, int]:
@@ -322,12 +330,16 @@ def claim_range(conn: sqlite3.Connection, job_id: str, worker_id: str) -> dict[s
     ).fetchone())
 
 
-def complete_range(conn: sqlite3.Connection, job_id: str, start_id: int) -> None:
-    conn.execute(
-        "UPDATE job_ranges SET status = 'done', updated_at = ? WHERE job_id = ? AND start_id = ?",
-        (int(time.time()), job_id, start_id),
+def complete_range(conn: sqlite3.Connection, job_id: str, start_id: int, worker_id: str) -> bool:
+    """Close a range, only for the run that owns it and walked it to its end."""
+    cur = conn.execute(
+        "UPDATE job_ranges SET status = 'done', claimed_by = NULL, updated_at = ? "
+        "WHERE job_id = ? AND start_id = ? AND status = 'claimed' AND claimed_by = ? "
+        "AND walked_end = 1",
+        (int(time.time()), job_id, start_id, worker_id),
     )
     conn.commit()
+    return cur.rowcount == 1
 
 
 def media_kind(message: Any) -> str | None:
@@ -498,10 +510,16 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         progress.range_started(start_id, end_id)
     # Continue after the last completed message: nothing before it is listed,
     # let alone downloaded again.
-    last_done = last_completed_id(conn, job_id)
-    if last_done is not None and last_done >= start_id:
+    # Only ids inside THIS range count: another run's higher id elsewhere in the
+    # job proves nothing about this range.
+    last_done = conn.execute(
+        "SELECT MAX(message_id) AS m FROM processed_messages "
+        "WHERE job_id = ? AND message_id BETWEEN ? AND ?", (job_id, start_id, end_id),
+    ).fetchone()["m"]
+    if last_done is not None:
         start_id = last_done + 1
         if start_id > end_id:
+            mark_walked(conn, job_id, range_row["start_id"], range_row["claimed_by"])
             return skipped
     kinds = settings.media_kinds
     # media_kinds lets Telegram skip unwanted history server-side; _is_wanted
@@ -606,12 +624,13 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                     if wait is None or isinstance(exc, limits_mod.QuotaExceeded):
                         raise
                     await wait(exc)
+    mark_walked(conn, job_id, range_row["start_id"], range_row["claimed_by"])
     return skipped
 
 
 async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_chat: int,
                    target_channel: int, master_key: bytes, min_id: int, max_id: int,
-                   sender_id: int | None = None, worker_id: str = "worker",
+                   sender_id: int | None = None, worker_id: str | None = None,
                    range_size: int = RANGE_SIZE,
                    settings: limits_mod.Settings | None = None,
                    reconnect: Reconnect | None = None) -> dict[str, Any]:
@@ -633,8 +652,10 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     """
     _ensure_schema(conn)
     limits_mod.ensure_schema(conn)
+    worker_id = worker_id or f"worker:{uuid.uuid4().hex}"
     ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id, range_size=range_size)
     _requeue_stale_claims(conn, job_id)
+    reconcile_ranges(conn, job_id)
     last_done = last_completed_id(conn, job_id)
     resumed_from = last_done + 1 if last_done is not None else None
 
@@ -662,7 +683,7 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
 
             skipped_total += await (reconnect.call(transport, process) if reconnect is not None
                                     else process())
-            complete_range(conn, job_id, range_row["start_id"])
+            complete_range(conn, job_id, range_row["start_id"], worker_id)
 
         await publisher.publish(final=True)
         _set_job_status(conn, job_id, "done")

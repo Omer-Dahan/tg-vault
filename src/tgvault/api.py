@@ -548,7 +548,7 @@ class JobManager:
                     break
                 if not finished:
                     break  # stopped mid-range: the range is requeued below, nothing is counted
-                archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
+                archive_mod.complete_range(self._conn, job.id, range_row["start_id"], "api")
                 self._sync_counters(job)
                 self.progress.range_done()
             if not self._stop_requested:
