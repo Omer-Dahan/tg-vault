@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS api_jobs (
     job_id          TEXT PRIMARY KEY REFERENCES jobs(id),
     min_id          INTEGER NOT NULL,
     max_id          INTEGER NOT NULL,
-    sender_id       INTEGER
+    sender_id       INTEGER,
+    trial           INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS job_ranges (
@@ -158,6 +159,8 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     _add_missing_file_columns(conn)
     _add_missing_chunk_columns(conn)
+    if "trial" not in {row["name"] for row in conn.execute("PRAGMA table_info(api_jobs)")}:
+        conn.execute("ALTER TABLE api_jobs ADD COLUMN trial INTEGER NOT NULL DEFAULT 0")
     _renumber_legacy_names(conn)
     conn.commit()
 

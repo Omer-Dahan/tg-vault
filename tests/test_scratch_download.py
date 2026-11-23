@@ -1,17 +1,13 @@
 """The scratch path must hold the bytes after a real-transport download, for every media kind."""
 import hashlib
-from pathlib import Path
 
 import pytest
 
 from tgvault import archive
 from tgvault.telethon_io import TelethonTransport
 
-EXT = {"document": "", "photo": ".jpg", "video": ".mp4"}
-
-
 class LiveLikeClient:
-    """Like Telethon: a name without an extension gets the media's extension appended."""
+    """Telethon accepts a writable file object for media of every kind."""
 
     def __init__(self, payloads):
         self.payloads = payloads
@@ -25,11 +21,8 @@ class LiveLikeClient:
         return m
 
     async def download_media(self, message, file):
-        out = Path(file)
-        if not out.suffix:
-            out = out.with_name(out.name + EXT[message.kind])
-        out.write_bytes(self.payloads[message.id])
-        return str(out)
+        file.write(self.payloads[message.id])
+        return file
 
 
 @pytest.mark.parametrize("kind", ["document", "photo", "video"])
@@ -57,8 +50,9 @@ async def test_download_leaves_bytes_on_scratch_path(tmp_path, kind):
         return m
     transport._client.get_messages = get
 
-    path = tmp_path / "source"
-    size = await archive.download_source(transport, 7, path)
-    assert size == len(data)
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == hashlib.sha256(data).hexdigest()
-    assert [p.name for p in tmp_path.glob("source*")] == ["source"]
+    with archive._source_scratch() as path:
+        size = await archive.download_source(transport, 7, path)
+        assert size == len(data)
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == hashlib.sha256(data).hexdigest()
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == [tmp_path / "home"]

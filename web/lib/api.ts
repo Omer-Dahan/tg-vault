@@ -23,6 +23,8 @@ export interface JobRecord {
   total_ranges: number;
   error: string | null;
   notice?: string | null;
+  resume_at?: string | null;
+  wait_reason?: string | null;
 }
 
 export interface ActivityFile {

@@ -18,7 +18,7 @@ from asyncio import Lock
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, fields
-from datetime import datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any, Awaitable, Callable, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,15 @@ class OutsideWindow(Exception):
 
 class QuotaExceeded(Exception):
     """Raised by the archive loop when today's byte or message cap is spent."""
+
+    def __init__(self, reason: str, *, day: date | None = None) -> None:
+        super().__init__(reason)
+        self.day = day
+
+
+archive_clock: ContextVar[Callable[[], datetime]] = ContextVar(
+    "archive_clock", default=lambda: datetime.now(),
+)
 
 
 class Blocked(Exception):
@@ -187,7 +196,7 @@ def in_window(settings: Settings, *, now: datetime | None = None) -> bool:
     `[window_start, window_end)` (wrapping past midnight if end < start)."""
     if not settings.window_enabled:
         return True
-    now_t = (now or datetime.now()).time()
+    now_t = (now or archive_clock.get()()).time()
     start = _parse_time(settings.window_start)
     end = _parse_time(settings.window_end)
     if start <= end:
@@ -197,17 +206,27 @@ def in_window(settings: Settings, *, now: datetime | None = None) -> bool:
 
 def next_window_start(settings: Settings, *, now: datetime | None = None) -> str:
     """The next local timestamp at which `window_start` opens, as a string."""
-    now = now or datetime.now()
-    start = _parse_time(settings.window_start)
-    candidate = now.replace(hour=start.hour, minute=start.minute, second=0, microsecond=0)
+    return window_opening(settings, now or archive_clock.get()()).strftime("%Y-%m-%d %H:%M")
+
+
+def window_opening(settings: Settings, now: datetime) -> datetime:
+    candidate = datetime.combine(now.date(), _parse_time(settings.window_start))
     if candidate <= now:
         candidate += timedelta(days=1)
-    return candidate.strftime("%Y-%m-%d %H:%M")
+    return candidate
 
 
-def usage_today(conn: sqlite3.Connection) -> tuple[int, int]:
+def resume_time(settings: Settings, now: datetime, *,
+                quota_day: date | None = None) -> datetime:
+    if quota_day is not None:
+        reset = datetime.combine(quota_day + timedelta(days=1), dt_time.min)
+        now = max(now, reset)
+    return now if in_window(settings, now=now) else window_opening(settings, now)
+
+
+def usage_today(conn: sqlite3.Connection, *, now: datetime | None = None) -> tuple[int, int]:
     """`(bytes, messages)` charged against today's local date so far."""
-    day = datetime.now().strftime("%Y-%m-%d")
+    day = (now or archive_clock.get()()).date().isoformat()
     row = conn.execute(
         "SELECT bytes, messages FROM usage_daily WHERE day = ?", (day,)
     ).fetchone()
@@ -218,7 +237,7 @@ def usage_today(conn: sqlite3.Connection) -> tuple[int, int]:
 
 def charge(conn: sqlite3.Connection, *, nbytes: int, messages: int = 1) -> None:
     """Add `nbytes`/`messages` to today's local-date usage row."""
-    day = datetime.now().strftime("%Y-%m-%d")
+    day = archive_clock.get()().date().isoformat()
     conn.execute(
         "INSERT INTO usage_daily (day, bytes, messages) VALUES (?, ?, ?) "
         "ON CONFLICT(day) DO UPDATE SET bytes = bytes + excluded.bytes, "
@@ -242,18 +261,19 @@ def check_quota(conn: sqlite3.Connection, settings: Settings, *,
     """Check whether the pending uploads fit in today's remaining budget."""
     if not messages:
         return
-    used_bytes, used_messages = usage_today(conn)
+    now = archive_clock.get()()
+    used_bytes, used_messages = usage_today(conn, now=now)
     bytes_left = max(0, settings.bytes_per_day - used_bytes)
     messages_left = max(0, settings.messages_per_day - used_messages)
     if nbytes > bytes_left:
         raise QuotaExceeded(
             f"מכסת ההעלאה היומית אינה מספיקה לקובץ: נדרשים {nbytes:,} בתים, "
-            f"נותרו {bytes_left:,} בתים"
+            f"נותרו {bytes_left:,} בתים", day=now.date()
         )
     if messages > messages_left:
         raise QuotaExceeded(
             f"מכסת ההודעות היומית אינה מספיקה לקובץ: נדרשות {messages:,} הודעות, "
-            f"נותרו {messages_left:,} הודעות"
+            f"נותרו {messages_left:,} הודעות", day=now.date()
         )
 
 

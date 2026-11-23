@@ -18,15 +18,17 @@ downloaded, not just skipped after download.
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import sqlite3
-import tempfile
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
+from . import chunker, crypto
 from . import limits as limits_mod
 from . import store as store_mod
 from .manifest import ManifestPublisher
@@ -48,7 +50,17 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     processed_at    INTEGER NOT NULL,
     PRIMARY KEY (job_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS waiting_download_chunks (
+    job_id          TEXT NOT NULL,
+    message_id      INTEGER NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    content_hash    BLOB NOT NULL,
+    ciphertext      BLOB NOT NULL,
+    PRIMARY KEY (job_id, message_id, chunk_index)
+);
 """
+
+LimitWait = Callable[[limits_mod.OutsideWindow | limits_mod.QuotaExceeded], Awaitable[None]]
 
 
 class TrialLimitReached(Exception):
@@ -78,7 +90,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 
 
 def create_job(conn: sqlite3.Connection, *, source_chat: int, target_channel: int,
-               api_range: tuple[int, int] | None = None, sender_id: int | None = None) -> str:
+               api_range: tuple[int, int] | None = None, sender_id: int | None = None,
+               trial: bool = False) -> str:
     """Start a job, with its full scan plan when launched through the API."""
     job_id = str(uuid.uuid4())
     with conn:
@@ -90,8 +103,8 @@ def create_job(conn: sqlite3.Connection, *, source_chat: int, target_channel: in
         if api_range is not None:
             min_id, max_id = api_range
             conn.execute(
-                "INSERT INTO api_jobs (job_id, min_id, max_id, sender_id) VALUES (?, ?, ?, ?)",
-                (job_id, min_id, max_id, sender_id),
+                "INSERT INTO api_jobs (job_id, min_id, max_id, sender_id, trial) VALUES (?, ?, ?, ?, ?)",
+                (job_id, min_id, max_id, sender_id, trial),
             )
             ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id)
     return job_id
@@ -264,13 +277,63 @@ async def download_source(transport, message_id: int, path: Path) -> int:
     return path.stat().st_size
 
 
+@contextmanager
+def _source_scratch() -> Iterator[Path]:
+    # An anonymous RAM-backed file also supports the parallel downloader's offsets.
+    fd = os.memfd_create("tgvault-source", os.MFD_CLOEXEC)
+    try:
+        yield Path(f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+
+
+def _stage_download(conn, job_id: str, message_id: int, path: Path, master_key: bytes) -> None:
+    with conn:
+        for index, chunk in enumerate(chunker.iter_chunks(path, store_mod.pinned_chunk_size(conn))):
+            conn.execute(
+                "INSERT INTO waiting_download_chunks VALUES (?, ?, ?, ?, ?)",
+                (job_id, message_id, index, hashlib.sha256(chunk).digest(),
+                 crypto.encrypt_chunk(chunk, master_key)),
+            )
+
+
+def _restore_download(conn, job_id: str, message_id: int, path: Path, master_key: bytes) -> bool:
+    rows = conn.execute(
+        "SELECT content_hash, ciphertext FROM waiting_download_chunks "
+        "WHERE job_id = ? AND message_id = ? ORDER BY chunk_index",
+        (job_id, message_id),
+    )
+    found = False
+    with path.open("wb") as output:
+        for row in rows:
+            found = True
+            output.write(crypto.decrypt_chunk(row["ciphertext"], master_key, row["content_hash"]))
+    return found
+
+
+def discard_waiting_download(conn, job_id: str) -> None:
+    conn.execute("DELETE FROM waiting_download_chunks WHERE job_id = ?", (job_id,))
+
+
+async def wait_for_window(conn, settings: limits_mod.Settings, wait: LimitWait | None) -> None:
+    while True:
+        try:
+            limits_mod.check_window(conn, settings)
+            return
+        except limits_mod.OutsideWindow as exc:
+            if wait is None:
+                raise
+            await wait(exc)
+
+
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
                           sender_id: int | None,
                           settings: limits_mod.Settings, publisher: ManifestPublisher,
                           progress: ProgressTracker | None = None,
-                          plan: RunPlan | None = None) -> int:
+                          plan: RunPlan | None = None,
+                          wait: LimitWait | None = None) -> int:
     """Process one range; returns how many messages were skipped as already archived."""
     skipped = 0
     start_id, end_id = range_row["start_id"], range_row["end_id"]
@@ -311,14 +374,14 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
 
         if plan is not None and plan.exhausted:
             raise TrialLimitReached()
-        limits_mod.check_window(conn, settings)
+        await wait_for_window(conn, settings, wait)
 
         if progress is not None:
             progress.step("download", message.id)
             progress.file_info(announced_size(message))
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            path = Path(tmp_dir) / "source"
-            size = await download_source(transport, message.id, path)
+        with _source_scratch() as path:
+            staged = wait is not None and _restore_download(conn, job_id, message.id, path, master_key)
+            size = path.stat().st_size if staged else await download_source(transport, message.id, path)
             if progress is not None:
                 progress.file_info(size)
 
@@ -328,15 +391,29 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                     "VALUES (?, ?, ?, ?)",
                     (job_id, message.id, file_id, int(time.time())),
                 )
+                if staged:
+                    discard_waiting_download(conn, job_id)
 
             if progress is not None:
                 progress.step("archive")
-            row = await _store_locked(
-                conn, transport, path, master_key, target_channel,
-                source_chat=source_chat, source_msg_id=message.id,
-                settings=settings, facts=message_facts(message), on_stored=checkpoint,
-                on_progress=progress.chunk if progress is not None else None,
-            )
+            while True:
+                try:
+                    row = await _store_locked(
+                        conn, transport, path, master_key, target_channel,
+                        source_chat=source_chat, source_msg_id=message.id,
+                        settings=settings, facts=message_facts(message), on_stored=checkpoint,
+                        on_progress=progress.chunk if progress is not None else None,
+                    )
+                    break
+                except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
+                    if wait is None:
+                        raise
+                    if not staged:
+                        _stage_download(conn, job_id, message.id, path, master_key)
+                        staged = True
+                    os.truncate(path, 0)
+                    await wait(exc)
+                    _restore_download(conn, job_id, message.id, path, master_key)
         if plan is not None:
             plan.files_done += 1
             if plan.needs_verify:
@@ -349,7 +426,14 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         if progress is not None:
             progress.file_done(size)
             progress.step("manifest")
-        await publisher.publish()
+        while True:
+            try:
+                await publisher.publish()
+                break
+            except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
+                if wait is None:
+                    raise
+                await wait(exc)
     return skipped
 
 

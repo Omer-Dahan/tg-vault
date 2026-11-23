@@ -172,18 +172,26 @@ async def _noop():
 
 
 @pytest.mark.asyncio
-async def test_job_manager_start_refuses_outside_window_before_network_call(conn, monkeypatch):
+async def test_job_manager_start_waits_outside_window_before_network_call(conn, monkeypatch):
     limits.Settings(window_enabled=True, window_start="01:00", window_end="08:00").save(conn)
-    monkeypatch.setattr(limits, "in_window", lambda *_a, **_k: False)
-    monkeypatch.setattr(limits, "next_window_start", lambda *_a, **_k: "2024-01-01 01:00")
+    waiting = asyncio.Event()
 
     def never_call(*_args, **_kwargs):
-        raise AssertionError("must not touch the transport outside the run window")
+        pytest.fail("must not touch the transport outside the run window")
 
-    manager = JobManager(conn, transport_factory=never_call, master_key=MASTER_KEY)
-    with pytest.raises(Exception) as excinfo:
-        manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=1)
-    assert "חלון" in str(excinfo.value.detail)
+    async def sleep(seconds):
+        waiting.set()
+        await asyncio.Future()
+
+    manager = JobManager(conn, transport_factory=never_call, master_key=MASTER_KEY,
+                         wall_clock=lambda: datetime(2026, 1, 5, 20))
+    monkeypatch.setattr(manager, "_sleep_for_limit", sleep)
+    manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=1)
+    await asyncio.wait_for(waiting.wait(), 3)
+    assert manager.snapshot()["job"]["status"] == "waiting"
+    manager.stop()
+    await asyncio.wait_for(manager._task, 3)
+    assert manager.snapshot()["job"]["status"] == "stopped"
 
 
 @pytest.mark.asyncio

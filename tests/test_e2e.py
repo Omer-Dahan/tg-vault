@@ -6,7 +6,6 @@ and confirm every restored file's sha256 matches the original.
 import asyncio
 import hashlib
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -179,7 +178,7 @@ async def test_archive_publishes_checkpoint_and_final_snapshot_for_fresh_restore
         async def download_media(self, message, *, file):
             if file is bytes:
                 return message
-            Path(file).write_bytes(message)  # source media streams to disk
+            file.write(message)  # source media streams into the provided buffer
             return file
 
         async def iter_messages(self, chat, **kwargs):

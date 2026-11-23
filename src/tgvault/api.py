@@ -25,7 +25,8 @@ import sqlite3
 import time
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Callable
+from datetime import datetime
+from typing import Any, Awaitable, Callable
 
 from pathlib import Path
 
@@ -150,28 +151,32 @@ class JobRecord:
     min_id: int
     max_id: int
     sender_id: int | None = None
-    status: str = "running"  # running | interrupted | paused | stopping | stopped | done | error | waiting | quota | blocked | session_expired
+    status: str = "running"  # running | interrupted | paused | stopping | stopped | done | error | waiting | blocked | session_expired
     done_ranges: int = 0
     total_ranges: int = 0
     error: str | None = None
     flood_wait_seconds: float = 0.0
     trial: bool = False
     notice: str | None = None
+    resume_at: str | None = None
+    wait_reason: str | None = None
 
 
 class JobManager:
     """Runs one archive job at a time as a background task.
 
-    Pause/resume/stop are cooperative: the background loop checks an
-    asyncio.Event (cleared while paused) and a stop flag between ranges, so a
-    range already in flight always finishes before the state changes.
+    Pause takes effect between ranges. Stop is persisted before any in-flight
+    transfer or limit wait is cancelled.
     """
 
     def __init__(self, conn: sqlite3.Connection, *, transport_factory: Callable[..., Any] | None,
-                 master_key: bytes | None) -> None:
+                 master_key: bytes | None, wall_clock: Callable[[], datetime] | None = None) -> None:
         self._conn = conn
         self._transport_factory = transport_factory
         self._master_key = master_key
+        self._wall_clock = wall_clock or limits_mod.archive_clock.get()
+        self._settings_changed = asyncio.Event()
+        archive_mod._ensure_schema(conn)
         self._job = self._recover_job()
         self._task: asyncio.Task | None = None
         self._transport: Any = None
@@ -180,13 +185,13 @@ class JobManager:
         self._stop_requested = False
         self._range_task: asyncio.Task | None = None
         self._subscribers: list[asyncio.Queue] = []
-        self._beat: Callable[[float], None] | None = None
+        self._beat: Callable[[float | None], None] | None = None
         self.runs = SourceRuns()
         self.progress = ProgressTracker(self._publish)
 
     def _recover_job(self) -> JobRecord | None:
         row = self._conn.execute(
-            """SELECT j.id, j.source_chat, j.target_channel, j.status, a.min_id, a.max_id, a.sender_id
+            """SELECT j.id, j.source_chat, j.target_channel, j.status, a.min_id, a.max_id, a.sender_id, a.trial
                FROM jobs j JOIN api_jobs a ON a.job_id = j.id
                ORDER BY j.rowid DESC LIMIT 1"""
         ).fetchone()
@@ -194,10 +199,12 @@ class JobManager:
             return None
         archive_mod._requeue_stale_claims(self._conn, row["id"])
         if row["status"] == "stopping":
-            archive_mod._set_job_status(self._conn, row["id"], "stopped")
+            self._mark_stopped(row["id"])
             return None
         job = JobRecord(**dict(row))
-        job.status = "interrupted"
+        job.trial = bool(job.trial)
+        if job.status not in ("blocked", "session_expired"):
+            job.status = "interrupted"
         counts = self._conn.execute(
             "SELECT COUNT(*) AS total, COUNT(CASE WHEN status = 'done' THEN 1 END) AS done "
             "FROM job_ranges WHERE job_id = ?", (job.id,),
@@ -208,6 +215,14 @@ class JobManager:
 
     def set_master_key(self, key: bytes) -> None:
         self._master_key = key
+
+    def recover_unlocked(self) -> None:
+        if (self._master_key is not None and self._transport_factory is not None
+                and self._job is not None and self._job.status == "interrupted"):
+            self._resume_job(self._job)
+
+    def settings_changed(self) -> None:
+        self._settings_changed.set()
 
     def snapshot(self) -> dict[str, Any]:
         snap = self._job_snapshot()
@@ -226,6 +241,7 @@ class JobManager:
                 "min_id": j.min_id, "max_id": j.max_id, "sender_id": j.sender_id,
                 "status": j.status, "done_ranges": j.done_ranges, "total_ranges": j.total_ranges,
                 "error": j.error, "trial": j.trial, "notice": j.notice,
+                "resume_at": j.resume_at, "wait_reason": j.wait_reason,
                 "flood_wait_seconds": j.flood_wait_seconds + getattr(self._transport, "flood_wait_seconds", 0),
             }
         }
@@ -258,17 +274,13 @@ class JobManager:
         if self._master_key is None:
             raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
         settings = limits_mod.Settings.load(self._conn)
-        try:
-            limits_mod.check_window(self._conn, settings)
-        except limits_mod.OutsideWindow as exc:
-            raise HTTPException(409, str(exc)) from exc
-        transport = self._transport_factory(chat=source_chat)
+        transport = (self._transport_factory(chat=source_chat)
+                     if limits_mod.in_window(settings, now=self._wall_clock()) else None)
         self.runs.claim(source_chat, TRIAL_KIND if trial else JOB_KIND)
         try:
-            archive_mod._ensure_schema(self._conn)
             job_id = archive_mod.create_job(
                 self._conn, source_chat=source_chat, target_channel=target_channel,
-                api_range=(min_id, max_id), sender_id=sender_id,
+                api_range=(min_id, max_id), sender_id=sender_id, trial=trial,
             )
             total = self._conn.execute(
                 "SELECT COUNT(*) AS c FROM job_ranges WHERE job_id = ?", (job_id,)
@@ -280,12 +292,15 @@ class JobManager:
             id=job_id, source_chat=source_chat, target_channel=target_channel,
             min_id=min_id, max_id=max_id, sender_id=sender_id, total_ranges=total, trial=trial,
         )
+        self._launch(transport)
+        self._publish()
+        return self.snapshot()
+
+    def _launch(self, transport: Any = None) -> None:
         self._stop_requested = False
         self._pause_event.set()
         self._transport = transport
-        self._task = asyncio.ensure_future(self._run(transport))
-        self._publish()
-        return self.snapshot()
+        self._task = asyncio.create_task(self._run(transport))
 
     async def _watch(self, work: Any) -> Any:
         """Await `work`, failing with TimeoutError when Telegram makes no progress for too long."""
@@ -293,9 +308,9 @@ class JobManager:
         deadline = asyncio.timeout(None)
         active = False
 
-        def beat(wait: float = 0) -> None:
+        def beat(wait: float | None = 0) -> None:
             if active and not deadline.expired():
-                deadline.reschedule(loop.time() + JOB_IDLE_TIMEOUT_SECONDS + wait)
+                deadline.reschedule(None if wait is None else loop.time() + JOB_IDLE_TIMEOUT_SECONDS + wait)
 
         token = limits_mod.telegram_progress.set(beat)
         self._beat = beat
@@ -320,18 +335,22 @@ class JobManager:
             message += f' ההודעה שנתקעה: {file["message_id"]}.'
         return message + " אפשר להפעיל משימה חדשה והיא תמשיך מהנקודה שנשמרה."
 
-    async def _run_range(self, work: Any) -> bool:
+    async def _run_range(self, work: Callable[[], Awaitable[Any]]) -> bool:
         """Run one range as its own task so `stop()` can cancel a transfer mid-flight.
 
         Returns False when the range was cancelled by a stop. Cancelling the
         whole run still propagates, and the range task is cancelled with it.
         """
-        task = asyncio.ensure_future(self._watch(work))
+        async def run():
+            await self._watch(work())
+
+        task = asyncio.create_task(run())
         self._range_task = task
         try:
             await asyncio.wait({task})
         except BaseException:
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             raise
         finally:
             self._range_task = None
@@ -339,6 +358,46 @@ class JobManager:
             return False
         task.result()
         return True
+
+    async def _sleep_for_limit(self, seconds: float) -> None:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._settings_changed.wait(), timeout=seconds)
+
+    async def _wait_for_limit(self, exc: limits_mod.OutsideWindow | limits_mod.QuotaExceeded,
+                              settings: limits_mod.Settings) -> None:
+        job = self._require_job()
+        if self._beat is not None and not self._pause_event.is_set():
+            self._beat(None)
+        await self._pause_event.wait()
+        now = self._wall_clock()
+        quota_day = (exc.day or now.date()) if isinstance(exc, limits_mod.QuotaExceeded) else None
+        until = limits_mod.resume_time(settings, now, quota_day=quota_day)
+        if until <= now:
+            return
+        archive_mod._set_job_status(self._conn, job.id, "waiting")
+        job.status = "waiting"
+        job.resume_at = until.astimezone().isoformat(timespec="seconds")
+        job.wait_reason = (str(exc) if isinstance(exc, limits_mod.QuotaExceeded)
+                           else "מחוץ לחלון הפעולה המותר.")
+        self._publish()
+        if self._beat is not None:
+            self._beat(None)
+        try:
+            while not self._settings_changed.is_set():
+                seconds = until.timestamp() - self._wall_clock().timestamp()
+                if seconds <= 0:
+                    break
+                # Recheck wall time so clock adjustments don't strand a waiting run.
+                await self._sleep_for_limit(min(seconds, 60))
+            self._settings_changed.clear()
+            vars(settings).update(vars(limits_mod.Settings.load(self._conn)))
+            if not self._stop_requested:
+                archive_mod._set_job_status(self._conn, job.id, "running")
+                job.status = "running"
+        finally:
+            job.resume_at = job.wait_reason = None
+            if not self._stop_requested and job.status == "running":
+                self._publish()
 
     async def _run(self, transport: Any) -> None:
         job = self._job
@@ -353,14 +412,58 @@ class JobManager:
         else:
             self.progress.start("job", total_ranges=job.total_ranges, done_ranges=job.done_ranges)
         job.notice = None
+        clock_token = limits_mod.archive_clock.set(self._wall_clock)
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             last_done = archive_mod.last_completed_id(self._conn, job.id)
             if last_done is not None:
                 self.progress.resumed(last_done + 1)
             settings = limits_mod.Settings.load(self._conn)
+
+            async def wait_for_limit(exc):
+                await self._wait_for_limit(exc, settings)
+
+            if job.trial:
+                plan.files_done = self._conn.execute(
+                    "SELECT COUNT(*) FROM processed_messages WHERE job_id = ?", (job.id,),
+                ).fetchone()[0]
+            if self._stop_requested or (
+                not limits_mod.in_window(settings) and not await self._run_range(
+                    lambda: archive_mod.wait_for_window(self._conn, settings, wait_for_limit)
+                )
+            ):
+                self._finish_stopped(job)
+                return
+            await self._pause_event.wait()
+            if self._stop_requested:
+                self._finish_stopped(job)
+                return
+            if transport is None:
+                try:
+                    transport = self._transport_factory(chat=job.source_chat)
+                except HTTPException as exc:
+                    if exc.detail != NO_SESSION_MESSAGE:
+                        raise
+                    raise login_mod.SessionExpired() from exc
+            self._transport = transport
             publisher = ManifestPublisher(self._conn, transport, job.target_channel, settings,
                                           self._master_key)
+
+            async def wait_for_range_limit(exc):
+                if isinstance(exc, limits_mod.QuotaExceeded):
+                    # A smaller manifest may still fit when the next file does not.
+                    with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
+                        await publisher.publish(final=True)
+                await wait_for_limit(exc)
+
+            async def publish_final():
+                while True:
+                    try:
+                        await publisher.publish(final=True)
+                        return
+                    except (limits_mod.OutsideWindow, limits_mod.QuotaExceeded) as exc:
+                        await wait_for_limit(exc)
+
             while not self._stop_requested:
                 await self._pause_event.wait()
                 if self._stop_requested:
@@ -369,37 +472,27 @@ class JobManager:
                 if range_row is None:
                     break
                 try:
-                    finished = await self._run_range(archive_mod._process_range(
+                    finished = await self._run_range(lambda: archive_mod._process_range(
                         self._conn, transport, job.id, range_row,
                         source_chat=job.source_chat, target_channel=job.target_channel,
                         master_key=self._master_key, sender_id=job.sender_id,
                         settings=settings, publisher=publisher,
-                        progress=self.progress, plan=plan,
+                        progress=self.progress, plan=plan, wait=wait_for_range_limit,
                     ))
-                except limits_mod.QuotaExceeded:
-                    # A smaller manifest may still fit after a file hits the byte cap.
-                    with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
-                        await self._watch(publisher.publish(final=True))
-                    raise
+                except archive_mod.TrialLimitReached:
+                    archive_mod._requeue_stale_claims(self._conn, job.id)
+                    job.notice = TRIAL_DONE_NOTICE
+                    break
                 if not finished:
                     break  # stopped mid-range: the range is requeued below, nothing is counted
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
                 job.done_ranges += 1
                 self.progress.range_done()
             if not self._stop_requested:
-                await self._watch(publisher.publish(final=True))
-        except archive_mod.TrialLimitReached:
-            archive_mod._requeue_stale_claims(self._conn, job.id)
-            with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
-                await self._watch(publisher.publish(final=True))
-            job.notice = TRIAL_DONE_NOTICE
+                await self._run_range(publish_final)
         except verify_mod.FileVerifyError as exc:
             logger.error("Job %s: %s", job.id, exc)
             status, reason = "error", f'אימות הקובץ "{exc.filename}" מערוץ האחסון נכשל. הגיבוי נעצר.'
-        except limits_mod.OutsideWindow as exc:
-            status, reason = "waiting", str(exc)
-        except limits_mod.QuotaExceeded as exc:
-            status, reason = "quota", str(exc)
         except login_mod.SessionExpired as exc:
             archive_mod._requeue_stale_claims(self._conn, job.id)
             status, reason = "session_expired", str(exc)
@@ -414,24 +507,41 @@ class JobManager:
         finally:
             try:
                 async with asyncio.timeout(JOB_CLEANUP_TIMEOUT_SECONDS):
-                    await store_mod.disconnect_transport(transport)
+                    if transport is not None:
+                        await store_mod.disconnect_transport(transport)
             except Exception as exc:
                 logger.exception("Job transport cleanup failed")
                 if reason is None:
                     status, reason = "error", str(exc) or TELEGRAM_TIMEOUT_MESSAGE
+            limits_mod.archive_clock.reset(clock_token)
             job.flood_wait_seconds += getattr(transport, "flood_wait_seconds", 0)
             self._transport = None
             self.runs.release(job.source_chat)
             self.progress.finish()
         if self._stop_requested:
-            archive_mod._requeue_stale_claims(self._conn, job.id)
-            status, reason = "stopped", None
+            self._finish_stopped(job)
+            return
+        if status in ("done", "error"):
+            with self._conn:
+                archive_mod.discard_waiting_download(self._conn, job.id)
         archive_mod._set_job_status(self._conn, job.id, status)
         job.status, job.error = status, reason
         level = logging.ERROR if status == "error" else logging.INFO
         oplog_mod.ops_logger.log(level, "job end job_id=%s status=%s after %.1fs%s", job.id, status,
                                  asyncio.get_running_loop().time() - started,
                                  f" reason={reason}" if reason else "")
+        self._publish()
+
+    def _mark_stopped(self, job_id: str) -> None:
+        archive_mod._requeue_stale_claims(self._conn, job_id)
+        with self._conn:
+            archive_mod.discard_waiting_download(self._conn, job_id)
+            self._conn.execute("UPDATE jobs SET status = 'stopped' WHERE id = ?", (job_id,))
+
+    def _finish_stopped(self, job: JobRecord) -> None:
+        self._mark_stopped(job.id)
+        job.status, job.error = "stopped", None
+        job.resume_at = job.wait_reason = None
         self._publish()
 
     def _require_job(self) -> JobRecord:
@@ -457,7 +567,7 @@ class JobManager:
             self._pause_event.set()
             self._publish()
             return self.snapshot()
-        if job.status in ("waiting", "quota", "blocked", "session_expired", "interrupted"):
+        if job.status in ("blocked", "session_expired", "interrupted"):
             if self._task is not None and not self._task.done():
                 raise HTTPException(409, "פעולת הטלגרם הקודמת עדיין מסתיימת.")
             if self._transport_factory is None:
@@ -465,28 +575,23 @@ class JobManager:
             if self._master_key is None:
                 raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
             transport = self._transport_factory(chat=job.source_chat)
-            self.runs.claim(job.source_chat, JOB_KIND)
-            archive_mod._set_job_status(self._conn, job.id, "running")
-            job.status = "running"
-            job.error = None
-            self._stop_requested = False
-            self._pause_event.set()
-            self._transport = transport
-            self._task = asyncio.ensure_future(self._run(transport))
-            self._publish()
+            self._resume_job(job, transport)
             return self.snapshot()
         raise HTTPException(409, f"אי אפשר להמשיך את משימת הגיבוי במצב הנוכחי ({job.status})")
 
+    def _resume_job(self, job: JobRecord, transport: Any = None) -> None:
+        self.runs.claim(job.source_chat, TRIAL_KIND if job.trial else JOB_KIND)
+        archive_mod._set_job_status(self._conn, job.id, "running")
+        job.status, job.error = "running", None
+        self._launch(transport)
+        self._publish()
+
     def stop(self) -> dict[str, Any]:
         job = self._require_job()
-        if job.status in ("waiting", "quota", "blocked", "session_expired", "interrupted"):
-            archive_mod._requeue_stale_claims(self._conn, job.id)
-            archive_mod._set_job_status(self._conn, job.id, "stopped")
-            job.error = None
-            job.status = "stopped"
-            self._publish()
+        if job.status in ("blocked", "session_expired", "interrupted"):
+            self._finish_stopped(job)
             return self.snapshot()
-        if job.status not in ("running", "paused"):
+        if job.status not in ("running", "paused", "waiting"):
             raise HTTPException(409, f"אי אפשר לעצור את משימת הגיבוי במצב הנוכחי ({job.status})")
         archive_mod._set_job_status(self._conn, job.id, "stopping")
         self._stop_requested = True
@@ -516,6 +621,7 @@ def create_app(
     thumbnail_dir: str | Path | None = None,
     play_ttl: float = PLAY_TICKET_TTL,
     clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     """Build the control API app.
 
@@ -541,6 +647,8 @@ def create_app(
             if telegram_lifespan is not None:
                 await resources.enter_async_context(telegram_lifespan())
             try:
+                if approve:
+                    manager.recover_unlocked()
                 yield
             finally:
                 if manager._task is not None and not manager._task.done():
@@ -596,7 +704,7 @@ def create_app(
     async def telegram_blocked(_request, exc: limits_mod.Blocked) -> JSONResponse:
         return JSONResponse(status_code=409, content={"code": "blocked", "detail": str(exc)})
 
-    manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key)
+    manager = JobManager(conn, transport_factory=transport_factory, master_key=master_key, wall_clock=wall_clock)
     app.state.manager = manager
     app.state.master_key = master_key
     app.state.dialogs_provider = dialogs_provider
@@ -649,7 +757,7 @@ def create_app(
         except HTTPException:
             return {"accounts": []}
         settings = limits_mod.Settings.load(conn)
-        _, sent_today = limits_mod.usage_today(conn)
+        _, sent_today = limits_mod.usage_today(conn, now=wall_clock() if wall_clock else None)
         return {"accounts": [{
             "id": session.stem,
             "daily_cap": settings.messages_per_day,
@@ -704,6 +812,8 @@ def create_app(
             raise HTTPException(400, str(exc)) from exc
         manager.set_master_key(key)
         app.state.master_key = key
+        if approve:
+            manager.recover_unlocked()
         return {"ok": True}
 
     @app.post("/api/unlock")
@@ -719,10 +829,12 @@ def create_app(
             raise HTTPException(401, str(exc)) from exc
         manager.set_master_key(key)
         app.state.master_key = key
+        if approve:
+            manager.recover_unlocked()
         return {"ok": True}
 
     def _settings_payload(settings: limits_mod.Settings) -> dict[str, Any]:
-        used_bytes, used_messages = limits_mod.usage_today(conn)
+        used_bytes, used_messages = limits_mod.usage_today(conn, now=wall_clock() if wall_clock else None)
         job = manager.snapshot()["job"]
         return {
             **asdict(settings),
@@ -747,13 +859,14 @@ def create_app(
             changes["media_types"] = ",".join(dict.fromkeys(changes["media_types"]))
         updated = replace(current, **changes)
         updated.save(conn)
+        manager.settings_changed()
         return _settings_payload(updated)
 
     @app.get("/api/usage")
     async def get_usage(_: None = Depends(check_token)) -> dict[str, Any]:
         limits_mod.ensure_schema(conn)
         settings = limits_mod.Settings.load(conn)
-        used_bytes, used_messages = limits_mod.usage_today(conn)
+        used_bytes, used_messages = limits_mod.usage_today(conn, now=wall_clock() if wall_clock else None)
         job = manager.snapshot()["job"]
         return {
             "usage_today": {"bytes": used_bytes, "messages": used_messages},

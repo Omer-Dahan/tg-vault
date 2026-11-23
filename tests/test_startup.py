@@ -236,7 +236,7 @@ async def test_dead_session_interrupts_job_until_login(served_vault, monkeypatch
         async def download_media(self, message, *, file):
             if file is bytes:
                 return message.data
-            Path(file).write_bytes(message.data)
+            file.write(message.data)
             return file
 
         async def send_file(self, channel, buf, **kwargs):
@@ -425,7 +425,7 @@ async def test_browser_operations_share_one_connection(served_vault, monkeypatch
         async def download_media(self, message, *, file):
             if file is bytes:
                 return message
-            Path(file).write_bytes(message)
+            file.write(message)
             return file
 
         async def send_file(self, channel, buf, **kwargs):

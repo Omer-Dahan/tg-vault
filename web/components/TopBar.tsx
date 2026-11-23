@@ -22,7 +22,7 @@ export default function TopBar({ phase, connected }: { phase: Phase; connected: 
         </div>
         <ol
           aria-label="מצב הכספת"
-          className="well grid w-full grid-cols-3 gap-x-[var(--s-2)] gap-y-[var(--s-1)] p-[var(--s-2)] sm:w-auto sm:grid-cols-6"
+          className="well grid w-full grid-cols-3 gap-x-[var(--s-2)] gap-y-[var(--s-1)] p-[var(--s-2)] sm:w-auto sm:grid-cols-7"
         >
           {PHASES.map(({ key, label }) => {
             const on = key === phase;

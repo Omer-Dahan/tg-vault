@@ -67,11 +67,12 @@ export const KIND_LABEL: Record<MediaKind, string> = {
  * The six states the owner has to tell apart at a glance. Every job status the
  * server can report folds into exactly one of them.
  */
-export type Phase = "locked" | "idle" | "running" | "stopped" | "failed" | "interrupted";
+export type Phase = "locked" | "idle" | "waiting" | "running" | "stopped" | "failed" | "interrupted";
 
 export const PHASES: { key: Phase; label: string }[] = [
   { key: "locked", label: "נעול" },
-  { key: "idle", label: "ממתין" },
+  { key: "idle", label: "מוכן" },
+  { key: "waiting", label: "ממתין" },
   { key: "running", label: "פועל" },
   { key: "stopped", label: "נעצר" },
   { key: "interrupted", label: "נקטע" },
@@ -86,9 +87,10 @@ export function phaseOf(unlocked: boolean | null, status: JobStatus | null | und
       return "running";
     case "paused":
     case "stopped":
+      return "stopped";
     case "waiting":
     case "quota":
-      return "stopped";
+      return "waiting";
     case "interrupted":
       return "interrupted";
     case "error":
@@ -117,7 +119,7 @@ export function statusText(status: JobStatus): string {
     case "error":
       return "הריצה נכשלה";
     case "waiting":
-      return "מחוץ לחלון הריצה, ממתין";
+      return "הריצה ממתינה לחידוש אוטומטי";
     case "quota":
       return "המכסה היומית נוצלה";
     case "blocked":

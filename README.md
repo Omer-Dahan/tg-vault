@@ -152,9 +152,9 @@ but not which file it was.
 - Each passphrase guess costs one Argon2id run at 256 MiB, and obviously
   weak passphrases are refused. A reused passphrase is still only as safe as
   the weakest place it was used, and a lost passphrase cannot be recovered.
-- It does **not** protect data in transit or at rest on your own machine
-  during archive/restore — the plaintext briefly exists on disk (as a
-  `.part` file) and in memory on whichever machine runs the command.
+- Archive source media is processed in RAM. Downloads that must survive a
+  quota or window wait are staged encrypted in the vault database. Restore
+  writes plaintext to the destination you choose.
 
 ## Restore drill
 

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from datetime import datetime
 
 import httpx
 import pytest
@@ -66,14 +67,15 @@ def auth_headers():
     return {"Authorization": f"Bearer {TOKEN}"}
 
 
-def make_app(conn, *, approve=False, transport=None):
+def make_app(conn, *, approve=False, transport=None, master_key=MASTER_KEY, wall_clock=None):
     return create_app(
         conn=conn,
         token=TOKEN,
         dialogs_provider=lambda: [{"id": 1, "title": "Saved Messages"}],
         transport_factory=(lambda chat=None: transport) if transport is not None else None,
-        master_key=MASTER_KEY,
+        master_key=master_key,
         approve=approve,
+        wall_clock=wall_clock,
     )
 
 
@@ -291,45 +293,169 @@ async def test_invalid_scan_range_is_rejected_before_planning_or_telegram(
         assert conn.execute("SELECT COUNT(*) FROM job_ranges").fetchone()[0] == 0
 
 
+class ArchiveClock:
+    def __init__(self, now):
+        self.now = now
+        self.waiting = asyncio.Event()
+        self.advanced = asyncio.Event()
+
+    def __call__(self):
+        return self.now
+
+    async def wait(self, seconds):
+        self.waiting.set()
+        await self.advanced.wait()
+        self.advanced.clear()
+
+    def advance(self, now):
+        self.now = now
+        self.advanced.set()
+
+
+class CountingTransport(FakeTransport):
+    def __init__(self, messages):
+        super().__init__(messages)
+        self.downloads = []
+
+    async def download_media(self, message_id):
+        if message_id in self.uploads:
+            return self.uploads[message_id]
+        self.downloads.append(message_id)
+        return self._messages[message_id].data
+
+    async def send_file(self, data, filename, caption, *, channel=None):
+        return await super().send_file(data, filename, caption)
+
+
+async def start_run(client, max_id):
+    started = await client.post("/api/job/start", headers=auth_headers(), json={
+        "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
+        "min_id": 1, "max_id": max_id,
+    })
+    assert started.status_code == 200
+    return started.json()["job"]["id"]
+
+
+async def current_job(client):
+    state = await client.get("/api/state", headers=auth_headers())
+    assert state.status_code == 200
+    return state.json()["job"]
+
+
 @pytest.mark.asyncio
-async def test_job_uses_same_chunk_quota_as_usage_endpoint(conn, client_factory):
+@pytest.mark.parametrize("action", ["continue", "restart", "stop"])
+async def test_quota_waits_for_midnight_without_downloading_again(conn, client_factory, monkeypatch, action):
     size = store.pinned_chunk_size(conn)
     first_file = os.urandom(size + 1)
-    transport = FakeTransport([
+    transport = CountingTransport([
         FakeMessage(1, data=first_file),
         FakeMessage(2, data=first_file),
-        FakeMessage(3, data=b"another file"),
+        FakeMessage(3, data=b"pending source bytes"),
     ])
     limits.Settings(
         messages_per_day=2, window_enabled=False, delay_min_s=0, delay_max_s=0,
     ).save(conn)
-    app = make_app(conn, approve=True, transport=transport)
-    async with client_factory(app) as client:
-        resp = await client.post(
-            "/api/job/start", headers=auth_headers(),
-            json={
-                "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
-                "min_id": 1, "max_id": 3,
-            },
-        )
-        assert resp.status_code == 200
-        async with asyncio.timeout(3):
-            while True:
-                state = await client.get("/api/state", headers=auth_headers())
-                job = state.json()["job"]
-                if job["status"] != "running":
-                    break
-                await asyncio.sleep(0.01)
-        assert job["status"] == "quota"
-        assert "נותרו 0 הודעות" in job["error"]
+    clock = ArchiveClock(datetime(2026, 1, 5, 23, 59))
+    app = make_app(conn, approve=True, transport=transport, wall_clock=clock)
+    manager = app.state.manager
+    monkeypatch.setattr(manager, "_sleep_for_limit", clock.wait)
+
+    async def assert_finished(client, manager):
+        await asyncio.wait_for(manager._task, 3)
+        job = await current_job(client)
+        assert (job["id"], job["status"], job["resume_at"]) == (job_id, "done", None)
+        assert transport.downloads == [1, 2, 3]
+        assert [tuple(row) for row in conn.execute(
+            "SELECT day, messages FROM usage_daily ORDER BY day"
+        )] == [("2026-01-05", 2), ("2026-01-06", 1)]
+        assert conn.execute("SELECT COUNT(*) FROM waiting_download_chunks").fetchone()[0] == 0
+
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        job_id = await start_run(client, 3)
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        job = await current_job(client)
+        assert job["status"] == "waiting" and job["error"] is None
+        assert "נותרו 0 הודעות" in job["wait_reason"]
+        assert datetime.fromisoformat(job["resume_at"]) == datetime(2026, 1, 6).astimezone()
+        assert transport.downloads == [1, 2, 3]
         usage = await client.get("/api/usage", headers=auth_headers())
         assert usage.json()["usage_today"] == {
             "bytes": sum(map(len, transport.sent_payloads)), "messages": 2,
         }
-        assert len(transport.sent_payloads) == 2
         assert [row["message_id"] for row in conn.execute(
             "SELECT message_id FROM processed_messages ORDER BY message_id"
         )] == [1, 2]
+        staged = conn.execute("SELECT ciphertext FROM waiting_download_chunks").fetchone()[0]
+        assert b"pending source bytes" not in staged
+
+        if action == "stop":
+            response = await client.post("/api/job/stop", headers=auth_headers())
+            assert response.status_code == 200
+        if action != "restart":
+            clock.advance(datetime(2026, 1, 6))
+            if action == "continue":
+                await assert_finished(client, manager)
+                return
+            await asyncio.wait_for(manager._task, 3)
+            assert (await current_job(client))["status"] == "stopped"
+            assert conn.execute("SELECT COUNT(*) FROM waiting_download_chunks").fetchone()[0] == 0
+
+    clock.advance(datetime(2026, 1, 6))
+    reopened = store.connect(conn.execute("PRAGMA database_list").fetchone()["file"])
+    try:
+        app = make_app(reopened, approve=True, transport=transport, wall_clock=clock)
+        async with app.router.lifespan_context(app), client_factory(app) as client:
+            if action == "stop":
+                assert await current_job(client) is None
+                assert app.state.manager._task is None
+                assert len(transport.sent_payloads) == 2
+            else:
+                await assert_finished(client, app.state.manager)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_window_wait_opens_automatically_unless_stopped(conn, client_factory, monkeypatch, stop):
+    clock = ArchiveClock(datetime(2026, 1, 5, 23, 55))
+    limits.Settings(window_start="23:00", window_end="23:58", delay_min_s=0, delay_max_s=0).save(conn)
+
+    class WindowTransport(CountingTransport):
+        async def send_file(self, data, filename, caption, *, channel=None):
+            result = await super().send_file(data, filename, caption, channel=channel)
+            if len(self.sent_payloads) == 1:
+                clock.now = datetime(2026, 1, 5, 23, 58)
+            return result
+
+    transport = WindowTransport([FakeMessage(1, data=b"first"), FakeMessage(2, data=b"second")])
+    app = make_app(conn, approve=True, transport=transport, wall_clock=clock)
+    manager = app.state.manager
+    monkeypatch.setattr(manager, "_sleep_for_limit", clock.wait)
+    opening = datetime(2026, 1, 6, 23)
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        job_id = await start_run(client, 2)
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        job = await current_job(client)
+        assert job["status"] == "waiting" and job["error"] is None
+        assert datetime.fromisoformat(job["resume_at"]) == opening.astimezone()
+        assert transport.downloads == [1]
+        if stop:
+            response = await client.post("/api/job/stop", headers=auth_headers())
+            assert response.status_code == 200
+        clock.advance(opening)
+        await asyncio.wait_for(manager._task, 3)
+        assert (await current_job(client))["status"] == ("stopped" if stop else "done")
+        assert transport.downloads == ([1] if stop else [1, 2])
+
+    if stop:
+        app = make_app(conn, approve=True, transport=transport, wall_clock=clock)
+        async with app.router.lifespan_context(app), client_factory(app) as client:
+            assert await current_job(client) is None
+            assert app.state.manager._task is None
+        assert transport.downloads == [1]
+        assert conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()[0] == "stopped"
+
 
 
 async def test_preview_disconnect_cancels_scan_and_closes_before_next_preview(conn, client_factory):
@@ -399,10 +525,10 @@ async def test_preview_disconnect_cancels_scan_and_closes_before_next_preview(co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("abandon", [False, True])
-async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_factory, abandon):
+async def test_unlock_recovers_interrupted_job_unless_stopped(conn, client_factory, abandon):
     in_flight = asyncio.Event()
 
-    class RestartTransport(FakeTransport):
+    class RestartTransport(CountingTransport):
         def __init__(self):
             super().__init__([
                 FakeMessage(id, sender_id=sender, data=f"file {id}".encode())
@@ -430,7 +556,11 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
     transport = RestartTransport()
     limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
     db_path = conn.execute("PRAGMA database_list").fetchone()["file"]
-    app = make_app(conn, approve=True, transport=transport)
+    passphrase = "a very long test passphrase"
+    key = store.initialize_vault(
+        conn, passphrase=passphrase, target_channel=TARGET_CHANNEL, index_channel=300,
+    )
+    app = make_app(conn, approve=True, transport=transport, master_key=key)
     params = {
         "source_chat": SOURCE_CHAT, "target_channel": TARGET_CHANNEL,
         "min_id": 1, "max_id": 203, "sender_id": 7,
@@ -446,7 +576,7 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
     transport.interrupt = False
     reopened = store.connect(db_path)
     try:
-        app = make_app(reopened, approve=True, transport=transport)
+        app = make_app(reopened, approve=True, transport=transport, master_key=None)
         async with app.router.lifespan_context(app), client_factory(app) as client:
             state = await client.get("/api/state", headers=auth_headers())
             job = state.json()["job"]
@@ -468,20 +598,19 @@ async def test_interrupted_job_can_resume_or_stop_after_restart(conn, client_fac
                 assert (await client.post("/api/job/resume", headers=auth_headers())).status_code == 409
                 assert transport.downloads == [1, 201]
                 assert len(transport.sent_payloads) == 2
+            assert app.state.manager._task is None
+            unlocked = await client.post("/api/unlock", headers=auth_headers(),
+                                         json={"passphrase": passphrase})
+            assert unlocked.status_code == 200
+            if abandon:
+                assert app.state.manager._task is None
             else:
-                response = await client.post("/api/job/resume", headers=auth_headers())
-                assert response.status_code == 200
-                assert response.json()["job"]["id"] == job_id
-                async with asyncio.timeout(3):
-                    while True:
-                        state = await client.get("/api/state", headers=auth_headers())
-                        if state.json()["job"]["status"] != "running":
-                            break
-                        await asyncio.sleep(0.01)
-                assert state.json()["job"]["status"] == "done"
+                await asyncio.wait_for(app.state.manager._task, 3)
+                job = await current_job(client)
+                assert (job["id"], job["status"]) == (job_id, "done")
                 assert transport.ranges == [(1, 200), (201, 203), (202, 203)]
                 assert transport.downloads == [1, 201, 203]
-                assert len(transport.sent_payloads) == 3
+                assert len(transport.sent_payloads) == 4  # three chunks plus the final manifest
                 assert {row["channel_id"] for row in reopened.execute("SELECT channel_id FROM chunks")} == {
                     TARGET_CHANNEL,
                 }
@@ -525,13 +654,6 @@ async def test_restart_after_final_manifest_does_not_upload_it_again(conn, clien
     transport.interrupt = False
     app = make_app(conn, approve=True, transport=transport)
     async with app.router.lifespan_context(app), client_factory(app) as client:
-        response = await client.post("/api/job/resume", headers=auth_headers())
-        assert response.status_code == 200
-        async with asyncio.timeout(3):
-            while True:
-                state = await client.get("/api/state", headers=auth_headers())
-                if state.json()["job"]["status"] != "running":
-                    break
-                await asyncio.sleep(0.01)
-        assert state.json()["job"]["status"] == "done"
+        await asyncio.wait_for(app.state.manager._task, 3)
+        assert (await current_job(client))["status"] == "done"
     assert len(transport.sent_payloads) == 2

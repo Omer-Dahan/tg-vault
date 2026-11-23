@@ -5,7 +5,6 @@ import {
   type ApiConfig,
   type DialogInfo,
   type JobRecord,
-  type JobStatus,
   getDialogs,
   pauseJob,
   previewRange,
@@ -37,10 +36,6 @@ function rangeProblem(minId: string, maxId: string): string | null {
   if (Number(maxId) < Number(minId)) return "ההודעה האחרונה חייבת להיות גדולה או שווה לראשונה";
   if (Number(maxId) - Number(minId) + 1 > MAX_SCAN_SPAN) return "הטווח מוגבל ל-100,000 מזהי הודעות";
   return null;
-}
-
-function isHeld(status: JobStatus): boolean {
-  return status === "quota" || status === "waiting" || status === "blocked";
 }
 
 function title(dialogs: DialogInfo[], id: number | string): string | null {
@@ -178,8 +173,8 @@ export default function RunPanel({
   }
 
   const status = job?.status ?? null;
-  const resumable = status === "interrupted" || status === "paused" || status === "session_expired";
-  const active = status !== null && (status === "running" || status === "stopping" || resumable || isHeld(status));
+  const resumable = status === "interrupted" || status === "paused" || status === "session_expired" || status === "blocked";
+  const active = status !== null && (status === "running" || status === "stopping" || resumable || status === "waiting" || status === "quota");
   const targets = dialogs.filter((d) => d.type === "channel" && d.is_admin === true);
   const missing =
     sourceChat === "" && targetChannel === ""
@@ -286,10 +281,15 @@ export default function RunPanel({
         </div>
       )}
 
-      {job && isHeld(job.status) && (
-        <p role="status" className="err">{job.error ?? statusText(job.status)}</p>
+      {job?.status === "waiting" && (
+        <p role="status" className="note text-[var(--ink)]">
+          {job.wait_reason}{" "}
+          {job.resume_at && <>חידוש אוטומטי ב־<time dateTime={job.resume_at} className="ltr mono">
+            {job.resume_at.slice(0, 16).replace("T", " ")}
+          </time> (שעון השרת).</>}
+        </p>
       )}
-      {job?.error && !isHeld(job.status) && active && <p role="alert" className="err">{job.error}</p>}
+      {job?.error && active && <p role="alert" className="err">{job.error}</p>}
       {job?.notice && !active && <p role="status" className="note text-[var(--ink)]">{job.notice}</p>}
 
       <div className="flex flex-col gap-[var(--s-2)]">
@@ -310,12 +310,12 @@ export default function RunPanel({
                 השהה
               </button>
             )}
-            {(resumable || isHeld(job.status)) && (
+            {resumable && (
               <button type="button" className="key key-accent key-l" disabled={busy} onClick={() => act(() => resumeJob(config))}>
-                {status === "interrupted" ? "המשך מהנקודה שנקטעה" : status === "blocked" ? "נסה שוב" : isHeld(job.status) ? "המשך מחר" : "המשך"}
+                {status === "interrupted" ? "המשך מהנקודה שנקטעה" : status === "blocked" ? "נסה שוב" : "המשך"}
               </button>
             )}
-            {(resumable || isHeld(job.status)) && (
+            {(resumable || status === "waiting" || status === "quota") && (
               <button type="button" className="key key-l" disabled={busy} onClick={() => act(() => stopJob(config))}>
                 {status === "interrupted" ? "בטל את הריצה" : "עצור"}
               </button>
