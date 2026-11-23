@@ -150,3 +150,36 @@ async def test_backfill_makes_no_call_while_quota_is_spent(conn):
     meta = MetaTransport(msgs)
     result = await archive.backfill_identities(conn, meta)
     assert result["quota"] is True and result["filled"] == 0
+
+
+class CountingMeta(MetaTransport):
+    def __init__(self, messages):
+        super().__init__(messages)
+        self.reads = []
+
+    async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
+        self.reads.append((min_id, max_id))
+        async for m in super().iter_messages(chat, min_id=min_id, max_id=max_id, **kwargs):
+            yield m
+
+
+@pytest.mark.asyncio
+async def test_job_backfills_old_index_before_scanning(conn):
+    size = store.pinned_chunk_size(conn)
+    old = [identified(i, os.urandom(size), kind="document", media_id=100 + i) for i in range(1, 4)]
+    await run(conn, FakeSourceTransport(old), 3)
+    conn.execute("DELETE FROM source_identities")      # index built before identities existed
+    conn.commit()
+
+    copy = identified(10, os.urandom(size), kind="document", media_id=102)
+    new = identified(11, os.urandom(size), kind="document", media_id=999)
+    transport = CountingMeta(old + [copy, new])
+    await run(conn, transport, 11)
+    ids = {r[0] for r in conn.execute("SELECT identity FROM source_identities")}
+    assert {"document:101", "document:102", "document:103"} <= ids          # (a)
+    assert 10 not in transport.downloaded_ids                               # (b)
+    assert transport.downloaded_ids == [11]                                 # (d)
+
+    second = CountingMeta([])
+    await run(conn, second, 11)
+    assert not any(r == (m - 1, m + 1) for r in second.reads for m in range(1, 12))  # (c)

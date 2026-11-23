@@ -750,6 +750,10 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
 
     try:
         _set_job_status(conn, job_id, "running")
+        # Once per job, bounded, metadata only: protect files indexed before identities
+        # existed. It stops quietly while the quota is spent (no `wait`), so it never
+        # holds the job; the scan below then reports the quota itself.
+        await backfill_identities(conn, transport, settings=settings)
         publisher = ManifestPublisher(conn, transport, target_channel, settings, master_key)
         while True:
             range_row = claim_range(conn, job_id, worker_id)
