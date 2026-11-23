@@ -543,8 +543,14 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 continue
 
             # Already in the index (any job): never download it again, and it costs no quota.
+            # A message deduped at upload time has no files row of its own; its
+            # processed_messages link to the archived file is the evidence.
             if conn.execute("SELECT 1 FROM files WHERE source_chat = ? AND source_msg_id = ?",
-                            (source_chat, message.id)).fetchone() is not None:
+                            (source_chat, message.id)).fetchone() is not None or conn.execute(
+                    "SELECT 1 FROM processed_messages p JOIN jobs j ON j.id = p.job_id "
+                    "JOIN files f ON f.id = p.file_id "
+                    "WHERE j.source_chat = ? AND p.message_id = ?",
+                    (source_chat, message.id)).fetchone() is not None:
                 skipped += 1
                 if progress is not None:
                     progress.file_skipped()
