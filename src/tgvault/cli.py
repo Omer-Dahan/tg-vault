@@ -184,12 +184,21 @@ async def _with_transport(transport, operation):
         await store.disconnect_transport(transport)
 
 
+def _guard_transport(transport, conn) -> None:
+    set_quota_check = getattr(transport, "set_quota_check", None)
+    if set_quota_check is not None:
+        set_quota_check(lambda: limits_mod.require_telegram(conn))
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
-    transport = build_transport(args)
-    breakdown = asyncio.run(_with_transport(transport, _scan(
-        transport, args.source_chat, sender_id=args.sender_id,
-        min_id=args.min_id, max_id=args.max_id,
-    )))
+    with closing(store.connect(args.db)) as conn:
+        limits_mod.require_telegram(conn)
+        transport = build_transport(args)
+        _guard_transport(transport, conn)
+        breakdown = asyncio.run(_with_transport(transport, _scan(
+            transport, args.source_chat, sender_id=args.sender_id,
+            min_id=args.min_id, max_id=args.max_id,
+        )))
     print(f"out=True:  {breakdown[True]['count']} messages, {breakdown[True]['bytes']} bytes")
     print(f"out=False: {breakdown[False]['count']} messages, {breakdown[False]['bytes']} bytes")
     if args.expect_count is not None and breakdown[True]["count"] != args.expect_count:
@@ -207,6 +216,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
     target_channel = _target_channel(conn)
     args.channel = target_channel
     transport = build_transport(args)
+    _guard_transport(transport, conn)
 
     job_id = args.job_id or archive_mod.create_job(
         conn, source_chat=args.source_chat, target_channel=target_channel
@@ -281,7 +291,9 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print("vault is already current")
         return 0
     args.channel = _target_channel(conn)
+    limits_mod.require_telegram(conn)
     transport = build_transport(args)
+    _guard_transport(transport, conn)
     result = asyncio.run(_with_transport(transport, upgrade_mod.upgrade_vault(
         conn, transport, master_key, new_passphrase, log=print,
     )))
@@ -390,7 +402,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 return path
         raise HTTPException(409, api_mod.NO_SESSION_MESSAGE)
 
-    sessions = telethon_io.SavedSessionPool()
+    sessions = telethon_io.SavedSessionPool(conn)
 
     def transport_factory(chat=None) -> Any:
         session_path = current_session()
@@ -404,7 +416,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return int(value) if value is not None else None
 
     def login_client_factory(session_path: str) -> Any:
-        return telethon_io.TelethonLoginClient(session_path, settings=limits_mod.Settings.load(conn))
+        client = telethon_io.TelethonLoginClient(session_path, settings=limits_mod.Settings.load(conn))
+        set_quota_check = getattr(client, "set_quota_check", None)
+        if set_quota_check is not None:
+            set_quota_check(sessions.check_quota)
+        return client
 
     dialogs_cache = dialogs_mod.DialogsCache(transport_factory)
 
@@ -536,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (CliError, crypto.PassphraseError, store.VaultAlreadyInitialized,
             manifest_mod.ManifestError, restore_mod.RestoreError, SessionBusy, SessionExpired,
-            limits_mod.Blocked, upgrade_mod.UpgradeError) as exc:
+            limits_mod.Blocked, limits_mod.QuotaExceeded, upgrade_mod.UpgradeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

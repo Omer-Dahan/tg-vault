@@ -27,6 +27,11 @@ telegram_progress: ContextVar[Callable[[float], None] | None] = ContextVar(
 )
 
 
+source_size_check: ContextVar[Callable[[int], None] | None] = ContextVar(
+    "source_size_check", default=None,
+)
+
+
 class FloodWait(Exception):
     def __init__(self, seconds: int) -> None:
         self.seconds = seconds
@@ -37,12 +42,16 @@ class PeerFloodError(Exception):
     pass
 
 
+DOWNLOAD_BYTES_PER_DAY = 10 * 1024 ** 3
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_daily (
     day         TEXT PRIMARY KEY,
     bytes       INTEGER NOT NULL,
     messages    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS download_daily (day TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS quota_wait (day TEXT PRIMARY KEY, reason TEXT NOT NULL);
 """
 
 _DEFAULTS: dict[str, Any] = {
@@ -256,24 +265,84 @@ def check_window(conn: sqlite3.Connection, settings: Settings) -> None:
         )
 
 
+def _downloaded(conn: sqlite3.Connection, day: date) -> int:
+    row = conn.execute("SELECT bytes FROM download_daily WHERE day = ?", (day.isoformat(),)).fetchone()
+    return row["bytes"] if row else 0
+
+
+def _exhausted(conn: sqlite3.Connection, day: date, reason: str) -> None:
+    with conn:
+        conn.execute("INSERT OR IGNORE INTO quota_wait VALUES (?, ?)", (day.isoformat(), reason))
+    raise QuotaExceeded(reason, day=day)
+
+
+def require_telegram(conn: sqlite3.Connection, settings: Settings | None = None, *,
+                     now: datetime | None = None) -> None:
+    now = now if now is not None else archive_clock.get()()
+    day = now.date()
+    row = conn.execute("SELECT reason FROM quota_wait WHERE day = ?", (day.isoformat(),)).fetchone()
+    if row is not None:
+        raise QuotaExceeded(row["reason"], day=day)
+    settings = settings if settings is not None else Settings.load(conn)
+    used_bytes, used_messages = usage_today(conn, now=now)
+    if _downloaded(conn, day) >= DOWNLOAD_BYTES_PER_DAY:
+        _exhausted(conn, day, "מכסת ההורדה היומית נוצלה")
+    if used_bytes >= settings.bytes_per_day:
+        _exhausted(conn, day, "מכסת ההעלאה היומית נוצלה")
+    if used_messages >= settings.messages_per_day:
+        _exhausted(conn, day, "מכסת ההודעות היומית נוצלה: נותרו 0 הודעות")
+
+
+@asynccontextmanager
+async def source_download(conn: sqlite3.Connection, settings: Settings, size: int, scratch):
+    async with upload_lock(conn):
+        now = archive_clock.get()()
+        require_telegram(conn, settings, now=now)
+        day = now.date()
+        remaining = DOWNLOAD_BYTES_PER_DAY - _downloaded(conn, day)
+
+        def check_size(needed: int) -> None:
+            if needed > remaining:
+                _exhausted(conn, day, f"מכסת ההורדה היומית אינה מספיקה לקובץ: נותרו {remaining:,} בתים")
+
+        check_size(size)
+        token = source_size_check.set(check_size)
+        try:
+            yield
+        finally:
+            source_size_check.reset(token)
+            # A partially completed parallel download may have preallocated its full size.
+            received = scratch.stat().st_size
+            if received:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO download_daily VALUES (?, ?) "
+                        "ON CONFLICT(day) DO UPDATE SET bytes = bytes + excluded.bytes",
+                        (day.isoformat(), received),
+                    )
+
+
 def check_quota(conn: sqlite3.Connection, settings: Settings, *,
                 nbytes: int, messages: int) -> None:
     """Check whether the pending uploads fit in today's remaining budget."""
     if not messages:
         return
     now = archive_clock.get()()
+    require_telegram(conn, settings, now=now)
     used_bytes, used_messages = usage_today(conn, now=now)
     bytes_left = max(0, settings.bytes_per_day - used_bytes)
     messages_left = max(0, settings.messages_per_day - used_messages)
     if nbytes > bytes_left:
-        raise QuotaExceeded(
+        _exhausted(
+            conn, now.date(),
             f"מכסת ההעלאה היומית אינה מספיקה לקובץ: נדרשים {nbytes:,} בתים, "
-            f"נותרו {bytes_left:,} בתים", day=now.date()
+            f"נותרו {bytes_left:,} בתים",
         )
     if messages > messages_left:
-        raise QuotaExceeded(
+        _exhausted(
+            conn, now.date(),
             f"מכסת ההודעות היומית אינה מספיקה לקובץ: נדרשות {messages:,} הודעות, "
-            f"נותרו {messages_left:,} הודעות", day=now.date()
+            f"נותרו {messages_left:,} הודעות",
         )
 
 

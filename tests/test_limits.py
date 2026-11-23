@@ -198,7 +198,7 @@ async def test_job_manager_start_waits_outside_window_before_network_call(conn, 
 @pytest.mark.parametrize("messages_cap, bytes_cap, expected", [
     (1, 100_000, "quota"),
     (10, 4097, "quota"),
-    (2, 100_000, "done"),
+    (3, 100_000, "done"),
 ])
 async def test_multichunk_admission_and_dedup(conn, messages_cap, bytes_cap, expected):
     chunk = os.urandom(store.pinned_chunk_size(conn))

@@ -275,7 +275,8 @@ class JobManager:
             raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
         settings = limits_mod.Settings.load(self._conn)
         transport = (self._transport_factory(chat=source_chat)
-                     if limits_mod.in_window(settings, now=self._wall_clock()) else None)
+                     if limits_mod.in_window(settings, now=self._wall_clock())
+                     and not self._quota_spent(settings) else None)
         self.runs.claim(source_chat, TRIAL_KIND if trial else JOB_KIND)
         try:
             job_id = archive_mod.create_job(
@@ -359,6 +360,13 @@ class JobManager:
         task.result()
         return True
 
+    def _quota_spent(self, settings: limits_mod.Settings) -> bool:
+        try:
+            limits_mod.require_telegram(self._conn, settings, now=self._wall_clock())
+        except limits_mod.QuotaExceeded:
+            return True
+        return False
+
     async def _sleep_for_limit(self, seconds: float) -> None:
         with suppress(TimeoutError):
             await asyncio.wait_for(self._settings_changed.wait(), timeout=seconds)
@@ -421,7 +429,17 @@ class JobManager:
             settings = limits_mod.Settings.load(self._conn)
 
             async def wait_for_limit(exc):
+                if isinstance(exc, limits_mod.QuotaExceeded) and transport is not None:
+                    await store_mod.disconnect_transport(transport)
                 await self._wait_for_limit(exc, settings)
+
+            async def wait_for_quota():
+                while True:
+                    try:
+                        limits_mod.require_telegram(self._conn, settings)
+                        return
+                    except limits_mod.QuotaExceeded as exc:
+                        await wait_for_limit(exc)
 
             if job.trial:
                 plan.files_done = self._conn.execute(
@@ -438,6 +456,9 @@ class JobManager:
             if self._stop_requested:
                 self._finish_stopped(job)
                 return
+            if not await self._run_range(wait_for_quota):
+                self._finish_stopped(job)
+                return
             if transport is None:
                 try:
                     transport = self._transport_factory(chat=job.source_chat)
@@ -448,13 +469,6 @@ class JobManager:
             self._transport = transport
             publisher = ManifestPublisher(self._conn, transport, job.target_channel, settings,
                                           self._master_key)
-
-            async def wait_for_range_limit(exc):
-                if isinstance(exc, limits_mod.QuotaExceeded):
-                    # A smaller manifest may still fit when the next file does not.
-                    with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
-                        await publisher.publish(final=True)
-                await wait_for_limit(exc)
 
             async def publish_final():
                 while True:
@@ -471,14 +485,22 @@ class JobManager:
                 range_row = archive_mod.claim_range(self._conn, job.id, "api")
                 if range_row is None:
                     break
+                async def process_range():
+                    while True:
+                        try:
+                            await archive_mod._process_range(
+                                self._conn, transport, job.id, range_row,
+                                source_chat=job.source_chat, target_channel=job.target_channel,
+                                master_key=self._master_key, sender_id=job.sender_id,
+                                settings=settings, publisher=publisher,
+                                progress=self.progress, plan=plan, wait=wait_for_limit,
+                            )
+                            return
+                        except limits_mod.QuotaExceeded as exc:
+                            await wait_for_limit(exc)
+
                 try:
-                    finished = await self._run_range(lambda: archive_mod._process_range(
-                        self._conn, transport, job.id, range_row,
-                        source_chat=job.source_chat, target_channel=job.target_channel,
-                        master_key=self._master_key, sender_id=job.sender_id,
-                        settings=settings, publisher=publisher,
-                        progress=self.progress, plan=plan, wait=wait_for_range_limit,
-                    ))
+                    finished = await self._run_range(process_range)
                 except archive_mod.TrialLimitReached:
                     archive_mod._requeue_stale_claims(self._conn, job.id)
                     job.notice = TRIAL_DONE_NOTICE
@@ -574,7 +596,8 @@ class JobManager:
                 raise HTTPException(409, NO_SESSION_MESSAGE)
             if self._master_key is None:
                 raise HTTPException(409, "הכספת נעולה; יש להזין סיסמה")
-            transport = self._transport_factory(chat=job.source_chat)
+            settings = limits_mod.Settings.load(self._conn)
+            transport = None if self._quota_spent(settings) else self._transport_factory(chat=job.source_chat)
             self._resume_job(job, transport)
             return self.snapshot()
         raise HTTPException(409, f"אי אפשר להמשיך את משימת הגיבוי במצב הנוכחי ({job.status})")
@@ -699,6 +722,13 @@ def create_app(
     @app.exception_handler(login_mod.SessionBusy)
     async def session_busy(_request, exc: login_mod.SessionBusy) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    def require_telegram() -> None:
+        limits_mod.require_telegram(conn, now=wall_clock() if wall_clock else None)
+
+    @app.exception_handler(limits_mod.QuotaExceeded)
+    async def quota_exceeded(_request: Request, exc: limits_mod.QuotaExceeded) -> Response:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.exception_handler(limits_mod.Blocked)
     async def telegram_blocked(_request, exc: limits_mod.Blocked) -> JSONResponse:
@@ -892,13 +922,24 @@ def create_app(
         if thumbs_path is None:
             raise HTTPException(404, "אין תמונה ממוזערת לקובץ הזה")
         try:
-            catalog_mod.thumbnail_path(thumbs_path, file_id)
+            legacy = catalog_mod.thumbnail_path(thumbs_path, file_id)
         except ValueError as exc:
             raise HTTPException(404, "אין תמונה ממוזערת לקובץ הזה") from exc
-        cached = thumbs_path / f"{file_id}.jpg"
-        if not cached.is_file() and transport_factory is None:
-            raise HTTPException(409, NO_SESSION_MESSAGE)
-        data = await catalog_mod.get_thumbnail(conn, transport_factory, thumbs_path, file_id)
+        master_key = app.state.master_key
+        cached = legacy.is_file() or (
+            master_key is not None
+            and legacy.with_suffix(catalog_mod.ENCRYPTED_THUMBNAIL_SUFFIX).is_file()
+        )
+        if not cached:
+            if master_key is None:
+                raise HTTPException(404, "אין תמונה ממוזערת במטמון")
+            try:
+                require_telegram()
+            except limits_mod.QuotaExceeded as exc:
+                raise HTTPException(404, "אין תמונה ממוזערת במטמון") from exc
+            if transport_factory is None:
+                raise HTTPException(409, NO_SESSION_MESSAGE)
+        data = await catalog_mod.get_thumbnail(conn, transport_factory, thumbs_path, file_id, master_key)
         if data is None:
             raise HTTPException(404, "אין תמונה ממוזערת לקובץ הזה")
         return Response(data, media_type="image/jpeg",
@@ -1000,6 +1041,9 @@ def create_app(
             headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         headers["Content-Length"] = str(end - start + 1)
         transport = transport_factory()
+        storage_reads = getattr(transport, "allow_storage_reads", None)
+        if storage_reads is not None:
+            storage_reads()
         pieces = streaming_mod.stream_range(conn, transport, app.state.master_key, file_id, start, end)
 
         async def close() -> None:
@@ -1039,6 +1083,7 @@ def create_app(
     async def refresh_dialogs(_: None = Depends(check_token)) -> dict[str, Any]:
         refresh = app.state.dialogs_refresh
         if refresh is not None:
+            require_telegram()
             if session_provider is not None:
                 session_provider()
             await refresh()
@@ -1056,6 +1101,7 @@ def create_app(
 
         async def scan() -> dict[str, Any]:
             async with preview_lock:
+                require_telegram()
                 transport = transport_factory()
                 breakdown = {True: {"count": 0, "bytes": 0}, False: {"count": 0, "bytes": 0}}
                 sender_id = body.sender_id
@@ -1101,6 +1147,7 @@ def create_app(
     @app.post("/api/login/start")
     async def login_start(body: LoginStartBody, _: None = Depends(check_token),
                            __: None = Depends(require_approve)) -> dict[str, Any]:
+        require_telegram()
         manager = require_login_manager()
         try:
             return await manager.start(body.name, body.phone)
@@ -1110,6 +1157,7 @@ def create_app(
     @app.post("/api/login/code")
     async def login_code(body: LoginCodeBody, _: None = Depends(check_token),
                           __: None = Depends(require_approve)) -> dict[str, Any]:
+        require_telegram()
         manager = require_login_manager()
         try:
             return await manager.submit_code(body.login_id, body.code)
@@ -1119,6 +1167,7 @@ def create_app(
     @app.post("/api/login/password")
     async def login_password(body: LoginPasswordBody, _: None = Depends(check_token),
                               __: None = Depends(require_approve)) -> dict[str, Any]:
+        require_telegram()
         manager = require_login_manager()
         try:
             return await manager.submit_password(body.login_id, body.password)

@@ -47,6 +47,7 @@ def add_file(conn, n, *, name=None, kind=None, source_msg_id="auto"):
 
 def make_client(conn, tmp_path, transport=None, **kwargs):
     app = create_app(conn=conn, token=TOKEN, thumbnail_dir=tmp_path / "thumbs",
+                     master_key=b"\x22" * 32,
                      transport_factory=(lambda chat=None: transport) if transport else None, **kwargs)
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
@@ -101,7 +102,8 @@ async def test_thumbnail_is_fetched_once_cached_and_never_downloads_the_original
     assert first.headers["content-type"] == "image/jpeg"
     assert transport.thumb_calls == [5]
     assert transport.original_downloads == 0
-    assert (tmp_path / "thumbs" / f"{fid}.jpg").read_bytes() == JPEG
+    assert not (tmp_path / "thumbs" / f"{fid}.jpg").exists()
+    assert JPEG not in (tmp_path / "thumbs" / f"{fid}.enc").read_bytes()
 
 
 @pytest.mark.asyncio

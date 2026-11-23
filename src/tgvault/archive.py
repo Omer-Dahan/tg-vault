@@ -23,7 +23,7 @@ import os
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator
@@ -74,6 +74,7 @@ class RunPlan:
     verify_first: int = VERIFY_FIRST_FILES
     files_done: int = 0
     verified: list[dict[str, Any]] = field(default_factory=list)
+    pending_verification: dict[str, Any] | None = None
 
     @property
     def exhausted(self) -> bool:
@@ -326,6 +327,29 @@ async def wait_for_window(conn, settings: limits_mod.Settings, wait: LimitWait |
             await wait(exc)
 
 
+async def _quota_messages(conn, transport, settings, source_chat, start_id, end_id, kinds):
+    limits_mod.require_telegram(conn, settings)
+    messages = transport.iter_messages(source_chat, min_id=start_id, max_id=end_id, media_kinds=kinds)
+    async with aclosing(messages):
+        while True:
+            limits_mod.require_telegram(conn, settings)
+            message = await anext(messages, None)
+            if message is None:
+                return
+            yield message
+
+
+async def _verify_pending(conn, transport, settings, master_key, plan, progress):
+    if plan is None or plan.pending_verification is None:
+        return
+    limits_mod.require_telegram(conn, settings)
+    plan.verified.append(await verify_stored_file(
+        conn, transport, master_key, plan.pending_verification,
+        on_chunk=progress.chunk if progress is not None else None,
+    ))
+    plan.pending_verification = None
+
+
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
@@ -335,6 +359,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           plan: RunPlan | None = None,
                           wait: LimitWait | None = None) -> int:
     """Process one range; returns how many messages were skipped as already archived."""
+    await _verify_pending(conn, transport, settings, master_key, plan, progress)
     skipped = 0
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     if progress is not None:
@@ -349,91 +374,93 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
     kinds = settings.media_kinds
     # media_kinds lets Telegram skip unwanted history server-side; _is_wanted
     # re-checks every message so an unwanted one is never downloaded.
-    async for message in transport.iter_messages(
-        source_chat, min_id=start_id, max_id=end_id, media_kinds=kinds,
-    ):
-        if message.id < start_id or message.id > end_id:
-            continue
-        if not _is_wanted(message, sender_id, kinds):
-            continue
+    messages = _quota_messages(conn, transport, settings, source_chat, start_id, end_id, kinds)
+    async with aclosing(messages):
+        async for message in messages:
+            if message.id < start_id or message.id > end_id:
+                continue
+            if not _is_wanted(message, sender_id, kinds):
+                continue
 
-        already = conn.execute(
-            "SELECT 1 FROM processed_messages WHERE job_id = ? AND message_id = ?",
-            (job_id, message.id),
-        ).fetchone()
-        if already is not None:
-            continue
+            already = conn.execute(
+                "SELECT 1 FROM processed_messages WHERE job_id = ? AND message_id = ?",
+                (job_id, message.id),
+            ).fetchone()
+            if already is not None:
+                continue
 
-        # Already in the index (any job): never download it again, and it costs no quota.
-        if conn.execute("SELECT 1 FROM files WHERE source_chat = ? AND source_msg_id = ?",
-                        (source_chat, message.id)).fetchone() is not None:
-            skipped += 1
+            # Already in the index (any job): never download it again, and it costs no quota.
+            if conn.execute("SELECT 1 FROM files WHERE source_chat = ? AND source_msg_id = ?",
+                            (source_chat, message.id)).fetchone() is not None:
+                skipped += 1
+                if progress is not None:
+                    progress.file_skipped()
+                continue
+
+            if plan is not None and plan.exhausted:
+                raise TrialLimitReached()
+            await wait_for_window(conn, settings, wait)
+
             if progress is not None:
-                progress.file_skipped()
-            continue
-
-        if plan is not None and plan.exhausted:
-            raise TrialLimitReached()
-        await wait_for_window(conn, settings, wait)
-
-        if progress is not None:
-            progress.step("download", message.id)
-            progress.file_info(announced_size(message))
-        with _source_scratch() as path:
-            staged = wait is not None and _restore_download(conn, job_id, message.id, path, master_key)
-            size = path.stat().st_size if staged else await download_source(transport, message.id, path)
-            if progress is not None:
-                progress.file_info(size)
-
-            def checkpoint(file_id: str) -> None:
-                conn.execute(
-                    "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (job_id, message.id, file_id, int(time.time())),
-                )
+                progress.step("download", message.id)
+                progress.file_info(announced_size(message))
+            with _source_scratch() as path:
+                staged = _restore_download(conn, job_id, message.id, path, master_key)
                 if staged:
-                    discard_waiting_download(conn, job_id)
+                    size = path.stat().st_size
+                else:
+                    async with limits_mod.source_download(conn, settings, announced_size(message), path):
+                        size = await download_source(transport, message.id, path)
+                if progress is not None:
+                    progress.file_info(size)
 
+                def checkpoint(file_id: str) -> None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (job_id, message.id, file_id, int(time.time())),
+                    )
+                    if staged:
+                        discard_waiting_download(conn, job_id)
+
+                if progress is not None:
+                    progress.step("archive")
+                while True:
+                    try:
+                        row = await _store_locked(
+                            conn, transport, path, master_key, target_channel,
+                            source_chat=source_chat, source_msg_id=message.id,
+                            settings=settings, facts=message_facts(message), on_stored=checkpoint,
+                            on_progress=progress.chunk if progress is not None else None,
+                        )
+                        break
+                    except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
+                        if wait is None and isinstance(exc, limits_mod.OutsideWindow):
+                            raise
+                        if not staged:
+                            _stage_download(conn, job_id, message.id, path, master_key)
+                            staged = True
+                        os.truncate(path, 0)
+                        if isinstance(exc, limits_mod.QuotaExceeded):
+                            raise
+                        await wait(exc)
+                        _restore_download(conn, job_id, message.id, path, master_key)
+            if plan is not None:
+                plan.files_done += 1
+                if plan.needs_verify:
+                    plan.pending_verification = row
+                    await _verify_pending(conn, transport, settings, master_key, plan, progress)
             if progress is not None:
-                progress.step("archive")
+                progress.file_done(size)
+                progress.step("manifest")
             while True:
                 try:
-                    row = await _store_locked(
-                        conn, transport, path, master_key, target_channel,
-                        source_chat=source_chat, source_msg_id=message.id,
-                        settings=settings, facts=message_facts(message), on_stored=checkpoint,
-                        on_progress=progress.chunk if progress is not None else None,
-                    )
+                    await publisher.publish()
                     break
                 except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
-                    if wait is None:
+                    if wait is None or isinstance(exc, limits_mod.QuotaExceeded):
                         raise
-                    if not staged:
-                        _stage_download(conn, job_id, message.id, path, master_key)
-                        staged = True
-                    os.truncate(path, 0)
                     await wait(exc)
-                    _restore_download(conn, job_id, message.id, path, master_key)
-        if plan is not None:
-            plan.files_done += 1
-            if plan.needs_verify:
-                if progress is not None:
-                    progress.step("verify")
-                plan.verified.append(await verify_stored_file(
-                    conn, transport, master_key, row,
-                    on_chunk=progress.chunk if progress is not None else None,
-                ))
-        if progress is not None:
-            progress.file_done(size)
-            progress.step("manifest")
-        while True:
-            try:
-                await publisher.publish()
-                break
-            except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
-                if wait is None:
-                    raise
-                await wait(exc)
     return skipped
 
 
@@ -479,17 +506,11 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
             range_row = claim_range(conn, job_id, worker_id)
             if range_row is None:
                 break
-            try:
-                skipped_total += await _process_range(
-                    conn, transport, job_id, range_row,
-                    source_chat=source_chat, target_channel=target_channel,
-                    master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
-                )
-            except limits_mod.QuotaExceeded:
-                # A smaller manifest may still fit after a file hits the byte cap.
-                with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
-                    await publisher.publish(final=True)
-                raise
+            skipped_total += await _process_range(
+                conn, transport, job_id, range_row,
+                source_chat=source_chat, target_channel=target_channel,
+                master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
+            )
             complete_range(conn, job_id, range_row["start_id"])
 
         await publisher.publish(final=True)

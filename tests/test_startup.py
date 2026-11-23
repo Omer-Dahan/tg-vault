@@ -293,6 +293,8 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
     disconnected = []
 
     class Client:
+        scanned = False
+
         async def connect(self):
             pass
 
@@ -300,6 +302,7 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
             return chat
 
         async def iter_messages(self, *args, **kwargs):
+            self.scanned = True
             yield FakeMessage(1, data=b"partial")
             if failure == "network":
                 raise OSError("network unavailable")
@@ -308,7 +311,8 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
             raise errors.SessionRevokedError(None)
 
         async def disconnect(self):
-            disconnected.append(True)
+            if self.scanned:
+                disconnected.append(True)
 
     client, _ = served_vault()
     monkeypatch.setattr(telethon_io, "TelegramClient", lambda *args, **kwargs: Client())
@@ -329,7 +333,7 @@ async def test_preview_handles_session_failure(served_vault, monkeypatch, failur
                 assert session.read_text() == "new-key"
             else:
                 assert not session.exists()
-        assert disconnected == ([] if failure == "network" else [True])
+        assert disconnected == [True]
         status = await client.get("/api/init/status")
         assert status.json()["has_session"] is (failure != "revoked")
     assert disconnected == [True]
@@ -507,8 +511,7 @@ async def test_external_holder_is_reported_and_server_recovers(served_vault, mon
             await asyncio.wait_for(holder.wait(), 5)
             assert (await client.post("/api/dialogs/refresh")).status_code == 200
             with lease.open("a") as probe:
-                with pytest.raises(BlockingIOError):
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         with lease.open("a") as probe:
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)

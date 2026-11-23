@@ -46,7 +46,7 @@ async def verify_stored_file(conn: sqlite3.Connection, transport: Any, master_ke
                 {"message_id": chunk["message_id"], "hash": chunk["chunk_hash"]},
                 download=download,
             )
-        except (SessionBusy, SessionExpired, limits_mod.Blocked, TimeoutError):
+        except (SessionBusy, SessionExpired, limits_mod.Blocked, limits_mod.QuotaExceeded, TimeoutError):
             raise
         except Exception as exc:
             raise FileVerifyError(row["name"], exc) from exc

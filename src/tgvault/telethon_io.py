@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import os
 import time
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from copy import copy
 from io import BytesIO
 from pathlib import Path
@@ -27,16 +29,19 @@ from telethon.errors import (
     UserDeactivatedBanError, UserDeactivatedError,
 )
 from telethon.errors import SessionPasswordNeededError as TelethonSessionPasswordNeededError
-from telethon.network import MTProtoSender
+from telethon.network import ConnectionTcpFull, MTProtoSender
 from telethon.sessions import StringSession
 from telethon.tl.alltlobjects import LAYER
 
-from . import limits
+from . import limits, store
 from .oplog import operation, ops_logger
 from .limits import Blocked, FloodPolicy, Settings
 from .login import SessionExpired, SessionBusy, SessionPasswordNeededError, retire_session
 from .message_range import MAX_MESSAGE_ID
 from .parallel_download import PART_SIZE, choose_strategy, download_ranges
+
+
+_storage_read = ContextVar("storage_read", default=False)
 
 
 _FLOOD_ERRORS = (FloodError, PeerFloodError)
@@ -68,14 +73,20 @@ def _needs_pacing(request) -> bool:
 class _PacedSender:
     """Preserve Telethon's single and batched sender return shapes."""
 
-    def __init__(self, send, policy: FloodPolicy) -> None:
+    def __init__(self, send, policy: FloodPolicy, check=None) -> None:
+        self._check = check
         self._send = send
         self._policy = policy
 
     def send(self, request, *, ordered=False):
+        def send_checked():
+            if self._check is not None:
+                self._check()
+            return self._send(request, ordered=ordered)
+
         async def submit():
             if not _needs_pacing(request):
-                return self._send(request, ordered=ordered)
+                return send_checked()
             settings = self._policy.settings
             pacing_budget = settings.flood_wait_max_s + settings.delay_max_s + RPC_TIMEOUT_SECONDS
             try:
@@ -83,7 +94,7 @@ class _PacedSender:
                     await self._policy.pace()
             except TimeoutError as exc:
                 raise TimeoutError(f"Telegram pacing stalled for {type(request).__name__}") from exc
-            return self._send(request, ordered=ordered)
+            return send_checked()
 
         async def receive(reply, rpc):
             try:
@@ -117,13 +128,43 @@ class _PacedSender:
         return [schedule(result_at(index)) for index in range(len(request))]
 
 
+class _QuotaConnection(ConnectionTcpFull):
+    def __init__(self, *args, check, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._check = check
+
+    async def connect(self, timeout=None, ssl=None):
+        self._check()
+        await super().connect(timeout=timeout, ssl=ssl)
+
+    def _init_conn(self):
+        try:
+            self._check()
+        except limits.QuotaExceeded:
+            self._writer.close()
+            raise
+        super()._init_conn()
+
+    def _send(self, data):
+        try:
+            self._check()
+        except limits.QuotaExceeded as exc:
+            # Stop queued packets and Telethon's internal acknowledgments at the socket.
+            raise ConnectionError(str(exc)) from exc
+        super()._send(data)
+
+
 class TelegramClient(BaseTelegramClient):
     def __init__(self, session: StringSession, api_id: int, api_hash: str, *,
                  settings: Settings | None = None) -> None:
-        super().__init__(session, api_id, api_hash, flood_sleep_threshold=0)
+        self.quota_check = None
+        self.storage_only = False
+        super().__init__(session, api_id, api_hash, flood_sleep_threshold=0,
+                         auto_reconnect=False, connection=_QuotaConnection)
+        self._connection = self._quota_connection
         self.flood_policy = FloodPolicy(settings if settings is not None else Settings())
         # Telethon sends layer negotiation directly on the primary sender.
-        self._sender.send = _PacedSender(self._sender.send, self.flood_policy).send
+        self._sender.send = _PacedSender(self._sender.send, self.flood_policy, self._check_quota).send
 
     async def _with_flood_policy(self, operation):
         async def request():
@@ -148,7 +189,7 @@ class TelegramClient(BaseTelegramClient):
         # Retry the same RPC, preserving upload IDs, pagination and download offsets.
         call = super()._call
         if not isinstance(getattr(sender.send, "__self__", None), _PacedSender):
-            sender = _PacedSender(sender.send, self.flood_policy)
+            sender = _PacedSender(sender.send, self.flood_policy, self._check_quota)
         return await self._with_flood_policy(
             lambda: call(sender, request, ordered=ordered, flood_sleep_threshold=0)
         )
@@ -165,11 +206,27 @@ class TelegramClient(BaseTelegramClient):
         # No update state is ever loaded, so there is nothing to catch up on.
         return None
 
+    def _quota_connection(self, *args, **kwargs):
+        return _QuotaConnection(*args, check=self._check_wire_quota, **kwargs)
+
+    def _check_wire_quota(self):
+        if self.quota_check is not None and not self.storage_only:
+            self.quota_check()
+
+    def _check_quota(self):
+        if self.quota_check is not None and not _storage_read.get():
+            self.quota_check()
+
+    async def _keepalive_loop(self):
+        # Connections are leased only for active operations.
+        return None
+
     async def connect(self):
         # The initial layer negotiation goes directly through the sender.
         connect = super().connect
 
         async def negotiate():
+            self._check_quota()
             started = time.monotonic()
             try:
                 async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
@@ -199,9 +256,10 @@ class TelegramClient(BaseTelegramClient):
         # Telethon sends ImportAuthorization directly on a newly connected DC.
         # Keep a failed import from leaking the new sender before a retry.
         dc = await self._get_dc(dc_id)
-        sender = MTProtoSender(None, loggers=self._log)
+        sender = MTProtoSender(None, loggers=self._log, auto_reconnect=False)
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+                self._check_quota()
                 await sender.connect(self._connection(
                     dc.ip_address, dc.port, dc.id, loggers=self._log,
                     proxy=self._proxy, local_addr=self._local_addr,
@@ -211,7 +269,7 @@ class TelegramClient(BaseTelegramClient):
             init_request = copy(self._init_request)
             init_request.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
             request = functions.InvokeWithLayerRequest(LAYER, init_request)
-            sender.send = _PacedSender(sender.send, self.flood_policy).send
+            sender.send = _PacedSender(sender.send, self.flood_policy, self._check_quota).send
             await self._with_flood_policy(lambda: sender.send(request))
         except BaseException:
             with suppress(Exception):
@@ -248,6 +306,9 @@ class TelethonLoginClient:
     def __init__(self, session_path: str, *, settings: Settings | None = None) -> None:
         api_id, api_hash = _api_credentials()
         self._client = TelegramClient(StringSession(), api_id, api_hash, settings=settings)
+
+    def set_quota_check(self, check) -> None:
+        self._client.quota_check = check
 
     async def connect(self) -> None:
         await self._client.connect()
@@ -357,7 +418,9 @@ class SavedSessionClient:
 class SavedSessionPool:
     """Own saved clients and their leases on the server's event loop."""
 
-    def __init__(self) -> None:
+    def __init__(self, conn=None) -> None:
+        self.conn = conn
+        self._leases: dict[Path, int] = {}
         self._clients: dict[Path, SavedSessionClient] = {}
         self._lock = asyncio.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -369,10 +432,24 @@ class SavedSessionPool:
         elif self._loop is not loop:
             raise RuntimeError("חיבור הטלגרם שייך ללולאת אירועים אחרת. יש להפעיל מחדש את השרת.")
 
+    def check_quota(self) -> None:
+        if self.conn is not None:
+            limits.require_telegram(self.conn)
+
+    def storage_only(self) -> bool:
+        try:
+            self.check_quota()
+        except limits.QuotaExceeded:
+            if not _storage_read.get():
+                raise
+            return True
+        return False
+
     async def connect(self, path: Path, settings: Settings | None) -> tuple[SavedSessionClient, float]:
         self._check_loop()
         path = path.resolve()
         async with self._lock:
+            storage_only = self.storage_only()
             saved = self._clients.get(path)
             if saved is not None:
                 try:
@@ -380,7 +457,9 @@ class SavedSessionPool:
                 except FileNotFoundError:
                     unchanged = False
                 is_connected = getattr(saved.client, "is_connected", None)
-                if unchanged and not saved.expired and (is_connected is None or is_connected()):
+                if (unchanged and not saved.expired and saved.client.storage_only == storage_only
+                        and (is_connected is None or is_connected())):
+                    self._leases[path] += 1
                     policy = getattr(saved.client, "flood_policy", None)
                     if policy is None:
                         return saved, 0.0
@@ -391,22 +470,29 @@ class SavedSessionPool:
                     saved.expired = True
                 await saved.disconnect()
                 del self._clients[path]
+                del self._leases[path]
             try:
                 saved = SavedSessionClient(str(path), settings=settings)
             except FileNotFoundError as exc:
                 raise SessionExpired() from exc
+            saved.client.quota_check = self.check_quota
+            saved.client.storage_only = storage_only
             await saved.connect()
             self._clients[path] = saved
+            self._leases[path] = 1
             return saved, 0.0
 
-    async def discard_expired(self, saved: SavedSessionClient) -> None:
+    async def release(self, saved: SavedSessionClient) -> None:
         self._check_loop()
-        if not saved.expired:
-            return
         async with self._lock:
-            if self._clients.get(saved._path) is saved:
+            path = saved._path
+            if self._clients.get(path) is not saved:
+                return
+            self._leases[path] -= 1
+            if not self._leases[path] or saved.expired:
+                del self._clients[path]
+                del self._leases[path]
                 await saved.disconnect()
-                del self._clients[saved._path]
 
     async def close(self) -> None:
         self._check_loop()
@@ -414,6 +500,7 @@ class SavedSessionPool:
             for saved in self._clients.values():
                 cleanup.push_async_callback(saved.disconnect)
             self._clients.clear()
+            self._leases.clear()
 
 
 _SERVER_FILTERS = {
@@ -460,7 +547,9 @@ class TelethonTransport:
         self._session_path = session_path
         self._settings = settings
         self._wait_at_connect = 0.0
+        self._flood_wait_total = 0.0
         self._connected = False
+        self._storage_reads = False
         self._peers: dict[int | str, Any] = {}
         self._dialog_peers: dict[int, Any] | None = None
 
@@ -486,17 +575,39 @@ class TelethonTransport:
     @property
     def flood_wait_seconds(self) -> float:
         policy = getattr(self._client, "flood_policy", None)
-        return policy.wait_seconds - self._wait_at_connect if policy is not None else 0.0
+        if self._connected and policy is not None:
+            return self._flood_wait_total + policy.wait_seconds - self._wait_at_connect
+        return self._flood_wait_total
 
     def _require_channel(self) -> int | str:
         if self._channel is None:
             raise ConfigError("this transport has no storage channel bound to it")
         return self._channel
 
+    def set_quota_check(self, check) -> None:
+        self._client.quota_check = check
+
+    def allow_storage_reads(self) -> None:
+        self._storage_reads = True
+
+    @asynccontextmanager
+    async def _storage_scope(self):
+        token = _storage_read.set(self._storage_reads)
+        try:
+            yield
+        finally:
+            _storage_read.reset(token)
+
     async def connect(self) -> None:
+        if self._session_pool is not None:
+            storage_only = self._session_pool.storage_only()
+            if self._connected and self._client.storage_only != storage_only:
+                await self.disconnect()
         if self._connected:
             return
         with operation("telegram.connect"):
+            policy = getattr(self._client, "flood_policy", None)
+            self._wait_at_connect = policy.wait_seconds if policy is not None else 0.0
             if self._session_pool is not None:
                 assert self._session_path is not None
                 self._saved_session, self._wait_at_connect = await self._session_pool.connect(
@@ -517,16 +628,18 @@ class TelethonTransport:
 
     async def disconnect(self) -> None:
         if self._connected:
+            waited = self.flood_wait_seconds
             try:
                 if self._session_pool is not None:
                     assert self._saved_session is not None
-                    await self._session_pool.discard_expired(self._saved_session)
+                    await self._session_pool.release(self._saved_session)
                 elif self._saved_session is not None:
                     await self._saved_session.disconnect()
                 else:
                     await _disconnect(self._client)
             finally:
                 self._connected = False
+                self._flood_wait_total = waited
                 self._peers.clear()
                 self._dialog_peers = None
 
@@ -537,9 +650,26 @@ class TelethonTransport:
     async def iter_dialogs(self) -> AsyncIterator:
         assert self._saved_session is not None
         async for dialog in self._saved_session.iter_dialogs():
+            if dialog.id == self._channel:
+                self._remember_storage_peer(getattr(dialog, "input_entity", None))
             yield dialog
 
+    def _storage_cache_key(self) -> str:
+        account = hashlib.sha256(self._saved_session._session_string.encode()).hexdigest()
+        return f"storage_peer:{account}:{self._channel}"
+
+    def _remember_storage_peer(self, peer) -> None:
+        conn = self._session_pool.conn if self._session_pool is not None else None
+        if conn is not None and isinstance(peer, types.InputPeerChannel):
+            store.meta_set(conn, self._storage_cache_key(), f"{peer.channel_id}:{peer.access_hash}")
+
     async def _resolve_peer(self, chat: int | str) -> Any:
+        conn = self._session_pool.conn if self._session_pool is not None else None
+        if conn is not None and chat == self._channel:
+            cached = store.meta_get(conn, self._storage_cache_key())
+            if cached is not None:
+                channel_id, access_hash = map(int, cached.split(":"))
+                return types.InputPeerChannel(channel_id, access_hash)
         if chat in self._peers:
             return self._peers[chat]
         if self._dialog_peers is not None and chat in self._dialog_peers:
@@ -550,12 +680,17 @@ class TelethonTransport:
             except ValueError:
                 if not isinstance(chat, int):
                     raise
+                if _storage_read.get() and self._session_pool is not None:
+                    # Recovery while waiting is limited to a direct lookup of this channel.
+                    self._session_pool.check_quota()
                 if self._dialog_peers is None:
                     dialogs = await self._client.get_dialogs(limit=None)
                     self._dialog_peers = {dialog.id: dialog.input_entity for dialog in dialogs}
                 if chat not in self._dialog_peers:
                     raise
                 peer = self._dialog_peers[chat]
+        if chat == self._channel:
+            self._remember_storage_peer(peer)
         self._peers[chat] = peer
         return peer
 
@@ -563,21 +698,23 @@ class TelethonTransport:
         self._channel = channel
 
     async def download_storage_media(self, message_id: int) -> bytes:
-        return await self._download_media(self._require_channel(), message_id)
+        async with self._storage_scope():
+            return await self._download_media(self._require_channel(), message_id)
 
     async def download_storage_range(self, message_id: int, offset: int, length: int) -> bytes:
         """Only bytes [offset, offset+length) of a stored chunk, fetched in aligned parts."""
-        await self.connect()
-        with operation("telegram.download_range", message_id=message_id, offset=offset, bytes=length):
-            async with self._session_guard():
-                peer = await self._resolve_peer(self._require_channel())
-                message = await self._client.get_messages(peer, ids=message_id)
-                first, last = offset // PART_SIZE, (offset + length - 1) // PART_SIZE
-                parts = [piece async for piece in self._client.iter_download(
-                    message.document, offset=first * PART_SIZE, limit=last - first + 1,
-                    request_size=PART_SIZE, file_size=message.file.size)]
-                skip = offset - first * PART_SIZE
-                return b"".join(parts)[skip: skip + length]
+        async with self._storage_scope():
+            await self.connect()
+            with operation("telegram.download_range", message_id=message_id, offset=offset, bytes=length):
+                async with self._session_guard():
+                    peer = await self._resolve_peer(self._require_channel())
+                    message = await self._client.get_messages(peer, ids=message_id)
+                    first, last = offset // PART_SIZE, (offset + length - 1) // PART_SIZE
+                    parts = [piece async for piece in self._client.iter_download(
+                        message.document, offset=first * PART_SIZE, limit=last - first + 1,
+                        request_size=PART_SIZE, file_size=message.file.size)]
+                    skip = offset - first * PART_SIZE
+                    return b"".join(parts)[skip: skip + length]
 
     async def download_media_to(self, message_id: int, path: Path) -> None:
         """Stream a source message's media straight to `path` without holding it in memory."""
@@ -588,6 +725,9 @@ class TelethonTransport:
                 peer = await self._resolve_peer(target)
                 message = await self._client.get_messages(peer, ids=message_id)
                 size = getattr(getattr(message, "file", None), "size", None)
+                check_size = limits.source_size_check.get()
+                if check_size is not None and size is not None:
+                    check_size(size)
                 strategy = choose_strategy(size, bool(getattr(message, "document", None)))
                 if strategy == "parallel":
                     await download_ranges(self._segment_fetcher(message), size, path,
@@ -614,7 +754,7 @@ class TelethonTransport:
                         channel: int | None = None) -> int:
         await self.connect()
         target = self._require_channel() if channel is None else channel
-        with operation("telegram.send_file", channel=target, filename=filename, bytes=len(data)):
+        with operation("telegram.send_file", channel=target, bytes=len(data)):
             async with self._session_guard():
                 buf = BytesIO(data)
                 buf.name = filename

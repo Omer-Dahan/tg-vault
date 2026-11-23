@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 
-from .limits import Blocked
+from .limits import Blocked, QuotaExceeded
 from .login import SessionBusy, SessionExpired
 
 DEFAULT_STORAGE_PATH = Path.home() / ".tgvault" / "dialogs.json"
@@ -172,7 +172,7 @@ class DialogsCache:
             await self.refresh()
         except SessionBusy as exc:
             logger.warning("%s", exc)
-        except (SessionExpired, Blocked, TimeoutError):
+        except (SessionExpired, Blocked, QuotaExceeded, TimeoutError):
             pass
 
     async def _periodic(self) -> None:
@@ -193,7 +193,7 @@ class DialogsCache:
             if report_expired:
                 raise
             logger.warning("%s", exc)
-        except (SessionExpired, Blocked, TimeoutError):
+        except (SessionExpired, Blocked, QuotaExceeded, TimeoutError):
             if report_expired:
                 raise
 
@@ -207,7 +207,7 @@ class DialogsCache:
             with self._lock:
                 self._dialogs = dialogs
             self._save_snapshot(dialogs)
-        except (SessionBusy, SessionExpired, Blocked, TimeoutError):
+        except (SessionBusy, SessionExpired, Blocked, QuotaExceeded, TimeoutError):
             raise
         except Exception:  # noqa: BLE001 - keep serving the last good snapshot
             pass

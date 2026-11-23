@@ -182,7 +182,7 @@ async def test_telethon_transport_traces_each_call(caplog):
     with pytest.raises(TimeoutError):
         await telethon_io.TelethonTransport(FakeClient(fail=True), channel=1).send_file(b"x", "b.bin", "")
     assert "telegram.connect ok" in caplog.text
-    assert "telegram.send_file ok" in caplog.text and "filename=a.bin" in caplog.text
+    assert "telegram.send_file ok" in caplog.text and "a.bin" not in caplog.text
     assert "telegram.send_file failed" in caplog.text and "TimeoutError" in caplog.text
 
 

@@ -3,19 +3,25 @@ catalog.py - list the archived media and serve cached thumbnails.
 
 The listing reads only the `files` index, so it never touches Telegram. A
 thumbnail is the small preview Telegram already keeps on the *source* message;
-it is fetched once through the transport, written to the cache directory and
-served from disk afterwards. The original media is never downloaded here.
+it is fetched through the transport, encrypted in the cache directory and
+decrypted in memory when served. The original media is never downloaded here.
 """
 from __future__ import annotations
 
+import hmac
+import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 NO_THUMBNAIL_SUFFIX = ".none"
+ENCRYPTED_THUMBNAIL_SUFFIX = ".enc"
+_NONCE_SIZE = 12
 _FILE_ID = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 
@@ -78,14 +84,19 @@ def thumbnail_path(cache_dir: Path, file_id: str) -> Path:
 
 
 async def get_thumbnail(conn: sqlite3.Connection, transport_factory, cache_dir: Path,
-                        file_id: str) -> bytes | None:
-    """Cached thumbnail bytes, fetched from the source message on first use.
-
-    Returns None when the file is unknown or its source message has no preview.
-    """
-    path = thumbnail_path(cache_dir, file_id)
+                        file_id: str, master_key: bytes | None) -> bytes | None:
+    """Read a cached thumbnail or fetch and encrypt it with the unlocked vault key."""
+    legacy = thumbnail_path(cache_dir, file_id)
+    if legacy.is_file():
+        return legacy.read_bytes()
+    if master_key is None:
+        return None
+    cipher = AESGCM(hmac.digest(master_key, b"tgvault.thumbnail.v1", "sha256"))
+    aad = file_id.encode("ascii")
+    path = legacy.with_suffix(ENCRYPTED_THUMBNAIL_SUFFIX)
     if path.is_file():
-        return path.read_bytes()
+        sealed = path.read_bytes()
+        return cipher.decrypt(sealed[:_NONCE_SIZE], sealed[_NONCE_SIZE:], aad)
     if (cache_dir / f"{file_id}{NO_THUMBNAIL_SUFFIX}").exists():
         return None
     row = conn.execute(
@@ -105,6 +116,7 @@ async def get_thumbnail(conn: sqlite3.Connection, transport_factory, cache_dir: 
         (cache_dir / f"{file_id}{NO_THUMBNAIL_SUFFIX}").touch()
         return None
     tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(data)
+    nonce = os.urandom(_NONCE_SIZE)
+    tmp.write_bytes(nonce + cipher.encrypt(nonce, data, aad))
     tmp.replace(path)
     return data

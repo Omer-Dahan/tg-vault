@@ -350,10 +350,10 @@ async def test_quota_waits_for_midnight_without_downloading_again(conn, client_f
     transport = CountingTransport([
         FakeMessage(1, data=first_file),
         FakeMessage(2, data=first_file),
-        FakeMessage(3, data=b"pending source bytes"),
+        FakeMessage(3, data=b"pending source bytes" + os.urandom(size)),
     ])
     limits.Settings(
-        messages_per_day=2, window_enabled=False, delay_min_s=0, delay_max_s=0,
+        messages_per_day=3, window_enabled=False, delay_min_s=0, delay_max_s=0,
     ).save(conn)
     clock = ArchiveClock(datetime(2026, 1, 5, 23, 59))
     app = make_app(conn, approve=True, transport=transport, wall_clock=clock)
@@ -367,7 +367,7 @@ async def test_quota_waits_for_midnight_without_downloading_again(conn, client_f
         assert transport.downloads == [1, 2, 3]
         assert [tuple(row) for row in conn.execute(
             "SELECT day, messages FROM usage_daily ORDER BY day"
-        )] == [("2026-01-05", 2), ("2026-01-06", 1)]
+        )] == [("2026-01-05", 2), ("2026-01-06", 2)]
         assert conn.execute("SELECT COUNT(*) FROM waiting_download_chunks").fetchone()[0] == 0
 
     async with app.router.lifespan_context(app), client_factory(app) as client:
@@ -375,7 +375,7 @@ async def test_quota_waits_for_midnight_without_downloading_again(conn, client_f
         await asyncio.wait_for(clock.waiting.wait(), 3)
         job = await current_job(client)
         assert job["status"] == "waiting" and job["error"] is None
-        assert "נותרו 0 הודעות" in job["wait_reason"]
+        assert "נותרו 1 הודעות" in job["wait_reason"]
         assert datetime.fromisoformat(job["resume_at"]) == datetime(2026, 1, 6).astimezone()
         assert transport.downloads == [1, 2, 3]
         usage = await client.get("/api/usage", headers=auth_headers())
