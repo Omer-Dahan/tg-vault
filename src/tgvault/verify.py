@@ -49,6 +49,9 @@ async def verify_stored_file(conn: sqlite3.Connection, transport: Any, master_ke
         except (SessionBusy, SessionExpired, limits_mod.Blocked, limits_mod.QuotaExceeded, TimeoutError):
             raise
         except Exception as exc:
+            from .archive import is_transient  # late: archive imports this module
+            if is_transient(exc) or isinstance(exc, ConnectionError):
+                raise  # a dropped connection is retried by the reconnect policy, not a bad file
             raise FileVerifyError(row["name"], exc) from exc
         hasher.update(plaintext)
         verified_bytes += len(plaintext)

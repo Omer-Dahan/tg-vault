@@ -74,6 +74,7 @@ _NETWORK_ERRNOS = frozenset({
     errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EHOSTDOWN,
     errno.ETIMEDOUT, errno.ENETRESET, errno.ECONNABORTED, errno.EPIPE,
 })
+_FATAL_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EACCES, errno.EPERM, errno.EROFS})
 # Telethon transport faults that a fresh connection cures (matched by name so the
 # archive engine does not import Telethon).
 _TELETHON_TRANSIENT = frozenset({
@@ -82,14 +83,30 @@ _TELETHON_TRANSIENT = frozenset({
 })
 
 
+def quota_cause(exc: BaseException | None) -> limits_mod.QuotaExceeded | None:
+    """The `QuotaExceeded` behind `exc`, however Telethon wrapped or re-raised it."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, limits_mod.QuotaExceeded):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
 def is_transient(exc: BaseException) -> bool:
     """True for a transport failure a new connection and a retry can cure.
 
     A disconnect, a reset, a timeout, an unreachable network or a short read.
-    A real block, a flood wait, the quota, a full disk or any logic error is not.
+    A real block, a flood wait (including a transport-level 429), the quota, a full
+    disk, an expired session, a missing peer or any logic error is not.
     """
-    if isinstance(exc.__cause__, limits_mod.QuotaExceeded):
+    if quota_cause(exc) is not None:
         return False  # the quota guard cuts the socket with a ConnectionError
+    if getattr(exc, "code", None) == 429:
+        return False  # Telegram's "too many requests" belongs to the flood policy
+    if isinstance(exc, OSError) and exc.errno in _FATAL_ERRNOS:
+        return False
     if isinstance(exc, (ConnectionError, TimeoutError, EOFError, socket.gaierror)):
         return True  # EOFError covers asyncio.IncompleteReadError
     if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
@@ -105,6 +122,7 @@ class Reconnect:
     Delays run base, base*factor, ... up to `cap` seconds and restart from `base`
     after every step that succeeds. There is no attempt limit: a dropped
     connection never ends a run, only a real block or the owner's stop does.
+    A spent daily quota is never retried: it is raised as `QuotaExceeded` first.
     """
     base: float = 2.0
     factor: float = 2.0
@@ -112,9 +130,13 @@ class Reconnect:
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
     on_retry: Callable[[BaseException, int, float], None] | None = None
     on_recovered: Callable[[], None] | None = None
+    quota_check: Callable[[], None] | None = None
 
     def delay(self, failures: int) -> float:
-        return min(self.cap, self.base * self.factor ** (failures - 1))
+        try:
+            return min(self.cap, self.base * self.factor ** (failures - 1))
+        except OverflowError:
+            return self.cap
 
     async def call(self, transport, operation: Callable[[], Awaitable[Any]]) -> Any:
         failures = 0
@@ -122,8 +144,13 @@ class Reconnect:
             try:
                 result = await operation()
             except Exception as exc:  # noqa: BLE001 - only transport faults are retried
+                quota = quota_cause(exc)
+                if quota is not None:
+                    raise quota from exc
                 if not is_transient(exc):
                     raise
+                if self.quota_check is not None:
+                    self.quota_check()  # raises QuotaExceeded: wait for the reset, no backoff
                 failures += 1
                 delay = self.delay(failures)
                 oplog.ops_logger.warning(

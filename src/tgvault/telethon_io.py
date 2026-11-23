@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from telethon import TelegramClient as BaseTelegramClient, functions, types, utils
+from telethon.errors import InvalidBufferError
 from telethon.errors import (
     AuthKeyDuplicatedError, AuthKeyInvalidError, AuthKeyUnregisteredError,
     FloodError, MultiError, PeerFloodError, SessionExpiredError, SessionRevokedError,
@@ -45,6 +46,7 @@ _storage_read = ContextVar("storage_read", default=False)
 
 
 _FLOOD_ERRORS = (FloodError, PeerFloodError)
+TRANSPORT_FLOOD_SECONDS = 30  # a transport-level 429 carries no wait time
 RPC_TIMEOUT_SECONDS = 15
 CONNECT_TIMEOUT_SECONDS = 25
 SLOW_CONNECT_SECONDS = 5
@@ -177,6 +179,10 @@ class TelegramClient(BaseTelegramClient):
                 if seconds is not None:
                     raise limits.FloodWait(seconds) from exc
                 raise Blocked("טלגרם הגבילה את הפעילות וסירבה לבקשה. יש לבדוק את מצב החשבון.") from exc
+            except InvalidBufferError as exc:
+                if getattr(exc, "code", None) != 429:
+                    raise
+                raise limits.FloodWait(TRANSPORT_FLOOD_SECONDS) from exc
             except MultiError as exc:
                 # Some requests in a batch may already have succeeded.
                 if any(isinstance(error, _FLOOD_ERRORS) for error in exc.exceptions):

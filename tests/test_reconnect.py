@@ -212,3 +212,132 @@ async def test_a_real_failure_still_ends_the_job_as_an_error(conn):
     job = manager.snapshot()["job"]
     assert job["status"] == "error" and "not a transport problem" in job["error"]
     assert scalar(conn, "SELECT COUNT(*) FROM job_ranges WHERE status = 'claimed'") == 0
+
+
+# --- classification: what is retried, what is not -------------------------------------
+
+from tgvault import archive, login  # noqa: E402
+from tgvault.archive import Reconnect, is_transient  # noqa: E402
+
+
+def test_a_429_is_a_flood_never_a_connection_drop():
+    from telethon.errors import InvalidBufferError
+    exc = InvalidBufferError((-429).to_bytes(4, "little", signed=True))
+    assert getattr(exc, "code", None) == 429
+    assert not is_transient(exc)
+    other = InvalidBufferError((-404).to_bytes(4, "little", signed=True))
+    assert is_transient(other)
+
+
+@pytest.mark.asyncio
+async def test_a_429_reaches_the_flood_policy_not_the_backoff():
+    from telethon.errors import InvalidBufferError
+    from tgvault import telethon_io
+    tg = telethon_io.TelegramClient.__new__(telethon_io.TelegramClient)
+    calls = []
+
+    class Policy:
+        async def call(self, op):
+            calls.append(1)
+            try:
+                return await op()
+            except limits.FloodWait as exc:
+                return exc
+
+    tg.flood_policy = Policy()
+
+    async def op():
+        raise InvalidBufferError((-429).to_bytes(4, "little", signed=True))
+
+    result = await tg._with_flood_policy(op)
+    assert isinstance(result, limits.FloodWait) and calls == [1]
+
+
+def test_the_delay_is_capped_instead_of_overflowing():
+    policy = Reconnect()
+    assert policy.delay(1025) == 300.0
+    assert policy.delay(10**6) == 300.0
+    assert policy.delay(1) == 2.0
+
+
+@pytest.mark.parametrize("exc", [
+    login.SessionExpired(), ValueError("no such peer"), PermissionError(13, "denied"),
+    OSError(28, "No space left on device"),
+])
+def test_fatal_errors_are_not_transient(exc):
+    assert not is_transient(exc)
+
+
+def test_transport_faults_are_transient():
+    for exc in (ConnectionError(DROP), TimeoutError(), EOFError(), OSError(101, "unreachable")):
+        assert is_transient(exc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [
+    login.SessionExpired(), ValueError("no such peer"), OSError(28, "No space left on device"),
+])
+async def test_fatal_errors_end_the_job_as_an_error(conn, exc):
+    transport = FlakyTransport(documents())
+
+    async def broken(message_id, path):
+        raise exc
+
+    transport.download_media_to = broken
+    manager = await run_to_the_end(conn, transport)
+    job = manager.snapshot()["job"]
+    assert transport.download_attempts == []
+    assert job["status"] in ("error", "session_expired")
+    if not isinstance(exc, login.SessionExpired):
+        assert job["status"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["cause", "plain"])
+async def test_a_quota_cut_at_the_socket_ends_in_waiting_with_a_reset_time(conn, how):
+    transport = FlakyTransport(documents())
+    quota = limits.QuotaExceeded("quota spent", day=__import__("datetime").date.today())
+
+    async def cut(message_id, path):
+        # the guard spends the quota, then the socket is cut
+        conn.execute("INSERT OR IGNORE INTO quota_wait VALUES (?, ?)",
+                     (quota.day.isoformat(), "quota spent"))
+        conn.commit()
+        if how == "cause":
+            raise ConnectionError("quota") from quota
+        raise ConnectionError(DROP)
+
+    transport.download_media_to = cut
+    manager = JobManager(conn, transport_factory=lambda chat=None: transport, master_key=MASTER_KEY)
+    manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=4)
+    for _ in range(300):
+        await asyncio.sleep(0.01)
+        job = manager.snapshot()["job"]
+        if job["status"] == "waiting" and job.get("resume_at"):
+            break
+    job = manager.snapshot()["job"]
+    assert job["status"] == "waiting" and job["resume_at"]
+    assert "החיבור לטלגרם נותק" not in (job.get("wait_reason") or "")
+    assert transport.disconnects <= 1  # no reconnect storm
+    await manager.stop() if asyncio.iscoroutinefunction(manager.stop) else manager.stop()
+    with __import__("contextlib").suppress(Exception):
+        await asyncio.wait_for(manager._task, DEADLINE)
+
+
+@pytest.mark.asyncio
+async def test_a_drop_inside_the_verification_is_retried_and_the_run_continues(conn):
+    transport = FlakyTransport(documents())
+    real = transport.download_storage_media
+    state = {"dropped": False}
+
+    async def flaky(message_id):
+        if not state["dropped"]:
+            state["dropped"] = True
+            transport.broken = True
+            raise ConnectionError(DROP)
+        return await real(message_id)
+
+    transport.download_storage_media = flaky
+    manager = await run_to_the_end(conn, transport)
+    assert state["dropped"]
+    assert_archived_once(conn, transport, manager)

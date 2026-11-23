@@ -436,7 +436,8 @@ class JobManager:
                 self._beat()
 
         return archive_mod.Reconnect(base=RECONNECT_BASE_SECONDS, sleep=backoff,
-                                     on_retry=retrying, on_recovered=recovered)
+                                     on_retry=retrying, on_recovered=recovered,
+                                     quota_check=lambda: limits_mod.require_telegram(self._conn))
 
     def _sync_counters(self, job: JobRecord) -> None:
         """Make the screen's range counters the index's, not a running tally."""
