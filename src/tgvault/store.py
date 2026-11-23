@@ -432,7 +432,7 @@ async def store_file(conn: sqlite3.Connection, transport: Transport, path: str |
                     "VALUES (?, ?, ?, ?, 0, ?)",
                     (chunk_hash, channel_id, message_id, len(plain_chunk), opaque),
                 )
-                if settings is not None and recovered is None:
+                if settings is not None:
                     limits.charge(conn, nbytes=len(payload))
         resolved.append((chunk_hash, message_id, len(plain_chunk)))
         bytes_done += len(plain_chunk)

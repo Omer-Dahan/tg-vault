@@ -27,6 +27,16 @@ telegram_progress: ContextVar[Callable[[float], None] | None] = ContextVar(
 )
 
 
+# Bytes a parallel download really wrote; a sparse scratch file reports a larger st_size.
+source_written: ContextVar[list[int] | None] = ContextVar("source_written", default=None)
+
+
+def note_written(nbytes: int) -> None:
+    counter = source_written.get()
+    if counter is not None:
+        counter[0] += nbytes
+
+
 source_size_check: ContextVar[Callable[[int], None] | None] = ContextVar(
     "source_size_check", default=None,
 )
@@ -307,12 +317,15 @@ async def source_download(conn: sqlite3.Connection, settings: Settings, size: in
 
         check_size(size)
         token = source_size_check.set(check_size)
+        written: list[int] = [0]
+        written_token = source_written.set(written)
         try:
             yield
         finally:
             source_size_check.reset(token)
-            # A partially completed parallel download may have preallocated its full size.
-            received = scratch.stat().st_size
+            source_written.reset(written_token)
+            # A parallel download writes at offsets, so st_size of a cut one overstates it.
+            received = written[0] or scratch.stat().st_size
             if received:
                 with conn:
                     conn.execute(

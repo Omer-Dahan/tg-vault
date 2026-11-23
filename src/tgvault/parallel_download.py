@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable
 
+from . import limits
+
 PART_SIZE = 512 * 1024
 PARTS_PER_SEGMENT = 8
 WORKERS = 4
@@ -66,6 +68,7 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
                 os.pwrite(fd, chunk, position)
                 position += len(chunk)
                 received += len(chunk)
+                limits.note_written(len(chunk))
             if position != end:
                 raise RuntimeError(f"short download: segment at {offset} ended at {position}, expected {end}")
 
