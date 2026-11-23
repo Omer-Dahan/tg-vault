@@ -413,6 +413,24 @@ def announced_size(message: Any) -> int:
     return size if isinstance(size, int) else 0
 
 
+def source_identity(message: Any) -> str | None:
+    """Telegram's id for the message's file (photo or document), or None when unknown."""
+    for kind in ("photo", "document"):
+        media_id = getattr(getattr(message, kind, None), "id", None)
+        if isinstance(media_id, int) and not isinstance(media_id, bool):
+            return f"{kind}:{media_id}"
+    return None
+
+
+def _known_identity(conn: sqlite3.Connection, message: Any) -> bool:
+    identity, size = source_identity(message), announced_size(message)
+    if identity is None or size <= 0:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM source_identities s JOIN files f ON f.id = s.file_id "
+        "WHERE s.identity = ? AND s.size = ?", (identity, size)).fetchone() is not None
+
+
 async def download_source(transport, message_id: int, path: Path) -> int:
     """Fetch a source message's media into `path` (streamed when the transport can)
     and return its size in bytes."""
@@ -550,7 +568,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                     "SELECT 1 FROM processed_messages p JOIN jobs j ON j.id = p.job_id "
                     "JOIN files f ON f.id = p.file_id "
                     "WHERE j.source_chat = ? AND p.message_id = ?",
-                    (source_chat, message.id)).fetchone() is not None:
+                    (source_chat, message.id)).fetchone() is not None or _known_identity(conn, message):
                 skipped += 1
                 if progress is not None:
                     progress.file_skipped()
@@ -583,6 +601,10 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                         "VALUES (?, ?, ?, ?)",
                         (job_id, message.id, file_id, int(time.time())),
                     )
+                    identity, announced = source_identity(message), announced_size(message)
+                    if identity is not None and announced > 0:
+                        conn.execute("INSERT OR IGNORE INTO source_identities (identity, size, file_id) "
+                                     "VALUES (?, ?, ?)", (identity, announced, file_id))
                     if staged:
                         discard_waiting_download(conn, job_id)
 

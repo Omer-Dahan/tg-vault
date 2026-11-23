@@ -98,6 +98,15 @@ CREATE TABLE IF NOT EXISTS job_ranges (
     PRIMARY KEY (job_id, start_id)
 );
 
+-- Telegram's own identity of a source file (document or photo id) with its
+-- announced size, so a re-sent copy is recognised before any byte is fetched.
+CREATE TABLE IF NOT EXISTS source_identities (
+    identity    TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    file_id     TEXT NOT NULL,
+    PRIMARY KEY (identity, size)
+);
+
 CREATE TABLE IF NOT EXISTS archive_ops (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     kind        TEXT NOT NULL,

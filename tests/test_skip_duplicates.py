@@ -38,3 +38,49 @@ async def test_message_archived_under_another_id_is_not_downloaded(conn):
     result = await run(conn, mixed, 3)
     assert mixed.downloaded_ids == [3]                         # (d)
     assert result["skipped_archived"] == 2
+
+
+class Media:
+    def __init__(self, id):
+        self.id = id
+
+
+class Sized:
+    def __init__(self, size):
+        self.size = size
+
+
+def identified(msg_id, data, *, kind, media_id, announced=None):
+    message = FakeMessage(msg_id, out=True, data=data, document=False)
+    message.video = False
+    setattr(message, kind, Media(media_id))
+    if kind == "document":
+        message.video = message.document  # archived as video, identified by document id
+    message.file = Sized(len(data) if announced is None else announced)
+    return message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["document", "photo"])
+async def test_unseen_message_with_known_file_identity_is_not_downloaded(conn, kind):
+    size = store.pinned_chunk_size(conn)
+    data = os.urandom(size)
+    original = identified(1, data, kind=kind, media_id=777)
+    await run(conn, FakeSourceTransport([original]), 1)
+    assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+
+    # Re-sent copy: new message id, same identity and size, never processed.
+    copy = identified(5, os.urandom(size), kind=kind, media_id=777)
+    wrong_size = identified(6, os.urandom(size + 1), kind=kind, media_id=777)
+    new = identified(7, os.urandom(size), kind=kind, media_id=888)
+    transport = FakeSourceTransport([copy, wrong_size, new])
+    result = await run(conn, transport, 7)
+
+    assert 5 not in transport.downloaded_ids                       # (a)
+    assert 6 in transport.downloaded_ids                           # (b)
+    assert result["skipped_archived"] == 1                         # (c)
+    assert 7 in transport.downloaded_ids                           # (d)
+    assert transport.downloaded_ids == [6, 7]
+    stored = conn.execute("SELECT source_msg_id FROM files ORDER BY source_msg_id").fetchall()
+    assert [r[0] for r in stored] == [1, 6, 7]
+    print("download calls:", len(transport.downloaded_ids))
