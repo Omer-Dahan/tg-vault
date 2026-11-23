@@ -431,6 +431,57 @@ def _known_identity(conn: sqlite3.Connection, message: Any) -> bool:
         "WHERE s.identity = ? AND s.size = ?", (identity, size)).fetchone() is not None
 
 
+async def backfill_identities(conn: sqlite3.Connection, transport, *, limit: int = 500,
+                              settings: limits_mod.Settings | None = None,
+                              wait: LimitWait | None = None) -> dict[str, int | bool]:
+    """Record the source identity of already-indexed files that lack one.
+
+    Reads message metadata only (never media, never charged to a quota). While
+    the daily quota is spent no call is made: `wait` is awaited until the reset,
+    or, without `wait`, the pass stops and reports `quota`. A message that cannot
+    be read leaves its row untouched. Idempotent, and bounded by `limit` rows.
+    """
+    settings = settings if settings is not None else limits_mod.Settings.load(conn)
+    rows = conn.execute(
+        "SELECT f.id, f.source_chat, f.source_msg_id FROM files f "
+        "WHERE f.source_chat IS NOT NULL AND f.source_msg_id IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM source_identities s WHERE s.file_id = f.id) "
+        "ORDER BY f.created_at, f.id LIMIT ?", (limit,)).fetchall()
+    filled = unreadable = 0
+    for row in rows:
+        while True:
+            try:
+                limits_mod.require_telegram(conn, settings)
+                break
+            except limits_mod.QuotaExceeded as exc:
+                if wait is None:
+                    return {"filled": filled, "unreadable": unreadable, "quota": True}
+                await wait(exc)
+        msg_id = row["source_msg_id"]
+        try:
+            found = None
+            # Telegram's min_id/max_id bounds are exclusive: this yields msg_id only.
+            async for message in transport.iter_messages(row["source_chat"], min_id=msg_id - 1,
+                                                         max_id=msg_id + 1):
+                if message.id == msg_id:
+                    found = message
+                    break
+        except limits_mod.QuotaExceeded:
+            raise
+        except Exception:
+            found = None
+        identity = source_identity(found) if found is not None else None
+        announced = announced_size(found) if found is not None else 0
+        if identity is None or announced <= 0:
+            unreadable += 1
+            continue
+        conn.execute("INSERT OR IGNORE INTO source_identities (identity, size, file_id) "
+                     "VALUES (?, ?, ?)", (identity, announced, row["id"]))
+        conn.commit()
+        filled += 1
+    return {"filled": filled, "unreadable": unreadable, "quota": False}
+
+
 async def download_source(transport, message_id: int, path: Path) -> int:
     """Fetch a source message's media into `path` (streamed when the transport can)
     and return its size in bytes."""

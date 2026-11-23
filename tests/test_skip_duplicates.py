@@ -84,3 +84,69 @@ async def test_unseen_message_with_known_file_identity_is_not_downloaded(conn, k
     stored = conn.execute("SELECT source_msg_id FROM files ORDER BY source_msg_id").fetchall()
     assert [r[0] for r in stored] == [1, 6, 7]
     print("download calls:", len(transport.downloaded_ids))
+
+
+class MetaTransport(FakeSourceTransport):
+    """Source transport that serves metadata and counts every call kind."""
+
+    def __init__(self, messages, unreadable=()):
+        super().__init__(messages)
+        self.unreadable = set(unreadable)
+
+    async def iter_messages(self, chat, min_id=None, max_id=None, **kwargs):
+        if self.unreadable & set(range((min_id or 0) + 1, (max_id or 0))):
+            raise ConnectionError("cannot read")
+        async for m in super().iter_messages(chat, min_id=min_id, max_id=max_id, **kwargs):
+            yield m
+
+
+@pytest.mark.asyncio
+async def test_backfill_gives_old_index_identities(conn):
+    from tgvault import limits
+    size = store.pinned_chunk_size(conn)
+    msgs = [identified(i, os.urandom(size), kind="document", media_id=100 + i) for i in range(1, 6)]
+    await run(conn, FakeSourceTransport(msgs), 5)
+    # Simulate an index created before identities existed; one row keeps its identity.
+    keep = conn.execute("SELECT file_id FROM source_identities WHERE identity = 'document:101'"
+                        ).fetchone()[0]
+    conn.execute("DELETE FROM source_identities WHERE file_id != ?", (keep,))
+    conn.commit()
+    before = conn.execute("SELECT * FROM source_identities").fetchall()
+    unreadable_id = conn.execute("SELECT source_msg_id FROM files WHERE id NOT IN "
+                                 "(SELECT file_id FROM source_identities) ORDER BY 1").fetchone()[0]
+    usage = limits.usage_today(conn)
+
+    meta = MetaTransport(msgs, unreadable=[unreadable_id])
+    result = await archive.backfill_identities(conn, meta)
+    print("rows filled:", result["filled"])
+    assert result["filled"] == 3 and result["unreadable"] == 1          # (d)
+    assert meta.downloaded_ids == [] and meta.send_count == 0           # (b)
+    assert limits.usage_today(conn) == usage                            # (b)
+    assert conn.execute("SELECT COUNT(*) FROM files f WHERE NOT EXISTS (SELECT 1 FROM "
+                        "source_identities s WHERE s.file_id = f.id)").fetchone()[0] == 1  # (d)
+    assert all(tuple(r) in [tuple(x) for x in conn.execute("SELECT * FROM source_identities")]
+               for r in before)                                         # (c)
+    again = await archive.backfill_identities(conn, MetaTransport(msgs))
+    assert again["filled"] == 1                                         # repeatable
+
+    # A re-sent copy of every archived file, under unseen message ids, is skipped.
+    copies = [identified(50 + i, os.urandom(size), kind="document", media_id=100 + i)
+              for i in range(1, 6)]
+    transport = FakeSourceTransport(copies)
+    result = await run(conn, transport, 60)
+    assert transport.downloaded_ids == []                               # (a)
+    assert result["skipped_archived"] == 5
+
+
+@pytest.mark.asyncio
+async def test_backfill_makes_no_call_while_quota_is_spent(conn):
+    from tgvault import limits
+    size = store.pinned_chunk_size(conn)
+    msgs = [identified(1, os.urandom(size), kind="document", media_id=101)]
+    await run(conn, FakeSourceTransport(msgs), 1)
+    conn.execute("DELETE FROM source_identities")
+    conn.commit()
+    limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0, messages_per_day=1).save(conn)
+    meta = MetaTransport(msgs)
+    result = await archive.backfill_identities(conn, meta)
+    assert result["quota"] is True and result["filled"] == 0
