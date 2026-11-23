@@ -25,7 +25,7 @@ import sqlite3
 import time
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
 
 from pathlib import Path
@@ -57,6 +57,8 @@ from .runs import SourceBusy, SourceRuns
 
 logger = logging.getLogger(__name__)
 JOB_IDLE_TIMEOUT_SECONDS = 60
+# First pause after a dropped Telegram connection; it doubles up to five minutes.
+RECONNECT_BASE_SECONDS = 2.0
 JOB_CLEANUP_TIMEOUT_SECONDS = 5
 JOB_KIND = "גיבוי"
 TRIAL_KIND = "ריצת ניסיון"
@@ -407,6 +409,40 @@ class JobManager:
             if not self._stop_requested and job.status == "running":
                 self._publish()
 
+    def _reconnect_policy(self, job: JobRecord) -> archive_mod.Reconnect:
+        """Retry transport failures in place; the run shows `waiting` while it backs off."""
+        def retrying(exc: BaseException, failures: int, delay: float) -> None:
+            if self._stop_requested:
+                return
+            archive_mod._set_job_status(self._conn, job.id, "waiting")
+            job.status = "waiting"
+            job.resume_at = (datetime.now().astimezone() + timedelta(seconds=delay)).isoformat(timespec="seconds")
+            job.wait_reason = (f"החיבור לטלגרם נותק ({type(exc).__name__}). "
+                               f"מתחבר מחדש, ניסיון {failures}.")
+            self._publish()
+
+        def recovered() -> None:
+            job.resume_at = job.wait_reason = None
+            if not self._stop_requested and job.status == "waiting":
+                archive_mod._set_job_status(self._conn, job.id, "running")
+                job.status = "running"
+            self._publish()
+
+        async def backoff(seconds: float) -> None:
+            if self._beat is not None:
+                self._beat(None)  # the stall watchdog must not count a planned pause
+            await asyncio.sleep(seconds)
+            if self._beat is not None:
+                self._beat()
+
+        return archive_mod.Reconnect(base=RECONNECT_BASE_SECONDS, sleep=backoff,
+                                     on_retry=retrying, on_recovered=recovered)
+
+    def _sync_counters(self, job: JobRecord) -> None:
+        """Make the screen's range counters the index's, not a running tally."""
+        archive_mod.reconcile_ranges(self._conn, job.id)
+        job.done_ranges, job.total_ranges = archive_mod.range_counts(self._conn, job.id)
+
     async def _run(self, transport: Any) -> None:
         job = self._job
         assert job is not None
@@ -423,10 +459,12 @@ class JobManager:
         clock_token = limits_mod.archive_clock.set(self._wall_clock)
         try:
             archive_mod._requeue_stale_claims(self._conn, job.id)
+            self._sync_counters(job)
             last_done = archive_mod.last_completed_id(self._conn, job.id)
             if last_done is not None:
                 self.progress.resumed(last_done + 1)
             settings = limits_mod.Settings.load(self._conn)
+            reconnect = self._reconnect_policy(job)
 
             async def wait_for_limit(exc):
                 if isinstance(exc, limits_mod.QuotaExceeded) and transport is not None:
@@ -488,13 +526,15 @@ class JobManager:
                 async def process_range():
                     while True:
                         try:
-                            await archive_mod._process_range(
+                            # A dropped connection resumes the range from the last archived id.
+                            await reconnect.call(transport, lambda: archive_mod._process_range(
                                 self._conn, transport, job.id, range_row,
                                 source_chat=job.source_chat, target_channel=job.target_channel,
                                 master_key=self._master_key, sender_id=job.sender_id,
                                 settings=settings, publisher=publisher,
                                 progress=self.progress, plan=plan, wait=wait_for_limit,
-                            )
+                                reconnect=reconnect,
+                            ))
                             return
                         except limits_mod.QuotaExceeded as exc:
                             await wait_for_limit(exc)
@@ -508,10 +548,10 @@ class JobManager:
                 if not finished:
                     break  # stopped mid-range: the range is requeued below, nothing is counted
                 archive_mod.complete_range(self._conn, job.id, range_row["start_id"])
-                job.done_ranges += 1
+                self._sync_counters(job)
                 self.progress.range_done()
             if not self._stop_requested:
-                await self._run_range(publish_final)
+                await self._run_range(lambda: reconnect.call(transport, publish_final))
         except verify_mod.FileVerifyError as exc:
             logger.error("Job %s: %s", job.id, exc)
             status, reason = "error", f'אימות הקובץ "{exc.filename}" מערוץ האחסון נכשל. הגיבוי נעצר.'
@@ -525,8 +565,11 @@ class JobManager:
             status, reason = "error", self._stall_message()
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             logger.exception("Job %s failed", job.id)
+            archive_mod._requeue_stale_claims(self._conn, job.id)
             status, reason = "error", str(exc)
         finally:
+            with suppress(Exception):
+                self._sync_counters(job)
             try:
                 async with asyncio.timeout(JOB_CLEANUP_TIMEOUT_SECONDS):
                     if transport is not None:

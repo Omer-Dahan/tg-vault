@@ -18,8 +18,11 @@ downloaded, not just skipped after download.
 """
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import os
+import socket
 import sqlite3
 import time
 import uuid
@@ -28,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator
 
-from . import chunker, crypto
+from . import chunker, crypto, oplog
 from . import limits as limits_mod
 from . import store as store_mod
 from .manifest import ManifestPublisher
@@ -65,6 +68,80 @@ LimitWait = Callable[[limits_mod.OutsideWindow | limits_mod.QuotaExceeded], Awai
 
 class TrialLimitReached(Exception):
     """A trial run archived its allowed number of files and stops on purpose."""
+
+
+_NETWORK_ERRNOS = frozenset({
+    errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EHOSTDOWN,
+    errno.ETIMEDOUT, errno.ENETRESET, errno.ECONNABORTED, errno.EPIPE,
+})
+# Telethon transport faults that a fresh connection cures (matched by name so the
+# archive engine does not import Telethon).
+_TELETHON_TRANSIENT = frozenset({
+    "ServerError", "TimedOutError", "InvalidBufferError", "ReadCancelledError",
+    "InvalidChecksumError", "SecurityError", "RpcCallFailError", "RpcMcgetFailError",
+})
+
+
+def is_transient(exc: BaseException) -> bool:
+    """True for a transport failure a new connection and a retry can cure.
+
+    A disconnect, a reset, a timeout, an unreachable network or a short read.
+    A real block, a flood wait, the quota, a full disk or any logic error is not.
+    """
+    if isinstance(exc.__cause__, limits_mod.QuotaExceeded):
+        return False  # the quota guard cuts the socket with a ConnectionError
+    if isinstance(exc, (ConnectionError, TimeoutError, EOFError, socket.gaierror)):
+        return True  # EOFError covers asyncio.IncompleteReadError
+    if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
+        return True
+    return any(cls.__name__ in _TELETHON_TRANSIENT and cls.__module__.startswith("telethon")
+               for cls in type(exc).__mro__)
+
+
+@dataclass
+class Reconnect:
+    """Retry policy for transport failures: reconnect, back off, try the same step again.
+
+    Delays run base, base*factor, ... up to `cap` seconds and restart from `base`
+    after every step that succeeds. There is no attempt limit: a dropped
+    connection never ends a run, only a real block or the owner's stop does.
+    """
+    base: float = 2.0
+    factor: float = 2.0
+    cap: float = 300.0
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
+    on_retry: Callable[[BaseException, int, float], None] | None = None
+    on_recovered: Callable[[], None] | None = None
+
+    def delay(self, failures: int) -> float:
+        return min(self.cap, self.base * self.factor ** (failures - 1))
+
+    async def call(self, transport, operation: Callable[[], Awaitable[Any]]) -> Any:
+        failures = 0
+        while True:
+            try:
+                result = await operation()
+            except Exception as exc:  # noqa: BLE001 - only transport faults are retried
+                if not is_transient(exc):
+                    raise
+                failures += 1
+                delay = self.delay(failures)
+                oplog.ops_logger.warning(
+                    "transport dropped (%s: %s); reconnecting, retry %d in %.0fs",
+                    type(exc).__name__, exc or "no detail", failures, delay)
+                try:
+                    await store_mod.disconnect_transport(transport)
+                except Exception:  # noqa: BLE001 - a broken socket may fail to close cleanly
+                    pass
+                if self.on_retry is not None:
+                    self.on_retry(exc, failures, delay)
+                await self.sleep(delay)
+                continue
+            if failures:
+                oplog.ops_logger.info("transport recovered after %d retries", failures)
+                if self.on_recovered is not None:
+                    self.on_recovered()
+            return result
 
 
 @dataclass
@@ -157,6 +234,33 @@ def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str) -> None:
         (int(time.time()), job_id),
     )
     conn.commit()
+
+
+def reconcile_ranges(conn: sqlite3.Connection, job_id: str) -> None:
+    """Close every range the walk already passed, so the counters match the index.
+
+    Ranges are walked in ascending order and every archived id is recorded, so a
+    range ending at or below the highest recorded id has been fully walked even
+    when the run was cut before `complete_range` ran for it.
+    """
+    last = last_completed_id(conn, job_id)
+    if last is None:
+        return
+    conn.execute(
+        "UPDATE job_ranges SET status = 'done', claimed_by = NULL, updated_at = ? "
+        "WHERE job_id = ? AND status != 'done' AND end_id <= ?",
+        (int(time.time()), job_id, last),
+    )
+    conn.commit()
+
+
+def range_counts(conn: sqlite3.Connection, job_id: str) -> tuple[int, int]:
+    """(done, total) ranges of a job, straight from the index."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, COUNT(CASE WHEN status = 'done' THEN 1 END) AS done "
+        "FROM job_ranges WHERE job_id = ?", (job_id,),
+    ).fetchone()
+    return row["done"], row["total"]
 
 
 def claim_range(conn: sqlite3.Connection, job_id: str, worker_id: str) -> dict[str, Any] | None:
@@ -357,7 +461,8 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           settings: limits_mod.Settings, publisher: ManifestPublisher,
                           progress: ProgressTracker | None = None,
                           plan: RunPlan | None = None,
-                          wait: LimitWait | None = None) -> int:
+                          wait: LimitWait | None = None,
+                          reconnect: Reconnect | None = None) -> int:
     """Process one range; returns how many messages were skipped as already archived."""
     await _verify_pending(conn, transport, settings, master_key, plan, progress)
     skipped = 0
@@ -409,8 +514,12 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 if staged:
                     size = path.stat().st_size
                 else:
-                    async with limits_mod.source_download(conn, settings, announced_size(message), path):
-                        size = await download_source(transport, message.id, path)
+                    async def fetch() -> int:
+                        os.truncate(path, 0)  # a dropped attempt leaves a partial file
+                        async with limits_mod.source_download(conn, settings, announced_size(message), path):
+                            return await download_source(transport, message.id, path)
+
+                    size = await (reconnect.call(transport, fetch) if reconnect is not None else fetch())
                 if progress is not None:
                     progress.file_info(size)
 
@@ -427,12 +536,18 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                     progress.step("archive")
                 while True:
                     try:
-                        row = await _store_locked(
-                            conn, transport, path, master_key, target_channel,
-                            source_chat=source_chat, source_msg_id=message.id,
-                            settings=settings, facts=message_facts(message), on_stored=checkpoint,
-                            on_progress=progress.chunk if progress is not None else None,
-                        )
+                        def store_it():
+                            return _store_locked(
+                                conn, transport, path, master_key, target_channel,
+                                source_chat=source_chat, source_msg_id=message.id,
+                                settings=settings, facts=message_facts(message), on_stored=checkpoint,
+                                on_progress=progress.chunk if progress is not None else None,
+                            )
+
+                        # The scratch file is kept: a dropped upload re-sends only what the
+                        # server has not accepted (pending_uploads), without a new download.
+                        row = await (reconnect.call(transport, store_it) if reconnect is not None
+                                     else store_it())
                         break
                     except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
                         if wait is None and isinstance(exc, limits_mod.OutsideWindow):
@@ -455,7 +570,10 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 progress.step("manifest")
             while True:
                 try:
-                    await publisher.publish()
+                    if reconnect is not None:
+                        await reconnect.call(transport, publisher.publish)
+                    else:
+                        await publisher.publish()
                     break
                 except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
                     if wait is None or isinstance(exc, limits_mod.QuotaExceeded):
@@ -468,7 +586,8 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
                    target_channel: int, master_key: bytes, min_id: int, max_id: int,
                    sender_id: int | None = None, worker_id: str = "worker",
                    range_size: int = RANGE_SIZE,
-                   settings: limits_mod.Settings | None = None) -> dict[str, Any]:
+                   settings: limits_mod.Settings | None = None,
+                   reconnect: Reconnect | None = None) -> dict[str, Any]:
     """Archive `out=True` documents from `source_chat`'s [min_id, max_id] range.
 
     Claims and completes one `job_ranges` checkpoint at a time, recording each
@@ -506,11 +625,16 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
             range_row = claim_range(conn, job_id, worker_id)
             if range_row is None:
                 break
-            skipped_total += await _process_range(
-                conn, transport, job_id, range_row,
-                source_chat=source_chat, target_channel=target_channel,
-                master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
-            )
+            async def process() -> int:
+                return await _process_range(
+                    conn, transport, job_id, range_row,
+                    source_chat=source_chat, target_channel=target_channel,
+                    master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
+                    reconnect=reconnect,
+                )
+
+            skipped_total += await (reconnect.call(transport, process) if reconnect is not None
+                                    else process())
             complete_range(conn, job_id, range_row["start_id"])
 
         await publisher.publish(final=True)
