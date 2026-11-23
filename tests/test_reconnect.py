@@ -341,3 +341,87 @@ async def test_a_drop_inside_the_verification_is_retried_and_the_run_continues(c
     manager = await run_to_the_end(conn, transport)
     assert state["dropped"]
     assert_archived_once(conn, transport, manager)
+
+
+# --- pause, stop and the watchdog while the run waits for a dropped connection ---------
+
+async def _until(predicate, tries=500):
+    for _ in range(tries):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+def _backing_off_manager(conn, monkeypatch, transport):
+    monkeypatch.setattr(api, "RECONNECT_BASE_SECONDS", 0.3)
+    transport.drop_download_of = 2
+    manager = JobManager(conn, transport_factory=lambda chat=None: transport, master_key=MASTER_KEY)
+    manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=4)
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_pause_during_backoff_holds_and_stays_paused_after_recovery(conn, monkeypatch):
+    transport = FlakyTransport(documents())
+    manager = _backing_off_manager(conn, monkeypatch, transport)
+    await _until(lambda: manager.snapshot()["job"]["status"] == "waiting")
+    snap = manager.pause()  # (a) answers success, not 409
+    assert snap["job"]["status"] == "paused"
+    await asyncio.sleep(0.8)  # well past the backoff: the retry must still be held
+    assert manager.snapshot()["job"]["status"] == "paused"
+    assert transport.download_attempts == [1, 2]
+    manager.resume()
+    await asyncio.wait_for(manager._task, DEADLINE)
+    assert_archived_once(conn, transport, manager)
+
+
+@pytest.mark.asyncio
+async def test_a_drop_right_after_a_pause_does_not_overwrite_it(conn, monkeypatch):
+    monkeypatch.setattr(api, "RECONNECT_BASE_SECONDS", 0.05)
+    transport = FlakyTransport(documents())
+    manager = JobManager(conn, transport_factory=lambda chat=None: transport, master_key=MASTER_KEY)
+    original = transport.download_media_to
+    fired = []
+
+    async def pause_then_drop(message_id, path):
+        if message_id == 2 and not fired:
+            fired.append(1)
+            manager.pause()
+            transport.broken = True
+        return await original(message_id, path)
+
+    transport.download_media_to = pause_then_drop
+    manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=4)
+    await _until(lambda: transport.disconnects >= 1)
+    await asyncio.sleep(0.3)
+    assert manager.snapshot()["job"]["status"] == "paused"
+    attempts = list(transport.download_attempts)
+    await asyncio.sleep(0.2)
+    assert transport.download_attempts == attempts
+    manager.resume()
+    await asyncio.wait_for(manager._task, DEADLINE)
+    assert_archived_once(conn, transport, manager)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_backoff_ends_the_job_without_another_call(conn, monkeypatch):
+    transport = FlakyTransport(documents())
+    manager = _backing_off_manager(conn, monkeypatch, transport)
+    await _until(lambda: manager.snapshot()["job"]["status"] == "waiting")
+    calls = transport.download_attempts[:]
+    manager.stop()
+    await asyncio.wait_for(manager._task, DEADLINE)
+    assert manager.snapshot()["job"]["status"] == "stopped"
+    await asyncio.sleep(0.5)
+    assert transport.download_attempts == calls
+
+
+@pytest.mark.asyncio
+async def test_the_watchdog_is_silent_while_backing_off(conn, monkeypatch):
+    monkeypatch.setattr(api, "JOB_IDLE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(api, "RECONNECT_BASE_SECONDS", 0.5)  # five times the timeout
+    transport = FlakyTransport(documents())
+    transport.drop_download_of = 2
+    manager = await run_to_the_end(conn, transport)
+    assert_archived_once(conn, transport, manager)

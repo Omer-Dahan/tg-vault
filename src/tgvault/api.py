@@ -185,6 +185,7 @@ class JobManager:
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._stop_requested = False
+        self._reconnecting = False
         self._range_task: asyncio.Task | None = None
         self._subscribers: list[asyncio.Queue] = []
         self._beat: Callable[[float | None], None] | None = None
@@ -301,6 +302,7 @@ class JobManager:
 
     def _launch(self, transport: Any = None) -> None:
         self._stop_requested = False
+        self._reconnecting = False
         self._pause_event.set()
         self._transport = transport
         self._task = asyncio.create_task(self._run(transport))
@@ -411,17 +413,24 @@ class JobManager:
 
     def _reconnect_policy(self, job: JobRecord) -> archive_mod.Reconnect:
         """Retry transport failures in place; the run shows `waiting` while it backs off."""
+        def dropped() -> None:
+            self._reconnecting = True
+            if self._beat is not None:
+                self._beat(None)  # no watchdog time for the disconnect or the wait
+
         def retrying(exc: BaseException, failures: int, delay: float) -> None:
             if self._stop_requested:
                 return
-            archive_mod._set_job_status(self._conn, job.id, "waiting")
-            job.status = "waiting"
+            if job.status != "paused":  # a pause requested meanwhile is never overwritten
+                archive_mod._set_job_status(self._conn, job.id, "waiting")
+                job.status = "waiting"
             job.resume_at = (datetime.now().astimezone() + timedelta(seconds=delay)).isoformat(timespec="seconds")
             job.wait_reason = (f"החיבור לטלגרם נותק ({type(exc).__name__}). "
                                f"מתחבר מחדש, ניסיון {failures}.")
             self._publish()
 
         def recovered() -> None:
+            self._reconnecting = False
             job.resume_at = job.wait_reason = None
             if not self._stop_requested and job.status == "waiting":
                 archive_mod._set_job_status(self._conn, job.id, "running")
@@ -432,11 +441,12 @@ class JobManager:
             if self._beat is not None:
                 self._beat(None)  # the stall watchdog must not count a planned pause
             await asyncio.sleep(seconds)
+            await self._pause_event.wait()  # a pause holds the retry until resume or stop
             if self._beat is not None:
                 self._beat()
 
         return archive_mod.Reconnect(base=RECONNECT_BASE_SECONDS, sleep=backoff,
-                                     on_retry=retrying, on_recovered=recovered,
+                                     on_drop=dropped, on_retry=retrying, on_recovered=recovered,
                                      quota_check=lambda: limits_mod.require_telegram(self._conn))
 
     def _sync_counters(self, job: JobRecord) -> None:
@@ -617,7 +627,7 @@ class JobManager:
 
     def pause(self) -> dict[str, Any]:
         job = self._require_job()
-        if job.status != "running":
+        if job.status != "running" and not (job.status == "waiting" and self._reconnecting):
             raise HTTPException(409, f"אי אפשר להשהות את משימת הגיבוי במצב הנוכחי ({job.status})")
         archive_mod._set_job_status(self._conn, job.id, "paused")
         job.status = "paused"

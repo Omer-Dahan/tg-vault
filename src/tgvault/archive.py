@@ -128,6 +128,7 @@ class Reconnect:
     factor: float = 2.0
     cap: float = 300.0
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
+    on_drop: Callable[[], None] | None = None
     on_retry: Callable[[BaseException, int, float], None] | None = None
     on_recovered: Callable[[], None] | None = None
     quota_check: Callable[[], None] | None = None
@@ -156,6 +157,8 @@ class Reconnect:
                 oplog.ops_logger.warning(
                     "transport dropped (%s: %s); reconnecting, retry %d in %.0fs",
                     type(exc).__name__, exc or "no detail", failures, delay)
+                if self.on_drop is not None:
+                    self.on_drop()  # before the disconnect, which can itself take a while
                 try:
                     await store_mod.disconnect_transport(transport)
                 except Exception:  # noqa: BLE001 - a broken socket may fail to close cleanly
