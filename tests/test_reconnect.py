@@ -425,3 +425,33 @@ async def test_the_watchdog_is_silent_while_backing_off(conn, monkeypatch):
     transport.drop_download_of = 2
     manager = await run_to_the_end(conn, transport)
     assert_archived_once(conn, transport, manager)
+
+
+@pytest.mark.asyncio
+async def test_telethon_retry_exhaustion_is_retried_and_the_file_lands_once(conn):
+    transport = FlakyTransport(documents())
+    real = transport.download_media_to
+    failed = []
+
+    async def exhausted(message_id, path):
+        if message_id == 2 and not failed:
+            failed.append(message_id)
+            raise ValueError("Request was unsuccessful 6 time(s)")
+        await real(message_id, path)
+
+    transport.download_media_to = exhausted
+    manager = await run_to_the_end(conn, transport)
+    assert failed == [2]
+    assert_archived_once(conn, transport, manager)
+
+
+@pytest.mark.asyncio
+async def test_an_unresolvable_peer_still_ends_the_job(conn):
+    transport = FlakyTransport(documents())
+
+    async def missing(message_id, path):
+        raise ValueError("Could not find the input entity for PeerUser(user_id=9)")
+
+    transport.download_media_to = missing
+    manager = await run_to_the_end(conn, transport)
+    assert manager.snapshot()["job"]["status"] == "error"

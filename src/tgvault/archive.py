@@ -22,6 +22,7 @@ import asyncio
 import errno
 import hashlib
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -94,6 +95,9 @@ def quota_cause(exc: BaseException | None) -> limits_mod.QuotaExceeded | None:
     return None
 
 
+_RETRY_EXHAUSTED = re.compile(r"Request was unsuccessful \d+ time\(s\)")
+
+
 def is_transient(exc: BaseException) -> bool:
     """True for a transport failure a new connection and a retry can cure.
 
@@ -107,6 +111,8 @@ def is_transient(exc: BaseException) -> bool:
         return False  # Telegram's "too many requests" belongs to the flood policy
     if isinstance(exc, OSError) and exc.errno in _FATAL_ERRNOS:
         return False
+    if isinstance(exc, ValueError) and _RETRY_EXHAUSTED.match(str(exc)):
+        return True  # Telethon gave up after N failed attempts: a transport fault, not a bad request
     if isinstance(exc, (ConnectionError, TimeoutError, EOFError, socket.gaierror)):
         return True  # EOFError covers asyncio.IncompleteReadError
     if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
