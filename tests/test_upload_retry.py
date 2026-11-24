@@ -61,7 +61,7 @@ async def test_lost_reply_yields_one_message_one_charge_and_a_cut_download_charg
         async with limits.source_download(conn, settings, size, scratch):
             await parallel_download.download_ranges(
                 fetch, size, scratch, part_size=32 * 1024 * 1024, parts_per_segment=1, workers=2)
-    assert scratch.stat().st_size > size // 2  # the sparse file reports far more than was written
+    assert scratch.stat().st_size == 0  # a cut download keeps only its whole prefix, never a hole
     charged = conn.execute("SELECT SUM(bytes) FROM download_daily").fetchone()[0] - before
     assert charged <= written  # (c)
     print(f"download charged={charged} written={written} st_size={scratch.stat().st_size}")

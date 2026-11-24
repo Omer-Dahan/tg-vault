@@ -379,7 +379,8 @@ def require_traffic(conn: sqlite3.Connection, settings: Settings | None = None, 
 
 
 @asynccontextmanager
-async def source_download(conn: sqlite3.Connection, settings: Settings, size: int, scratch):
+async def source_download(conn: sqlite3.Connection, settings: Settings, size: int, scratch, *,
+                          start: int = 0):
     async with upload_lock(conn):
         now = archive_clock.get()()
         require_traffic(conn, settings, now=now)
@@ -400,7 +401,7 @@ async def source_download(conn: sqlite3.Connection, settings: Settings, size: in
             source_size_check.reset(token)
             source_written.reset(written_token)
             # A parallel download writes at offsets, so st_size of a cut one overstates it.
-            received = written[0] or scratch.stat().st_size
+            received = written[0] or max(0, scratch.stat().st_size - start)  # a resume owes only its new bytes
             if received:
                 with conn:
                     conn.execute(

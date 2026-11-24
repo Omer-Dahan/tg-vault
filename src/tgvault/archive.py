@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import inspect
 import os
 import re
 import socket
@@ -67,9 +68,26 @@ CREATE TABLE IF NOT EXISTS waiting_download_chunks (
     ciphertext      BLOB NOT NULL,
     PRIMARY KEY (job_id, message_id, chunk_index)
 );
+CREATE TABLE IF NOT EXISTS abandoned_downloads (
+    job_id          TEXT NOT NULL,
+    message_id      INTEGER NOT NULL,
+    reason          TEXT NOT NULL,
+    at              INTEGER NOT NULL,
+    PRIMARY KEY (job_id, message_id)
+);
 """
 
 LimitWait = Callable[[limits_mod.OutsideWindow | limits_mod.QuotaExceeded], Awaitable[None]]
+
+
+# Rounds of one file's download that may end with no new byte on disk before the file is
+# abandoned (InfiDrive's _CHUNK_READ_ATTEMPTS; a round that gains bytes resets the count).
+DOWNLOAD_STALL_ROUNDS = 3
+RESUME_ALIGN = 512 * 1024  # a resumed request must start on a part boundary
+
+
+class DownloadAbandoned(RuntimeError):
+    """A file's download kept ending with nothing gained; the run goes on without it."""
 
 
 class ClaimLost(RuntimeError):
@@ -520,12 +538,19 @@ async def backfill_identities(conn: sqlite3.Connection, transport, *, limit: int
     return {"filled": filled, "unreadable": unreadable, "quota": False}
 
 
-async def download_source(transport, message_id: int, path: Path) -> int:
+def _accepts_offset(fn) -> bool:
+    try:
+        return "offset" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+async def download_source(transport, message_id: int, path: Path, offset: int = 0) -> int:
     """Fetch a source message's media into `path` (streamed when the transport can)
-    and return its size in bytes."""
+    and return its size in bytes. With `offset`, `path` already holds that many bytes."""
     to_disk = getattr(transport, "download_media_to", None)
     if to_disk is not None:
-        await to_disk(message_id, path)
+        await (to_disk(message_id, path, offset=offset) if offset else to_disk(message_id, path))
     else:
         path.write_bytes(await transport.download_media(message_id))
     return path.stat().st_size
@@ -679,12 +704,33 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 if staged:
                     size = path.stat().st_size
                 else:
-                    async def fetch() -> int:
-                        os.truncate(path, 0)  # a dropped attempt leaves a partial file
-                        async with limits_mod.source_download(conn, settings, announced_size(message), path):
-                            return await download_source(transport, message.id, path)
+                    rounds = {"last": -1, "stalls": 0}
+                    can_resume = _accepts_offset(getattr(transport, "download_media_to", None))
 
-                    size = await (reconnect.call(transport, fetch) if reconnect is not None else fetch())
+                    async def fetch() -> int:
+                        # A dropped attempt leaves its bytes: continue after the whole parts.
+                        have = path.stat().st_size // RESUME_ALIGN * RESUME_ALIGN if can_resume else 0
+                        rounds["stalls"] = 0 if have > rounds["last"] else rounds["stalls"] + 1
+                        if rounds["last"] >= 0 and rounds["stalls"] >= DOWNLOAD_STALL_ROUNDS:
+                            raise DownloadAbandoned(
+                                f"{DOWNLOAD_STALL_ROUNDS} download rounds in a row gained no bytes "
+                                f"(stopped at {have} bytes)")
+                        rounds["last"] = have
+                        os.truncate(path, have)
+                        async with limits_mod.source_download(conn, settings, announced_size(message), path,
+                                                              start=have):
+                            return await download_source(transport, message.id, path, have)
+
+                    try:
+                        size = await (reconnect.call(transport, fetch) if reconnect is not None else fetch())
+                    except DownloadAbandoned as exc:
+                        oplog.ops_logger.warning("download of message %s abandoned: %s", message.id, exc)
+                        with conn:
+                            conn.execute("INSERT OR REPLACE INTO abandoned_downloads VALUES (?, ?, ?, ?)",
+                                         (job_id, message.id, str(exc), int(time.time())))
+                        if progress is not None:
+                            progress.file_skipped()
+                        continue
                 if progress is not None:
                     progress.file_info(size)
 

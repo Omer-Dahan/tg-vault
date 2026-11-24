@@ -745,8 +745,12 @@ class TelethonTransport:
                     skip = offset - first * PART_SIZE
                     return b"".join(parts)[skip: skip + length]
 
-    async def download_media_to(self, message_id: int, path: Path) -> None:
-        """Stream a source message's media straight to `path` without holding it in memory."""
+    async def download_media_to(self, message_id: int, path: Path, offset: int = 0) -> None:
+        """Stream a source message's media straight to `path` without holding it in memory.
+
+        `offset` continues a cut download: `path` already holds that many bytes (a multiple of
+        PART_SIZE) and only the rest is requested.
+        """
         target = self._chat if self._chat is not None else self._require_channel()
         await self.connect()
         with operation("telegram.download_media", chat=target, message_id=message_id, to_disk=True):
@@ -760,7 +764,14 @@ class TelethonTransport:
                 strategy = choose_strategy(size, bool(getattr(message, "document", None)))
                 if strategy == "parallel":
                     await download_ranges(self._segment_fetcher(message), size, path,
-                                          label=f"message_id={message_id}")
+                                          label=f"message_id={message_id}", start=offset)
+                    return
+                if offset:
+                    with path.open("r+b") as output:
+                        output.seek(offset)
+                        async for piece in self._client.iter_download(
+                                message.document or message.media, offset=offset, request_size=PART_SIZE):
+                            output.write(piece)
                     return
                 started = time.monotonic()
                 with path.open("wb") as output:

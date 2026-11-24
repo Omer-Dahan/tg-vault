@@ -63,16 +63,24 @@ FetchSegment = Callable[[int, int], AsyncIterator[bytes]]
 
 async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
                           part_size: int = PART_SIZE, parts_per_segment: int = PARTS_PER_SEGMENT,
-                          workers: int = WORKERS, label: str = "") -> float:
-    """Write `size` bytes to `path` using concurrent segment fetches; return bytes/second."""
+                          workers: int = WORKERS, label: str = "", start: int = 0) -> float:
+    """Write `size` bytes to `path` using concurrent segment fetches; return bytes/second.
+
+    `start` (a part boundary) continues a cut download: the bytes before it are already in
+    `path` and are neither fetched nor rewritten. When this raises, the file is cut back to the
+    contiguous prefix that is whole, so the next call can resume from its size.
+    """
     segment_size = part_size * parts_per_segment
-    offsets = list(range(0, size, segment_size))
+    start = start // part_size * part_size
+    offsets = ([start] if start < size else []) + [o for o in range(0, size, segment_size) if o > start]
+    ends = {o: min((o // segment_size + 1) * segment_size, size) for o in offsets}
+    finished: set[int] = set()
     queue: asyncio.Queue[int] = asyncio.Queue()
     for offset in offsets:
         queue.put_nowait(offset)
     received = 0
     started = time.monotonic()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | (0 if start else os.O_TRUNC), 0o600)
 
     async def worker() -> None:
         nonlocal received
@@ -81,7 +89,7 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
                 offset = queue.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            end = min(offset + segment_size, size)
+            end = ends[offset]
             position = high = offset
             for _attempt in range(SEGMENT_ATTEMPTS):
                 # Ask again only for the parts still missing, from a part boundary.
@@ -104,6 +112,7 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
                             label, offset, position, end)
             if position != end:
                 raise ShortDownload(f"short download: segment at {offset} ended at {position}, expected {end}")
+            finished.add(offset)
 
     try:
         tasks = [asyncio.create_task(worker()) for _ in range(max(1, min(workers, len(offsets))))]
@@ -113,6 +122,12 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            whole = start
+            for offset in offsets:
+                if offset not in finished:
+                    break
+                whole = ends[offset]
+            os.ftruncate(fd, whole)  # no hole survives: the file is exactly its whole prefix
             raise
     finally:
         os.close(fd)
