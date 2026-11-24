@@ -89,10 +89,10 @@ async def test_stalled_job_fails_with_the_step_and_file_and_can_be_restarted(con
         await wait_until(lambda: app.state.manager.snapshot()["job"]["status"] != "running")
         job = (await client.get("/api/state", headers=HEADERS)).json()["job"]
 
-    assert job["status"] == "error"
+    assert job["status"] == "interrupted"
     assert "הורדת הקובץ מצ׳אט המקור" in job["error"]
     assert "הודעה" in job["error"] or "ההודעה" in job["error"]
-    assert "job end" in caplog.text and "status=error" in caplog.text
+    assert "job end" in caplog.text and "status=interrupted" in caplog.text
     assert app.state.manager.runs._active == {}
 
 

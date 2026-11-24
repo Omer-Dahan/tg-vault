@@ -339,7 +339,7 @@ class JobManager:
         file = self.progress.file
         if file:
             message += f' ההודעה שנתקעה: {file["message_id"]}.'
-        return message + " אפשר להפעיל משימה חדשה והיא תמשיך מהנקודה שנשמרה."
+        return message + " אפשר להמשיך את המשימה והיא תתחיל מהנקודה שנשמרה."
 
     async def _run_range(self, work: Callable[[], Awaitable[Any]]) -> bool:
         """Run one range as its own task so `stop()` can cancel a transfer mid-flight.
@@ -602,7 +602,9 @@ class JobManager:
                 # that is not a Telegram stall, and the checkpoint is kept for a resume.
                 status, reason = "interrupted", None
             else:
-                status, reason = "error", self._stall_message()
+                # A stall is recoverable: the checkpoint and the staged download stay, and
+                # the owner (or the next unlock) resumes from there instead of re-walking.
+                status, reason = "interrupted", self._stall_message()
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             logger.exception("Job %s failed", job.id)
             archive_mod._requeue_stale_claims(self._conn, job.id, "api")
@@ -626,7 +628,7 @@ class JobManager:
         if self._stop_requested:
             self._finish_stopped(job)
             return
-        if status in ("done", "error"):
+        if status == "done":  # an error or interruption keeps the staged download for a resume
             with self._conn:
                 archive_mod.discard_waiting_download(self._conn, job.id)
         archive_mod._set_job_status(self._conn, job.id, status)
@@ -672,7 +674,7 @@ class JobManager:
             self._pause_event.set()
             self._publish()
             return self.snapshot()
-        if job.status in ("blocked", "session_expired", "interrupted"):
+        if job.status in ("blocked", "session_expired", "interrupted", "error"):
             if self._task is not None and not self._task.done():
                 raise HTTPException(409, "פעולת הטלגרם הקודמת עדיין מסתיימת.")
             if self._transport_factory is None:
@@ -694,7 +696,7 @@ class JobManager:
 
     def stop(self) -> dict[str, Any]:
         job = self._require_job()
-        if job.status in ("blocked", "session_expired", "interrupted"):
+        if job.status in ("blocked", "session_expired", "interrupted", "error"):
             self._finish_stopped(job)
             return self.snapshot()
         if job.status not in ("running", "paused", "waiting"):

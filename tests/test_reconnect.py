@@ -506,4 +506,4 @@ async def test_a_genuine_stall_still_ends_the_job(conn, monkeypatch):
     transport.download_media_to = hang
     manager = await run_to_the_end(conn, transport)
     job = manager.snapshot()["job"]
-    assert job["status"] == "error" and job["error"]
+    assert job["status"] == "interrupted" and job["error"]
