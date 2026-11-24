@@ -34,6 +34,22 @@ def choose_strategy(size: object, has_document: bool) -> str:
     return "plain"
 
 
+def _write_all(fd: int, chunk: bytes, position: int) -> int:
+    """pwrite the whole chunk, continuing after short writes; return bytes written.
+
+    A write that makes no progress abandons the attempt: a hole must never be
+    left behind for a later step to encrypt.
+    """
+    view = memoryview(chunk)
+    done = 0
+    while done < len(view):
+        n = os.pwrite(fd, view[done:], position + done)
+        if n <= 0:
+            raise OSError(f"write made no progress at offset {position + done}")
+        done += n
+    return done
+
+
 # (offset, parts) -> the consecutive parts starting at offset, one bytes object each
 FetchSegment = Callable[[int, int], AsyncIterator[bytes]]
 
@@ -65,10 +81,10 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
                 chunk = chunk[: end - position]
                 if not chunk:
                     break
-                os.pwrite(fd, chunk, position)
-                position += len(chunk)
-                received += len(chunk)
-                limits.note_written(len(chunk))
+                written = _write_all(fd, chunk, position)
+                position += written
+                received += written
+                limits.note_written(written)
             if position != end:
                 raise RuntimeError(f"short download: segment at {offset} ended at {position}, expected {end}")
 

@@ -572,7 +572,8 @@ class JobManager:
                     break
                 if not finished:
                     break  # stopped mid-range: the range is requeued below, nothing is counted
-                archive_mod.complete_range(self._conn, job.id, range_row["start_id"], "api")
+                if not archive_mod.complete_range(self._conn, job.id, range_row["start_id"], "api"):
+                    raise archive_mod.ClaimLost(f"range {range_row['start_id']} could not be closed")
                 self._sync_counters(job)
                 self.progress.range_done()
             if not self._stop_requested:

@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS waiting_download_chunks (
 LimitWait = Callable[[limits_mod.OutsideWindow | limits_mod.QuotaExceeded], Awaitable[None]]
 
 
+class ClaimLost(RuntimeError):
+    """This run no longer owns the range it was closing; the job must not finish."""
+
+
 class TrialLimitReached(Exception):
     """A trial run archived its allowed number of files and stops on purpose."""
 
@@ -296,6 +300,11 @@ def mark_walked(conn: sqlite3.Connection, job_id: str, start_id: int, worker_id:
     )
     conn.commit()
     return cur.rowcount == 1
+
+
+def _require_walked(conn: sqlite3.Connection, job_id: str, range_row: dict[str, Any]) -> None:
+    if not mark_walked(conn, job_id, range_row["start_id"], range_row["claimed_by"]):
+        raise ClaimLost(f"range {range_row['start_id']} is no longer claimed by this run")
 
 
 def range_counts(conn: sqlite3.Connection, job_id: str) -> tuple[int, int]:
@@ -597,7 +606,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
     if last_done is not None:
         start_id = last_done + 1
         if start_id > end_id:
-            mark_walked(conn, job_id, range_row["start_id"], range_row["claimed_by"])
+            _require_walked(conn, job_id, range_row)
             return skipped
     kinds = settings.media_kinds
     # media_kinds lets Telegram skip unwanted history server-side; _is_wanted
@@ -712,7 +721,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                     if wait is None or isinstance(exc, limits_mod.QuotaExceeded):
                         raise
                     await wait(exc)
-    mark_walked(conn, job_id, range_row["start_id"], range_row["claimed_by"])
+    _require_walked(conn, job_id, range_row)
     return skipped
 
 
@@ -775,8 +784,12 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
 
             skipped_total += await (reconnect.call(transport, process) if reconnect is not None
                                     else process())
-            complete_range(conn, job_id, range_row["start_id"], worker_id)
+            if not complete_range(conn, job_id, range_row["start_id"], worker_id):
+                raise ClaimLost(f"range {range_row['start_id']} could not be closed")
 
+        done, total = range_counts(conn, job_id)
+        if done != total:
+            raise ClaimLost(f"{total - done} range(s) are still open")
         await publisher.publish(final=True)
         _set_job_status(conn, job_id, "done")
         return {"job_id": job_id, "status": "done", "reason": None}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
@@ -784,6 +797,10 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
         return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
     except limits_mod.QuotaExceeded as exc:
         return {"job_id": job_id, "status": "quota", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+    except ClaimLost as exc:
+        _requeue_stale_claims(conn, job_id)
+        _set_job_status(conn, job_id, "error")
+        return {"job_id": job_id, "status": "error", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
     except limits_mod.Blocked as exc:
         _set_job_status(conn, job_id, "blocked")
         return {"job_id": job_id, "status": "blocked", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
