@@ -289,6 +289,12 @@ export default function RunPanel({
           </time> (שעון השרת).</>}
         </p>
       )}
+      {job?.quota_overshoot && (
+        <p role="status" className="note text-[var(--ink)]">
+          המכסה היומית ({job.quota_overshoot.kind === "download" ? "הורדה" : "העלאה"}) נחצתה בקובץ אחד,
+          בחריגה של <span className="ltr mono">{job.quota_overshoot.over_by.toLocaleString("en-US")}</span> בתים.
+        </p>
+      )}
       {job?.error && active && <p role="alert" className="err">{job.error}</p>}
       {job?.notice && !active && <p role="status" className="note text-[var(--ink)]">{job.notice}</p>}
 

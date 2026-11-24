@@ -593,6 +593,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           wait: LimitWait | None = None,
                           reconnect: Reconnect | None = None) -> int:
     """Process one range; returns how many messages were skipped as already archived."""
+    limits_mod.close_overshoot(conn)  # one left open by a run that died is stale
     await _verify_pending(conn, transport, settings, master_key, plan, progress)
     skipped = 0
     start_id, end_id = range_row["start_id"], range_row["end_id"]
@@ -724,6 +725,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                     if wait is None or isinstance(exc, limits_mod.QuotaExceeded):
                         raise
                     await wait(exc)
+            limits_mod.close_overshoot(conn)
     _require_walked(conn, job_id, range_row)
     return skipped
 

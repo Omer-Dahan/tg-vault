@@ -25,6 +25,7 @@ export interface JobRecord {
   notice?: string | null;
   resume_at?: string | null;
   wait_reason?: string | null;
+  quota_overshoot?: { kind: "download" | "upload"; file_bytes: number; remaining: number; over_by: number; open: boolean } | null;
 }
 
 export interface ActivityFile {

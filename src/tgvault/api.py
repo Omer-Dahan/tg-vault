@@ -246,6 +246,7 @@ class JobManager:
                 "error": j.error, "trial": j.trial, "notice": j.notice,
                 "resume_at": j.resume_at, "wait_reason": j.wait_reason,
                 "flood_wait_seconds": j.flood_wait_seconds + getattr(self._transport, "flood_wait_seconds", 0),
+                "quota_overshoot": limits_mod.overshoot_today(self._conn),
             }
         }
 

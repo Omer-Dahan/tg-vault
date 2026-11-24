@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 );
 CREATE TABLE IF NOT EXISTS download_daily (day TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS quota_wait (day TEXT PRIMARY KEY, reason TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS quota_overshoot (
+    day        TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    file_bytes INTEGER NOT NULL,
+    remaining  INTEGER NOT NULL,
+    open       INTEGER NOT NULL DEFAULT 1
+);
 """
 
 _DEFAULTS: dict[str, Any] = {
@@ -295,6 +302,47 @@ def _exhausted(conn: sqlite3.Connection, day: date, reason: str) -> None:
     raise QuotaExceeded(reason, day=day)
 
 
+def overshoot_today(conn: sqlite3.Connection, *, now: datetime | None = None) -> dict | None:
+    """The day's one file that was let through over the daily cap, or None."""
+    day = (now or archive_clock.get()()).date().isoformat()
+    row = conn.execute("SELECT kind, file_bytes, remaining, open FROM quota_overshoot WHERE day = ?",
+                       (day,)).fetchone()
+    return None if row is None else {
+        "kind": row["kind"], "file_bytes": row["file_bytes"],
+        "remaining": row["remaining"], "open": bool(row["open"]),
+        "over_by": max(0, row["file_bytes"] - row["remaining"]),
+    }
+
+
+def _overshoot_open(conn: sqlite3.Connection, day: date) -> bool:
+    return conn.execute("SELECT 1 FROM quota_overshoot WHERE day = ? AND open = 1",
+                        (day.isoformat(),)).fetchone() is not None
+
+
+def close_overshoot(conn: sqlite3.Connection) -> None:
+    """The overshooting file is finished: from here the caps are walls again."""
+    with conn:
+        conn.execute("UPDATE quota_overshoot SET open = 0 WHERE open = 1")
+
+
+def _try_overshoot(conn: sqlite3.Connection, day: date, kind: str, needed: int, remaining: int) -> bool:
+    """Let this one file finish over the cap. Once a day, and only while some budget is left."""
+    if _overshoot_open(conn, day):
+        return True  # the file already let through is still finishing
+    if remaining <= 0:
+        return False
+    with conn:
+        granted = conn.execute(
+            "INSERT OR IGNORE INTO quota_overshoot (day, kind, file_bytes, remaining) VALUES (?, ?, ?, ?)",
+            (day.isoformat(), kind, needed, remaining)).rowcount == 1
+    if granted:
+        from .oplog import ops_logger
+        ops_logger.warning("quota overshoot kind=%s file_bytes=%d remaining=%d over_by=%d: "
+                           "the one file allowed over today's cap", kind, needed, remaining,
+                           needed - remaining)
+    return granted
+
+
 def require_telegram(conn: sqlite3.Connection, settings: Settings | None = None, *,
                      now: datetime | None = None) -> None:
     now = now if now is not None else archive_clock.get()()
@@ -304,9 +352,10 @@ def require_telegram(conn: sqlite3.Connection, settings: Settings | None = None,
         raise QuotaExceeded(row["reason"], day=day)
     settings = settings if settings is not None else Settings.load(conn)
     used_bytes, used_messages = usage_today(conn, now=now)
-    if _downloaded(conn, day) >= DOWNLOAD_BYTES_PER_DAY:
+    finishing = _overshoot_open(conn, day)  # the day's one file may still complete
+    if not finishing and _downloaded(conn, day) >= DOWNLOAD_BYTES_PER_DAY:
         _exhausted(conn, day, "מכסת ההורדה היומית נוצלה")
-    if used_bytes >= settings.bytes_per_day:
+    if not finishing and used_bytes >= settings.bytes_per_day:
         _exhausted(conn, day, "מכסת ההעלאה היומית נוצלה")
     if used_messages >= settings.messages_per_day:
         _exhausted(conn, day, "מכסת ההודעות היומית נוצלה: נותרו 0 הודעות")
@@ -321,7 +370,7 @@ async def source_download(conn: sqlite3.Connection, settings: Settings, size: in
         remaining = DOWNLOAD_BYTES_PER_DAY - _downloaded(conn, day)
 
         def check_size(needed: int) -> None:
-            if needed > remaining:
+            if needed > remaining and not _try_overshoot(conn, day, "download", needed, remaining):
                 _exhausted(conn, day, f"מכסת ההורדה היומית אינה מספיקה לקובץ: נותרו {remaining:,} בתים")
 
         check_size(size)
@@ -354,7 +403,7 @@ def check_quota(conn: sqlite3.Connection, settings: Settings, *,
     used_bytes, used_messages = usage_today(conn, now=now)
     bytes_left = max(0, settings.bytes_per_day - used_bytes)
     messages_left = max(0, settings.messages_per_day - used_messages)
-    if nbytes > bytes_left:
+    if nbytes > bytes_left and not _try_overshoot(conn, now.date(), "upload", nbytes, bytes_left):
         _exhausted(
             conn, now.date(),
             f"מכסת ההעלאה היומית אינה מספיקה לקובץ: נדרשים {nbytes:,} בתים, "
