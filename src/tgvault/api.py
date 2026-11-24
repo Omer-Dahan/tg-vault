@@ -174,6 +174,7 @@ class JobManager:
     def __init__(self, conn: sqlite3.Connection, *, transport_factory: Callable[..., Any] | None,
                  master_key: bytes | None, wall_clock: Callable[[], datetime] | None = None) -> None:
         self._conn = conn
+        self._owner = archive_mod.new_owner_id("api")
         self._transport_factory = transport_factory
         self._master_key = master_key
         self._wall_clock = wall_clock or limits_mod.archive_clock.get()
@@ -200,7 +201,8 @@ class JobManager:
         ).fetchone()
         if row is None or row["status"] in ("done", "stopped", "error"):
             return None
-        archive_mod._requeue_stale_claims(self._conn, row["id"], "api")
+        archive_mod.release_earlier_owners(self._conn, row["id"], "api", self._owner)
+        archive_mod._requeue_stale_claims(self._conn, row["id"], self._owner)
         if row["status"] == "stopping":
             self._mark_stopped(row["id"])
             return None
@@ -489,7 +491,7 @@ class JobManager:
         job.notice = None
         clock_token = limits_mod.archive_clock.set(self._wall_clock)
         try:
-            archive_mod._requeue_stale_claims(self._conn, job.id, "api")
+            archive_mod._requeue_stale_claims(self._conn, job.id, self._owner)
             self._sync_counters(job)
             last_done = archive_mod.last_completed_id(self._conn, job.id)
             if last_done is not None:
@@ -573,7 +575,7 @@ class JobManager:
                 await self._pause_event.wait()
                 if self._stop_requested:
                     break
-                range_row = archive_mod.claim_range(self._conn, job.id, "api")
+                range_row = archive_mod.claim_range(self._conn, job.id, self._owner)
                 if range_row is None:
                     break
                 async def process_range():
@@ -595,12 +597,12 @@ class JobManager:
                 try:
                     finished = await self._run_range(process_range)
                 except archive_mod.TrialLimitReached:
-                    archive_mod._requeue_stale_claims(self._conn, job.id, "api")
+                    archive_mod._requeue_stale_claims(self._conn, job.id, self._owner)
                     job.notice = TRIAL_DONE_NOTICE
                     break
                 if not finished:
                     break  # stopped mid-range: the range is requeued below, nothing is counted
-                if not archive_mod.complete_range(self._conn, job.id, range_row["start_id"], "api"):
+                if not archive_mod.complete_range(self._conn, job.id, range_row["start_id"], self._owner):
                     raise archive_mod.ClaimLost(f"range {range_row['start_id']} could not be closed")
                 self._sync_counters(job)
                 self.progress.range_done()
@@ -610,16 +612,16 @@ class JobManager:
             logger.error("Job %s: %s", job.id, exc)
             status, reason = "error", f'אימות הקובץ "{exc.filename}" מערוץ האחסון נכשל. הגיבוי נעצר.'
         except archive_mod.DownloadAbandoned as exc:
-            archive_mod._requeue_stale_claims(self._conn, job.id, "api")
+            archive_mod._requeue_stale_claims(self._conn, job.id, self._owner)
             logger.error("Job %s: %s", job.id, exc)
             status, reason = "error", archive_mod.abandoned_reason(exc)
         except login_mod.SessionExpired as exc:
-            archive_mod._requeue_stale_claims(self._conn, job.id, "api")
+            archive_mod._requeue_stale_claims(self._conn, job.id, self._owner)
             status, reason = "session_expired", str(exc)
         except limits_mod.Blocked as exc:
             status, reason = "blocked", str(exc)
         except TimeoutError:
-            archive_mod._requeue_stale_claims(self._conn, job.id, "api")
+            archive_mod._requeue_stale_claims(self._conn, job.id, self._owner)
             if self._reconnecting or job.status == "waiting":
                 # The watchdog fired while the run was only waiting (lease, reconnect, limit):
                 # that is not a Telegram stall, and the checkpoint is kept for a resume.
@@ -630,7 +632,7 @@ class JobManager:
                 status, reason = "interrupted", self._stall_message()
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             logger.exception("Job %s failed", job.id)
-            archive_mod._requeue_stale_claims(self._conn, job.id, "api")
+            archive_mod._requeue_stale_claims(self._conn, job.id, self._owner)
             status, reason = "error", str(exc)
         finally:
             with suppress(Exception):
@@ -663,7 +665,7 @@ class JobManager:
         self._publish()
 
     def _mark_stopped(self, job_id: str) -> None:
-        archive_mod._requeue_stale_claims(self._conn, job_id, "api")
+        archive_mod._requeue_stale_claims(self._conn, job_id, self._owner)
         with self._conn:
             archive_mod.discard_waiting_download(self._conn, job_id)
             self._conn.execute("UPDATE jobs SET status = 'stopped' WHERE id = ?", (job_id,))

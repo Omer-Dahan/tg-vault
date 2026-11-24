@@ -1,4 +1,6 @@
 """Claims expire by lease, not by presence: a live run keeps its ranges."""
+import asyncio
+import socket
 import time
 
 import pytest
@@ -87,3 +89,63 @@ async def test_single_run_completes_every_range_exactly_once(db_path):
     assert transport.accepted_chunks == 4
     rows = conn.execute("SELECT message_id FROM processed_messages WHERE job_id = ?", (job,)).fetchall()
     assert sorted(r["message_id"] for r in rows) == [1, 2, 3, 4]
+
+
+class SlowTransport(ServerTransport):
+    """One transfer that takes longer than the lease."""
+
+    async def iter_messages(self, *args, **kwargs):
+        await asyncio.sleep(2.5)
+        async for message in super().iter_messages(*args, **kwargs):
+            yield message
+
+
+@pytest.mark.asyncio
+async def test_transfer_longer_than_the_lease_keeps_the_claim(db_path, monkeypatch):
+    monkeypatch.setattr(archive, "CLAIM_HEARTBEAT_S", 0.3)
+    conn = open_db(db_path)
+    job = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+    held = []
+
+    async def rival():
+        while True:
+            await asyncio.sleep(0.3)
+            archive._requeue_stale_claims(conn, job, "rival", lease_s=1)
+            held.append(statuses(conn, job).get(1))
+
+    task = asyncio.create_task(rival())
+    try:
+        result = await run(conn, SlowTransport(sources(4)), job)
+    finally:
+        task.cancel()
+    assert result["status"] == "done"
+    assert len(held) >= 5
+    assert all(h is not None and h[0] == "claimed" for h in held[:5])
+
+
+def test_two_api_instances_have_different_owner_ids(db_path):
+    from tgvault.api import JobManager
+    a = JobManager(open_db(db_path), transport_factory=None, master_key=None)
+    b = JobManager(open_db(db_path), transport_factory=None, master_key=None)
+    assert a._owner != b._owner
+    conn = open_db(db_path)
+    job = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+    archive.ensure_ranges(conn, job, min_id=1, max_id=4, range_size=2)
+    archive.claim_range(conn, job, a._owner)
+    archive._requeue_stale_claims(conn, job, b._owner)
+    assert statuses(conn, job)[1] == ("claimed", a._owner)
+
+
+@pytest.mark.asyncio
+async def test_dead_process_claim_is_recovered_by_the_next_run(db_path):
+    import subprocess
+    import sys
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()  # its pid no longer exists
+    dead = f"worker:{socket.gethostname()}:{proc.pid}:abc"
+    conn = open_db(db_path)
+    job = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
+    archive.ensure_ranges(conn, job, min_id=1, max_id=4, range_size=2)
+    archive.claim_range(conn, job, dead)  # fresh claim, well inside the lease
+    result = await run(conn, ServerTransport(sources(4)), job)
+    assert result["status"] == "done"

@@ -47,6 +47,7 @@ RANGE_SIZE = 200
 # A claim not refreshed for this long belongs to a dead run and may be taken over.
 # A live run refreshes it before every message, so only a stall this long expires it.
 CLAIM_LEASE_S = 30 * 60
+CLAIM_HEARTBEAT_S = CLAIM_LEASE_S / 3  # renewed this often while a range is being worked
 # A first trial run stops after this many files; every run re-reads its first
 # files from the storage channel before trusting the rest.
 TRIAL_FILE_LIMIT = 3
@@ -299,6 +300,39 @@ def last_completed_id(conn: sqlite3.Connection, job_id: str) -> int | None:
     return row["m"] if row is not None else None
 
 
+def new_owner_id(kind: str = "worker") -> str:
+    """An owner id names one process: kind, host, pid and a random part."""
+    return f"{kind}:{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
+
+
+def _owner_is_dead(owner: str | None) -> bool:
+    """True only when `owner` names a process on this host that no longer exists."""
+    parts = (owner or "").split(":")
+    if len(parts) != 4 or parts[1] != socket.gethostname() or not parts[2].isdigit():
+        return False
+    pid = int(parts[2])
+    if pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def release_earlier_owners(conn: sqlite3.Connection, job_id: str, kind: str, current: str) -> None:
+    """A manager starting in this process releases claims of earlier `kind` owners of
+    this same process: they are gone, since one process runs one manager at a time."""
+    prefix = new_owner_id(kind).rsplit(":", 1)[0] + ":"
+    conn.execute(
+        "UPDATE job_ranges SET status = 'pending', claimed_by = NULL, updated_at = ? "
+        "WHERE job_id = ? AND status = 'claimed' AND claimed_by LIKE ? AND claimed_by != ?",
+        (int(time.time()), job_id, prefix + "%", current))
+    conn.commit()
+
+
 def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str, owner: str | None = None,
                           lease_s: int = CLAIM_LEASE_S) -> None:
     """Put back to 'pending' the claimed ranges this run may release.
@@ -314,6 +348,14 @@ def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str, owner: str | No
         "WHERE job_id = ? AND status = 'claimed' AND (claimed_by = ? OR updated_at < ?)",
         (now, job_id, owner, now - lease_s),
     )
+    for row in conn.execute(
+            "SELECT DISTINCT claimed_by FROM job_ranges WHERE job_id = ? AND status = 'claimed'",
+            (job_id,)).fetchall():
+        if _owner_is_dead(row["claimed_by"]):
+            conn.execute(
+                "UPDATE job_ranges SET status = 'pending', claimed_by = NULL, updated_at = ? "
+                "WHERE job_id = ? AND status = 'claimed' AND claimed_by = ?",
+                (now, job_id, row["claimed_by"]))
     conn.commit()
 
 
@@ -658,7 +700,30 @@ async def _verify_pending(conn, transport, settings, master_key, plan, progress,
         await _verify_pending(conn, transport, settings, master_key, plan, progress, job_id)
 
 
+async def _heartbeat(conn: sqlite3.Connection, job_id: str, start_id: int, owner: str) -> None:
+    """Renew the claim on a timer, so one long transfer or wait cannot outlive the lease."""
+    while True:
+        await asyncio.sleep(CLAIM_HEARTBEAT_S)
+        try:
+            touch_claim(conn, job_id, start_id, owner)
+        except ClaimLost:
+            return
+
+
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
+                          range_row: dict[str, Any], **kwargs) -> int:
+    """Process one range while a background heartbeat keeps its claim alive."""
+    beat = asyncio.create_task(
+        _heartbeat(conn, job_id, range_row["start_id"], range_row["claimed_by"]))
+    try:
+        return await _process_range_body(conn, transport, job_id, range_row, **kwargs)
+    finally:
+        beat.cancel()
+        with suppress(asyncio.CancelledError):
+            await beat
+
+
+async def _process_range_body(conn: sqlite3.Connection, transport, job_id: str,
                           range_row: dict[str, Any], *, source_chat: int,
                           target_channel: int, master_key: bytes,
                           sender_id: int | None,
@@ -856,7 +921,7 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     """
     _ensure_schema(conn)
     limits_mod.ensure_schema(conn)
-    worker_id = worker_id or f"worker:{uuid.uuid4().hex}"
+    worker_id = worker_id or new_owner_id()
     ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id, range_size=range_size)
     _requeue_stale_claims(conn, job_id, worker_id)
     reconcile_ranges(conn, job_id)
