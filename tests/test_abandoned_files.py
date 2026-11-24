@@ -23,12 +23,11 @@ async def test_a_file_abandoned_after_three_stalls_leaves_the_job_open(conn):
     manager = await run_to_the_end(conn, transport, count=1)
 
     job = manager.snapshot()["job"]
-    assert job["status"] == "error"
-    assert "הגיבוי נעצר" in job["error"]  # a Hebrew reason, not a silent skip
+    assert job["status"] == "partial"  # never `done`, and no longer a dead stop
+    assert "לא הורדו" in job["error"]  # a Hebrew reason, not a silent skip
     assert scalar(conn, "SELECT COUNT(*) FROM files") == 0
-    assert scalar(conn, "SELECT COUNT(*) FROM job_ranges WHERE status = 'done'") == 0
-    assert scalar(conn, "SELECT COUNT(*) FROM job_ranges WHERE status = 'pending'") == 1
-    assert conn.execute("SELECT status FROM jobs WHERE id = ?", (job["id"],)).fetchone()[0] == "error"
+    assert scalar(conn, "SELECT COUNT(*) FROM job_ranges WHERE status = 'done'") == 1  # walked to the end
+    assert conn.execute("SELECT status FROM jobs WHERE id = ?", (job["id"],)).fetchone()[0] == "partial"
 
 
 class Source(FakeMessage):

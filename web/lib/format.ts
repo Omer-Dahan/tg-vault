@@ -94,6 +94,7 @@ export function phaseOf(unlocked: boolean | null, status: JobStatus | null | und
     case "interrupted":
       return "interrupted";
     case "error":
+    case "partial":
     case "blocked":
     case "session_expired":
       return "failed";
@@ -118,6 +119,8 @@ export function statusText(status: JobStatus): string {
       return "הריצה הסתיימה";
     case "error":
       return "הריצה נכשלה";
+    case "partial":
+      return "הריצה הסתיימה חלקית";
     case "waiting":
       return "הריצה ממתינה לחידוש אוטומטי";
     case "quota":

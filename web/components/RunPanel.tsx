@@ -13,7 +13,7 @@ import {
   startJob,
   stopJob,
 } from "@/lib/api";
-import { count, statusText } from "@/lib/format";
+import { bytes, count, statusText } from "@/lib/format";
 
 const FORM_STORAGE_KEY = "tgvault_form";
 const MAX_MESSAGE_ID = 2_147_483_647;
@@ -294,6 +294,18 @@ export default function RunPanel({
           המכסה היומית ({job.quota_overshoot.kind === "download" ? "הורדה" : "העלאה"}) נחצתה בקובץ אחד,
           בחריגה של <span className="ltr mono">{job.quota_overshoot.over_by.toLocaleString("en-US")}</span> בתים.
         </p>
+      )}
+      {job?.quarantined && job.quarantined.length > 0 && (
+        <div role="alert" className="err">
+          <p>{job.quarantined.length} קבצים לא הורדו, הריצה הבאה תנסה אותם שוב:</p>
+          <ul>
+            {job.quarantined.map((f) => (
+              <li key={f.message_id}>
+                הודעה <span className="ltr mono">{f.message_id}</span> · {f.kind ?? "קובץ"} · <span className="ltr mono">{bytes(f.size)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       {job?.error && active && <p role="alert" className="err">{job.error}</p>}
       {job?.notice && !active && <p role="status" className="note text-[var(--ink)]">{job.notice}</p>}

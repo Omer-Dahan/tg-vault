@@ -84,4 +84,4 @@ async def test_three_rounds_without_progress_abandon_the_file(conn):
     row = conn.execute("SELECT message_id, reason FROM abandoned_downloads").fetchone()
     assert row["message_id"] == 1 and "gained no bytes" in row["reason"]
     assert scalar(conn, "SELECT COUNT(*) FROM files") == 0
-    assert manager.snapshot()["job"]["status"] == "error"  # never `done` over a missing file
+    assert manager.snapshot()["job"]["status"] == "partial"  # never `done` over a missing file

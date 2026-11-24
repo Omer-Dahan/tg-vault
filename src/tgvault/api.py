@@ -153,7 +153,7 @@ class JobRecord:
     min_id: int
     max_id: int
     sender_id: int | None = None
-    status: str = "running"  # running | interrupted | paused | stopping | stopped | done | error | waiting | blocked | session_expired
+    status: str = "running"  # running | interrupted | paused | stopping | stopped | done | partial | error | waiting | blocked | session_expired
     done_ranges: int = 0
     total_ranges: int = 0
     error: str | None = None
@@ -199,7 +199,7 @@ class JobManager:
                FROM jobs j JOIN api_jobs a ON a.job_id = j.id
                ORDER BY j.rowid DESC LIMIT 1"""
         ).fetchone()
-        if row is None or row["status"] in ("done", "stopped", "error"):
+        if row is None or row["status"] in ("done", "stopped", "error", "partial"):
             return None
         archive_mod.release_earlier_owners(self._conn, row["id"], "api", self._owner)
         archive_mod._requeue_stale_claims(self._conn, row["id"], self._owner)
@@ -249,6 +249,7 @@ class JobManager:
                 "resume_at": j.resume_at, "wait_reason": j.wait_reason,
                 "flood_wait_seconds": j.flood_wait_seconds + getattr(self._transport, "flood_wait_seconds", 0),
                 "quota_overshoot": limits_mod.overshoot_today(self._conn),
+                "quarantined": archive_mod.quarantined_files(self._conn, j.id),
             }
         }
 
@@ -611,7 +612,7 @@ class JobManager:
         except verify_mod.FileVerifyError as exc:
             logger.error("Job %s: %s", job.id, exc)
             status, reason = "error", f'אימות הקובץ "{exc.filename}" מערוץ האחסון נכשל. הגיבוי נעצר.'
-        except archive_mod.DownloadAbandoned as exc:
+        except archive_mod.DownloadAbandoned as exc:  # only from outside the file loop
             archive_mod._requeue_stale_claims(self._conn, job.id, self._owner)
             logger.error("Job %s: %s", job.id, exc)
             status, reason = "error", archive_mod.abandoned_reason(exc)
@@ -653,7 +654,11 @@ class JobManager:
         if self._stop_requested:
             self._finish_stopped(job)
             return
-        if status == "done":  # an error or interruption keeps the staged download for a resume
+        if status == "done":
+            missing = archive_mod.quarantined_files(self._conn, job.id)
+            if missing:  # never a clean `done` over a file that could not be downloaded
+                status, reason = "partial", archive_mod.quarantine_reason(missing)
+        if status in ("done", "partial"):  # an error or interruption keeps the staged download for a resume
             with self._conn:
                 archive_mod.discard_waiting_download(self._conn, job.id)
         archive_mod._set_job_status(self._conn, job.id, status)

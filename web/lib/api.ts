@@ -5,6 +5,7 @@ export type JobStatus =
   | "stopping"
   | "stopped"
   | "done"
+  | "partial"
   | "error"
   | "waiting"
   | "quota"
@@ -22,6 +23,7 @@ export interface JobRecord {
   done_ranges: number;
   total_ranges: number;
   error: string | null;
+  quarantined?: { message_id: number; kind: string | null; size: number }[];
   notice?: string | null;
   resume_at?: string | null;
   wait_reason?: string | null;

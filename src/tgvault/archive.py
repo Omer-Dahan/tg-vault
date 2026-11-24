@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS abandoned_downloads (
     message_id      INTEGER NOT NULL,
     reason          TEXT NOT NULL,
     at              INTEGER NOT NULL,
+    kind            TEXT,
+    size            INTEGER,
     PRIMARY KEY (job_id, message_id)
 );
 CREATE TABLE IF NOT EXISTS pending_verifications (
@@ -93,11 +95,26 @@ RESUME_ALIGN = 512 * 1024  # a resumed request must start on a part boundary
 
 
 class DownloadAbandoned(RuntimeError):
-    """A file's download kept ending with nothing gained; the run stops with its range open.
+    """A file's download kept ending with nothing gained.
 
-    Like InfiDrive, which never serves a blob unless every chunk was read whole, a run never
-    calls itself done with a file missing."""
+    The file is quarantined for this job (media-bot-v2 and media-downloader-bot likewise skip
+    an item that keeps failing, go on, and report it at the end) and the run goes on to the
+    files after it. Like InfiDrive, a run never calls itself done with a file missing: the
+    job ends `partial`, and the next run tries the file again."""
     message_id: int | None = None
+
+
+def quarantined_files(conn: sqlite3.Connection, job_id: str) -> list[dict[str, Any]]:
+    """The files this job could not download: message id, media kind, announced size."""
+    return [{"message_id": r["message_id"], "kind": r["kind"], "size": r["size"] or 0}
+            for r in conn.execute("SELECT message_id, kind, size FROM abandoned_downloads "
+                                  "WHERE job_id = ? ORDER BY message_id", (job_id,))]
+
+
+def quarantine_reason(files: list[dict[str, Any]]) -> str:
+    ids = ", ".join(str(f["message_id"]) for f in files)
+    return (f"{len(files)} קבצים לא הורדו והוצאו מהריצה (הודעות {ids}); שאר הקבצים נגובו. "
+            "הריצה הבאה תנסה אותם מחדש.")
 
 
 def abandoned_reason(exc: "DownloadAbandoned") -> str:
@@ -244,6 +261,10 @@ class RunPlan:
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(ARCHIVE_SCHEMA)
+    have = {row[1] for row in conn.execute("PRAGMA table_info(abandoned_downloads)")}
+    for column, decl in (("kind", "TEXT"), ("size", "INTEGER")):
+        if column not in have:  # a database from before quarantine records
+            conn.execute(f"ALTER TABLE abandoned_downloads ADD COLUMN {column} {decl}")
     conn.commit()
 
 
@@ -820,16 +841,22 @@ async def _process_range_body(conn: sqlite3.Connection, transport, job_id: str,
                         size = await (reconnect.call(transport, fetch) if reconnect is not None else fetch())
                     except DownloadAbandoned as exc:
                         oplog.ops_logger.warning("download of message %s abandoned: %s", message.id, exc)
+                        kind, announced = media_kind(message), announced_size(message)
+                        oplog.ops_logger.warning(
+                            "file quarantined job_id=%s message_id=%s kind=%s size=%s", job_id,
+                            message.id, kind, announced)
                         with conn:
-                            conn.execute("INSERT OR REPLACE INTO abandoned_downloads VALUES (?, ?, ?, ?)",
-                                         (job_id, message.id, str(exc), int(time.time())))
+                            conn.execute("INSERT OR REPLACE INTO abandoned_downloads VALUES (?, ?, ?, ?, ?, ?)",
+                                         (job_id, message.id, str(exc), int(time.time()), kind, announced))
                         exc.message_id = message.id
                         limits_mod.close_overshoot(conn)  # abandoned: the permit is released
-                        raise  # the file is missing: the range stays open and the run stops
+                        continue  # quarantined: the run goes on to the files after it
                 if progress is not None:
                     progress.file_info(size)
 
                 def checkpoint(file_id: str) -> None:
+                    conn.execute("DELETE FROM abandoned_downloads WHERE job_id = ? AND message_id = ?",
+                                 (job_id, message.id))
                     conn.execute(
                         "INSERT OR IGNORE INTO processed_messages (job_id, message_id, file_id, processed_at) "
                         "VALUES (?, ?, ?, ?)",
@@ -964,6 +991,11 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
             if done != total:
                 raise ClaimLost(f"{total - done} range(s) are still open")
             await publisher.publish(final=True)
+            missing = quarantined_files(conn, job_id)
+            if missing:  # never `done` over a missing file
+                _set_job_status(conn, job_id, "partial")
+                return {"job_id": job_id, "status": "partial", "reason": quarantine_reason(missing),
+                        "quarantined": missing}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
             _set_job_status(conn, job_id, "done")
             return {"job_id": job_id, "status": "done", "reason": None}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
         except limits_mod.OutsideWindow as exc:
