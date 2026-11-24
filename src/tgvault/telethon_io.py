@@ -142,7 +142,7 @@ class _QuotaConnection(ConnectionTcpFull):
     def _init_conn(self):
         try:
             self._check()
-        except limits.QuotaExceeded:
+        except (limits.QuotaExceeded, limits.OutsideWindow):
             self._writer.close()
             raise
         super()._init_conn()
@@ -150,7 +150,7 @@ class _QuotaConnection(ConnectionTcpFull):
     def _send(self, data):
         try:
             self._check()
-        except limits.QuotaExceeded as exc:
+        except (limits.QuotaExceeded, limits.OutsideWindow) as exc:
             # Stop queued packets and Telethon's internal acknowledgments at the socket.
             raise ConnectionError(str(exc)) from exc
         super()._send(data)
@@ -451,7 +451,7 @@ class SavedSessionPool:
 
     def check_quota(self) -> None:
         if self.conn is not None:
-            limits.require_telegram(self.conn)
+            limits.require_traffic(self.conn)
 
     def storage_only(self) -> bool:
         try:

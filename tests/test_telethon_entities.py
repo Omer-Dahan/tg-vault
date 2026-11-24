@@ -89,7 +89,9 @@ async def test_cli_cannot_connect_while_another_process_holds_the_session(tmp_pa
     child = """
 import sys
 from pathlib import Path
-from tgvault import cli, login, telethon_io
+from tgvault import cli, limits, login, telethon_io
+
+limits._DEFAULTS["window_enabled"] = False
 
 class Client:
     async def connect(self):

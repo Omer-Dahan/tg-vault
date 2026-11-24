@@ -451,7 +451,7 @@ class JobManager:
 
         return archive_mod.Reconnect(base=RECONNECT_BASE_SECONDS, sleep=backoff,
                                      on_drop=dropped, on_retry=retrying, on_recovered=recovered,
-                                     quota_check=lambda: limits_mod.require_telegram(self._conn))
+                                     quota_check=lambda: limits_mod.require_traffic(self._conn))
 
     def _sync_counters(self, job: JobRecord) -> None:
         """Make the screen's range counters the index's, not a running tally."""
@@ -482,7 +482,7 @@ class JobManager:
             reconnect = self._reconnect_policy(job)
 
             async def wait_for_limit(exc):
-                if isinstance(exc, limits_mod.QuotaExceeded) and transport is not None:
+                if transport is not None:
                     try:
                         async with asyncio.timeout(JOB_CLEANUP_TIMEOUT_SECONDS):
                             await store_mod.disconnect_transport(transport)
@@ -493,9 +493,9 @@ class JobManager:
             async def wait_for_quota():
                 while True:
                     try:
-                        limits_mod.require_telegram(self._conn, settings)
+                        limits_mod.require_traffic(self._conn, settings)
                         return
-                    except limits_mod.QuotaExceeded as exc:
+                    except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
                         await wait_for_limit(exc)
 
             if job.trial:
@@ -528,7 +528,7 @@ class JobManager:
             async def backfill():
                 # Once per job, metadata only, no quota charge. It stops quietly while the
                 # quota is spent (no `wait`), so it never holds the job.
-                with suppress(limits_mod.QuotaExceeded):
+                with suppress(limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
                     await reconnect.call(transport, lambda: archive_mod.backfill_identities(
                         self._conn, transport, settings=settings))
 
@@ -566,7 +566,7 @@ class JobManager:
                                 reconnect=reconnect,
                             ))
                             return
-                        except limits_mod.QuotaExceeded as exc:
+                        except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
                             await wait_for_limit(exc)
 
                 try:
@@ -803,7 +803,11 @@ def create_app(
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     def require_telegram() -> None:
-        limits_mod.require_telegram(conn, now=wall_clock() if wall_clock else None)
+        limits_mod.require_traffic(conn, now=wall_clock() if wall_clock else None)
+
+    @app.exception_handler(limits_mod.OutsideWindow)
+    async def outside_window(_request: Request, exc: limits_mod.OutsideWindow) -> Response:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.exception_handler(limits_mod.QuotaExceeded)
     async def quota_exceeded(_request: Request, exc: limits_mod.QuotaExceeded) -> Response:
@@ -1014,7 +1018,7 @@ def create_app(
                 raise HTTPException(404, "אין תמונה ממוזערת במטמון")
             try:
                 require_telegram()
-            except limits_mod.QuotaExceeded as exc:
+            except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
                 raise HTTPException(404, "אין תמונה ממוזערת במטמון") from exc
             if transport_factory is None:
                 raise HTTPException(409, NO_SESSION_MESSAGE)

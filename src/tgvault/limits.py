@@ -282,12 +282,12 @@ def charge(conn: sqlite3.Connection, *, nbytes: int, messages: int = 1) -> None:
     conn.commit()
 
 
-def check_window(conn: sqlite3.Connection, settings: Settings) -> None:
+def check_window(conn: sqlite3.Connection, settings: Settings, *, now: datetime | None = None) -> None:
     """Raise `OutsideWindow` if the run window currently forbids work."""
-    if settings.window_enabled and not in_window(settings):
+    if settings.window_enabled and not in_window(settings, now=now):
         raise OutsideWindow(
             f"מחוץ לחלון הפעולה המותר ({settings.window_start}-{settings.window_end}). "
-            f"חלון הפעולה הבא ייפתח ב-{next_window_start(settings)}"
+            f"חלון הפעולה הבא ייפתח ב-{next_window_start(settings, now=now)}"
         )
 
 
@@ -361,11 +361,20 @@ def require_telegram(conn: sqlite3.Connection, settings: Settings | None = None,
         _exhausted(conn, day, "מכסת ההודעות היומית נוצלה: נותרו 0 הודעות")
 
 
+def require_traffic(conn: sqlite3.Connection, settings: Settings | None = None, *,
+                    now: datetime | None = None) -> None:
+    """The one gate for a Telegram request: the run window must be open and the quota unspent."""
+    now = now if now is not None else archive_clock.get()()
+    settings = settings if settings is not None else Settings.load(conn)
+    check_window(conn, settings, now=now)
+    require_telegram(conn, settings, now=now)
+
+
 @asynccontextmanager
 async def source_download(conn: sqlite3.Connection, settings: Settings, size: int, scratch):
     async with upload_lock(conn):
         now = archive_clock.get()()
-        require_telegram(conn, settings, now=now)
+        require_traffic(conn, settings, now=now)
         day = now.date()
         remaining = DOWNLOAD_BYTES_PER_DAY - _downloaded(conn, day)
 
@@ -399,7 +408,7 @@ def check_quota(conn: sqlite3.Connection, settings: Settings, *,
     if not messages:
         return
     now = archive_clock.get()()
-    require_telegram(conn, settings, now=now)
+    require_traffic(conn, settings, now=now)
     used_bytes, used_messages = usage_today(conn, now=now)
     bytes_left = max(0, settings.bytes_per_day - used_bytes)
     messages_left = max(0, settings.messages_per_day - used_messages)

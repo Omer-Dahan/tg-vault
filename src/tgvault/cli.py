@@ -187,12 +187,12 @@ async def _with_transport(transport, operation):
 def _guard_transport(transport, conn) -> None:
     set_quota_check = getattr(transport, "set_quota_check", None)
     if set_quota_check is not None:
-        set_quota_check(lambda: limits_mod.require_telegram(conn))
+        set_quota_check(lambda: limits_mod.require_traffic(conn))
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
     with closing(store.connect(args.db)) as conn:
-        limits_mod.require_telegram(conn)
+        limits_mod.require_traffic(conn)
         transport = build_transport(args)
         _guard_transport(transport, conn)
         breakdown = asyncio.run(_with_transport(transport, _scan(
@@ -291,7 +291,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print("vault is already current")
         return 0
     args.channel = _target_channel(conn)
-    limits_mod.require_telegram(conn)
+    limits_mod.require_traffic(conn)
     transport = build_transport(args)
     _guard_transport(transport, conn)
     result = asyncio.run(_with_transport(transport, upgrade_mod.upgrade_vault(
@@ -552,7 +552,8 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (CliError, crypto.PassphraseError, store.VaultAlreadyInitialized,
             manifest_mod.ManifestError, restore_mod.RestoreError, SessionBusy, SessionExpired,
-            limits_mod.Blocked, limits_mod.QuotaExceeded, upgrade_mod.UpgradeError) as exc:
+            limits_mod.Blocked, limits_mod.QuotaExceeded, limits_mod.OutsideWindow,
+            upgrade_mod.UpgradeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

@@ -62,7 +62,8 @@ def conn(tmp_path, monkeypatch):
     return store.connect(tmp_path / "index.db")
 
 
-def test_settings_defaults_on_fresh_db(conn):
+def test_settings_defaults_on_fresh_db(conn, monkeypatch):
+    monkeypatch.setitem(limits._DEFAULTS, "window_enabled", True)
     settings = limits.Settings.load(conn)
     assert settings == limits.Settings(
         delay_min_s=3.0, delay_max_s=8.0, bytes_per_day=20 * 1024 ** 3,

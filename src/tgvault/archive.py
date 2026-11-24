@@ -25,6 +25,7 @@ import os
 import re
 import socket
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import aclosing, contextmanager
@@ -89,11 +90,11 @@ _TELETHON_TRANSIENT = frozenset({
 })
 
 
-def quota_cause(exc: BaseException | None) -> limits_mod.QuotaExceeded | None:
-    """The `QuotaExceeded` behind `exc`, however Telethon wrapped or re-raised it."""
+def quota_cause(exc: BaseException | None) -> limits_mod.QuotaExceeded | limits_mod.OutsideWindow | None:
+    """The spent quota or closed window behind `exc`, however Telethon wrapped or re-raised it."""
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
-        if isinstance(exc, limits_mod.QuotaExceeded):
+        if isinstance(exc, (limits_mod.QuotaExceeded, limits_mod.OutsideWindow)):
             return exc
         seen.add(id(exc))
         exc = exc.__cause__ or exc.__context__
@@ -469,9 +470,9 @@ async def backfill_identities(conn: sqlite3.Connection, transport, *, limit: int
     for row in rows:
         while True:
             try:
-                limits_mod.require_telegram(conn, settings)
+                limits_mod.require_traffic(conn, settings)
                 break
-            except limits_mod.QuotaExceeded as exc:
+            except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow) as exc:
                 if wait is None:
                     return {"filled": filled, "unreadable": unreadable, "quota": True}
                 await wait(exc)
@@ -484,9 +485,11 @@ async def backfill_identities(conn: sqlite3.Connection, transport, *, limit: int
                 if message.id == msg_id:
                     found = message
                     break
-        except limits_mod.QuotaExceeded:
+        except (limits_mod.QuotaExceeded, limits_mod.OutsideWindow):
             raise
         except Exception:
+            if (cause := quota_cause(sys.exc_info()[1])) is not None:
+                raise cause  # the wire gate cut the request: not an unreadable message
             found = None
         identity = source_identity(found) if found is not None else None
         announced = announced_size(found) if found is not None else 0
@@ -561,11 +564,11 @@ async def wait_for_window(conn, settings: limits_mod.Settings, wait: LimitWait |
 
 
 async def _quota_messages(conn, transport, settings, source_chat, start_id, end_id, kinds):
-    limits_mod.require_telegram(conn, settings)
+    limits_mod.require_traffic(conn, settings)
     messages = transport.iter_messages(source_chat, min_id=start_id, max_id=end_id, media_kinds=kinds)
     async with aclosing(messages):
         while True:
-            limits_mod.require_telegram(conn, settings)
+            limits_mod.require_traffic(conn, settings)
             message = await anext(messages, None)
             if message is None:
                 return
@@ -575,7 +578,7 @@ async def _quota_messages(conn, transport, settings, source_chat, start_id, end_
 async def _verify_pending(conn, transport, settings, master_key, plan, progress):
     if plan is None or plan.pending_verification is None:
         return
-    limits_mod.require_telegram(conn, settings)
+    limits_mod.require_traffic(conn, settings)
     plan.verified.append(await verify_stored_file(
         conn, transport, master_key, plan.pending_verification,
         on_chunk=progress.chunk if progress is not None else None,

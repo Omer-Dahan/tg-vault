@@ -3,7 +3,7 @@ import tempfile
 
 import pytest
 
-from tgvault import dialogs, login
+from tgvault import dialogs, limits, login
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -24,6 +24,9 @@ def isolate_vault_state(test_temp_root, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.chdir(tmp_path)
+    # The run window now gates every Telegram request, so a test must not depend on the hour
+    # it runs at. A test of the window saves its own settings.
+    monkeypatch.setitem(limits._DEFAULTS, "window_enabled", False)
 
     # These paths are computed at import time, before HOME is redirected.
     monkeypatch.setattr(dialogs, "DEFAULT_STORAGE_PATH", home / ".tgvault" / "dialogs.json")
