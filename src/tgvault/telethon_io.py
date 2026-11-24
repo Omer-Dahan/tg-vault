@@ -468,7 +468,8 @@ class SavedSessionPool:
     def storage_only(self) -> bool:
         try:
             self.check_quota()
-        except limits.QuotaExceeded:
+        except (limits.QuotaExceeded, limits.OutsideWindow):
+            # The window confines the archive run; the owner's own library reads stay open.
             if not _storage_read.get():
                 raise
             return True

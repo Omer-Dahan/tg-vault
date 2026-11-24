@@ -382,6 +382,8 @@ class JobManager:
         if self._beat is not None and not self._pause_event.is_set():
             self._beat(None)
         await self._pause_event.wait()
+        # One source of truth: the gate reads the stored settings, so the wait does too.
+        vars(settings).update(vars(limits_mod.Settings.load(self._conn)))
         now = self._wall_clock()
         quota_day = (exc.day or now.date()) if isinstance(exc, limits_mod.QuotaExceeded) else None
         if isinstance(exc, limits_mod.FloodScheduled):

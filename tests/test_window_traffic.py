@@ -12,7 +12,7 @@ from test_api import (
     ArchiveClock, FakeMessage, FakeTransport, MASTER_KEY, SOURCE_CHAT, TOKEN,
     auth_headers, client_factory, conn, current_job,
 )
-from test_quota_silence import CHANNEL, Telegram, watch_events
+from test_quota_silence import CHANNEL, SOURCE_BYTES, Telegram, watch_events
 
 PAYLOAD = bytes(range(256)) * 40
 
@@ -159,3 +159,95 @@ async def test_scan_metadata_and_verification_check_the_window(conn, monkeypatch
     with pytest.raises(limits.OutsideWindow):
         await archive._verify_pending(conn, transport, settings, MASTER_KEY, plan, None)
     assert transport.requests == 0
+
+
+class RetimedTransport(ClosingTransport):
+    """The hours are changed in storage just before the first request, behind the run's back."""
+
+    def __init__(self, messages, conn, clock, new_start):
+        super().__init__(messages, conn, clock)
+        self.new_start = new_start
+        self.rejected = 0
+
+    def _request(self):
+        if self.new_start is not None:
+            limits.Settings(window_enabled=True, window_start=self.new_start, window_end="08:00",
+                            delay_min_s=0, delay_max_s=0).save(self.conn)
+            self.new_start = None
+        try:
+            super()._request()
+        except limits.OutsideWindow:
+            self.rejected += 1
+            raise
+
+
+@pytest.mark.asyncio
+async def test_changed_hours_while_running_sleep_until_the_real_opening(
+    conn, client_factory, monkeypatch,
+):
+    clock = ArchiveClock(datetime(2026, 1, 5, 5, 0))
+    monkeypatch.setattr(limits, "archive_clock", ContextVar("test_clock", default=clock))
+    limits.Settings(window_enabled=True, window_start="01:00", window_end="08:00",
+                    delay_min_s=0, delay_max_s=0).save(conn)
+    transport = RetimedTransport([FakeMessage(1, data=PAYLOAD)], conn, clock, new_start="06:00")
+    app = create_app(conn=conn, token=TOKEN, approve=True, master_key=MASTER_KEY, wall_clock=clock,
+                     transport_factory=lambda chat=None: transport)
+    manager = app.state.manager
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        await clock.wait(seconds)
+
+    monkeypatch.setattr(manager, "_sleep_for_limit", sleep)
+    async with app.router.lifespan_context(app), client_factory(app) as client:
+        response = await client.post("/api/job/start", headers=auth_headers(), json={
+            "source_chat": SOURCE_CHAT, "min_id": 1, "max_id": 1, "target_channel": CHANNEL})
+        assert response.status_code == 200
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        await asyncio.sleep(0.05)
+        job = await current_job(client)
+        assert job["status"] == "waiting"
+        assert job["resume_at"].startswith("2026-01-05T06:00")
+        # (a) one rejected attempt, one real sleep, no loop
+        assert transport.rejected == 1 and transport.requests == 0
+        assert len(sleeps) == 1 and sleeps[0] > 0
+        # (c) polling while closed sends nothing
+        assert (await client.get("/api/state", headers=auth_headers())).status_code == 200
+        assert transport.requests == 0
+
+        clock.advance(datetime(2026, 1, 5, 6, 0))  # (d) the window opens
+        await asyncio.wait_for(manager._task, 3)
+        assert (await current_job(client))["status"] == "done"
+        assert transport.requests > 0
+
+
+@pytest.mark.asyncio
+async def test_owner_plays_and_downloads_outside_the_window(
+    conn, client_factory, monkeypatch, tmp_path,
+):
+    clock = ArchiveClock(datetime(2026, 1, 5, 12, 0))
+    monkeypatch.setattr(limits, "archive_clock", ContextVar("test_clock", default=clock))
+    limits.Settings(window_enabled=False).save(conn)  # archived while the run was allowed
+    telegram = Telegram(monkeypatch, tmp_path, conn)
+    with archive._source_scratch() as source:
+        source.write_bytes(SOURCE_BYTES)
+        transport = telegram.transport()
+        try:
+            row = await store.store_file(conn, transport, source, MASTER_KEY, CHANNEL,
+                                         facts={"media_kind": "video"})
+        finally:
+            await transport.disconnect()
+    limits.Settings(window_enabled=True, window_start="01:00", window_end="08:00").save(conn)
+    app = create_app(conn=conn, token=TOKEN, master_key=MASTER_KEY, wall_clock=clock,
+                     transport_factory=telegram.transport)
+    with pytest.raises(limits.OutsideWindow):
+        limits.require_traffic(conn)  # the run really is closed
+    async with client_factory(app) as client:
+        assert (await client.get("/api/files", headers=auth_headers())).status_code == 200
+        for action in ("play", "download"):
+            ticket = await client.post(f"/api/files/{row['id']}/{action}", headers=auth_headers())
+            assert ticket.status_code == 200
+            stream = await client.get(ticket.json()["url"])
+            assert stream.status_code in (200, 206)
+            assert stream.content == SOURCE_BYTES
