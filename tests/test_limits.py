@@ -139,7 +139,7 @@ async def test_daily_quota_stops_job_and_leaves_range_resumable(conn, monkeypatc
     statuses = {row["status"] for row in conn.execute(
         "SELECT status FROM job_ranges WHERE job_id = ?", (job_id,)
     )}
-    assert statuses == {"claimed"}  # left resumable, not marked done
+    assert statuses == {"pending"}  # released by its run, resumable, not marked done
 
 
 @pytest.mark.asyncio

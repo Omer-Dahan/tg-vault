@@ -28,7 +28,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator
@@ -43,6 +43,9 @@ from .message_range import validate_scan_range
 from .verify import verify_stored_file
 
 RANGE_SIZE = 200
+# A claim not refreshed for this long belongs to a dead run and may be taken over.
+# A live run refreshes it before every message, so only a stall this long expires it.
+CLAIM_LEASE_S = 30 * 60
 # A first trial run stops after this many files; every run re-reads its first
 # files from the storage channel before trusting the rest.
 TRIAL_FILE_LIMIT = 3
@@ -264,20 +267,34 @@ def last_completed_id(conn: sqlite3.Connection, job_id: str) -> int | None:
     return row["m"] if row is not None else None
 
 
-def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str) -> None:
-    """Put any range still 'claimed' back to 'pending'.
+def _requeue_stale_claims(conn: sqlite3.Connection, job_id: str, owner: str | None = None,
+                          lease_s: int = CLAIM_LEASE_S) -> None:
+    """Put back to 'pending' the claimed ranges this run may release.
 
-    A range only reaches 'done' via `complete_range`, called after it fully
-    finishes. If a previous run died mid-range, that range is left 'claimed'
-    forever otherwise; resuming must reclaim it so its unfinished messages get
-    another pass.
+    A range is released only when it belongs to `owner` (this run giving up its own)
+    or when its claim is older than the lease (its run died). A range claimed by a
+    live run is never touched, so two runs on one job do not take each other's work.
+    No sibling project has cross-process ownership; this lease design is local.
     """
+    now = int(time.time())
     conn.execute(
         "UPDATE job_ranges SET status = 'pending', claimed_by = NULL, updated_at = ? "
-        "WHERE job_id = ? AND status = 'claimed'",
-        (int(time.time()), job_id),
+        "WHERE job_id = ? AND status = 'claimed' AND (claimed_by = ? OR updated_at < ?)",
+        (now, job_id, owner, now - lease_s),
     )
     conn.commit()
+
+
+def touch_claim(conn: sqlite3.Connection, job_id: str, start_id: int, worker_id: str) -> None:
+    """Refresh the lease of a range this run owns; ClaimLost when it no longer does."""
+    cur = conn.execute(
+        "UPDATE job_ranges SET updated_at = ? "
+        "WHERE job_id = ? AND start_id = ? AND status = 'claimed' AND claimed_by = ?",
+        (int(time.time()), job_id, start_id, worker_id),
+    )
+    conn.commit()
+    if cur.rowcount != 1:
+        raise ClaimLost(f"range {start_id} is no longer claimed by this run")
 
 
 def reconcile_ranges(conn: sqlite3.Connection, job_id: str) -> None:
@@ -600,6 +617,8 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
     await _verify_pending(conn, transport, settings, master_key, plan, progress)
     skipped = 0
     start_id, end_id = range_row["start_id"], range_row["end_id"]
+    owner = range_row["claimed_by"]
+    touch_claim(conn, job_id, range_row["start_id"], owner)
     if progress is not None:
         progress.range_started(start_id, end_id)
     # Continue after the last completed message: nothing before it is listed,
@@ -623,6 +642,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
         async for message in messages:
             if message.id < start_id or message.id > end_id:
                 continue
+            touch_claim(conn, job_id, range_row["start_id"], owner)
             if not _is_wanted(message, sender_id, kinds):
                 continue
 
@@ -759,7 +779,7 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
     limits_mod.ensure_schema(conn)
     worker_id = worker_id or f"worker:{uuid.uuid4().hex}"
     ensure_ranges(conn, job_id, min_id=min_id, max_id=max_id, range_size=range_size)
-    _requeue_stale_claims(conn, job_id)
+    _requeue_stale_claims(conn, job_id, worker_id)
     reconcile_ranges(conn, job_id)
     last_done = last_completed_id(conn, job_id)
     resumed_from = last_done + 1 if last_done is not None else None
@@ -772,46 +792,52 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
         return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
 
     try:
-        _set_job_status(conn, job_id, "running")
-        # Once per job, bounded, metadata only: protect files indexed before identities
-        # existed. It stops quietly while the quota is spent (no `wait`), so it never
-        # holds the job; the scan below then reports the quota itself.
-        await backfill_identities(conn, transport, settings=settings)
-        publisher = ManifestPublisher(conn, transport, target_channel, settings, master_key)
-        while True:
-            range_row = claim_range(conn, job_id, worker_id)
-            if range_row is None:
-                break
-            async def process() -> int:
-                return await _process_range(
-                    conn, transport, job_id, range_row,
-                    source_chat=source_chat, target_channel=target_channel,
-                    master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
-                    reconnect=reconnect,
-                )
+        try:
+            _set_job_status(conn, job_id, "running")
+            # Once per job, bounded, metadata only: protect files indexed before identities
+            # existed. It stops quietly while the quota is spent (no `wait`), so it never
+            # holds the job; the scan below then reports the quota itself.
+            await backfill_identities(conn, transport, settings=settings)
+            publisher = ManifestPublisher(conn, transport, target_channel, settings, master_key)
+            while True:
+                range_row = claim_range(conn, job_id, worker_id)
+                if range_row is None:
+                    break
+                async def process() -> int:
+                    return await _process_range(
+                        conn, transport, job_id, range_row,
+                        source_chat=source_chat, target_channel=target_channel,
+                        master_key=master_key, sender_id=sender_id, settings=settings, publisher=publisher,
+                        reconnect=reconnect,
+                    )
 
-            skipped_total += await (reconnect.call(transport, process) if reconnect is not None
-                                    else process())
-            if not complete_range(conn, job_id, range_row["start_id"], worker_id):
-                raise ClaimLost(f"range {range_row['start_id']} could not be closed")
+                skipped_total += await (reconnect.call(transport, process) if reconnect is not None
+                                        else process())
+                if not complete_range(conn, job_id, range_row["start_id"], worker_id):
+                    raise ClaimLost(f"range {range_row['start_id']} could not be closed")
 
-        done, total = range_counts(conn, job_id)
-        if done != total:
-            raise ClaimLost(f"{total - done} range(s) are still open")
-        await publisher.publish(final=True)
-        _set_job_status(conn, job_id, "done")
-        return {"job_id": job_id, "status": "done", "reason": None}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
-    except limits_mod.OutsideWindow as exc:
-        return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
-    except limits_mod.QuotaExceeded as exc:
-        return {"job_id": job_id, "status": "quota", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
-    except ClaimLost as exc:
-        _requeue_stale_claims(conn, job_id)
-        _set_job_status(conn, job_id, "error")
-        return {"job_id": job_id, "status": "error", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
-    except limits_mod.Blocked as exc:
-        _set_job_status(conn, job_id, "blocked")
-        return {"job_id": job_id, "status": "blocked", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+            done, total = range_counts(conn, job_id)
+            if done != total:
+                raise ClaimLost(f"{total - done} range(s) are still open")
+            await publisher.publish(final=True)
+            _set_job_status(conn, job_id, "done")
+            return {"job_id": job_id, "status": "done", "reason": None}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+        except limits_mod.OutsideWindow as exc:
+            return {"job_id": job_id, "status": "waiting", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+        except limits_mod.QuotaExceeded as exc:
+            return {"job_id": job_id, "status": "quota", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+        except ClaimLost as exc:
+            _requeue_stale_claims(conn, job_id, worker_id)
+            _set_job_status(conn, job_id, "error")
+            return {"job_id": job_id, "status": "error", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+        except limits_mod.Blocked as exc:
+            _set_job_status(conn, job_id, "blocked")
+            return {"job_id": job_id, "status": "blocked", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+    finally:
+        # Whatever ended this run, the ranges it still holds go back; a killed process
+        # cannot do this, which is what the lease is for.
+        with suppress(Exception):
+            _requeue_stale_claims(conn, job_id, worker_id)
 
 
 def _resumed(resumed_from: int | None) -> dict[str, int]:
