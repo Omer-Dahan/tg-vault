@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from tgvault import api, chunker, limits, store
+from tgvault import api, chunker, limits, store, telethon_io
 from tgvault.api import JobManager
 
 MASTER_KEY = b"\x66" * 32
@@ -455,3 +455,55 @@ async def test_an_unresolvable_peer_still_ends_the_job(conn):
     transport.download_media_to = missing
     manager = await run_to_the_end(conn, transport)
     assert manager.snapshot()["job"]["status"] == "error"
+
+
+# --- planned waits never trip the watchdog -----------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_pause_in_a_backoff_longer_than_the_watchdog_stays_paused(conn, monkeypatch):
+    monkeypatch.setattr(api, "JOB_IDLE_TIMEOUT_SECONDS", 0.15)
+    transport = FlakyTransport(documents())
+    manager = _backing_off_manager(conn, monkeypatch, transport)
+    await _until(lambda: manager.snapshot()["job"]["status"] == "waiting")
+    manager.pause()
+    await asyncio.sleep(0.6)  # four times the watchdog timeout
+    assert manager.snapshot()["job"]["status"] == "paused"
+    assert not manager._task.done()
+    manager.resume()
+    await asyncio.wait_for(manager._task, DEADLINE)
+    assert_archived_once(conn, transport, manager)
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_the_session_lease_is_not_a_stall(conn, monkeypatch):
+    monkeypatch.setattr(api, "JOB_IDLE_TIMEOUT_SECONDS", 0.1)
+    transport = FlakyTransport(documents())
+    lock = asyncio.Lock()
+    await lock.acquire()  # another operation holds the session lease
+    original = transport.iter_messages
+
+    async def queued_behind_the_lease(*args, **kwargs):
+        if lock.locked() and not kwargs.get("search"):
+            asyncio.get_running_loop().call_later(0.4, lock.release)  # four times the timeout
+        async with telethon_io.waiting_for_lease(lock):
+            pass
+        async for m in original(*args, **kwargs):
+            yield m
+
+    transport.iter_messages = queued_behind_the_lease
+    manager = await run_to_the_end(conn, transport)
+    assert_archived_once(conn, transport, manager)
+
+
+@pytest.mark.asyncio
+async def test_a_genuine_stall_still_ends_the_job(conn, monkeypatch):
+    monkeypatch.setattr(api, "JOB_IDLE_TIMEOUT_SECONDS", 0.1)
+    transport = FlakyTransport(documents())
+
+    async def hang(message_id, path):
+        await asyncio.sleep(30)
+
+    transport.download_media_to = hang
+    manager = await run_to_the_end(conn, transport)
+    job = manager.snapshot()["job"]
+    assert job["status"] == "error" and job["error"]

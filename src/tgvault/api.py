@@ -262,8 +262,8 @@ class JobManager:
 
     def _publish(self) -> None:
         # Any visible progress (a step, a chunk) proves the run is alive.
-        if self._beat is not None:
-            self._beat(0)
+        if self._beat is not None and not self._reconnecting:
+            self._beat(0)  # a planned backoff is never re-armed by a pause or a status change
         snap = self.snapshot()
         for queue in self._subscribers:
             queue.put_nowait(snap)

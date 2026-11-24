@@ -432,6 +432,18 @@ class SavedSessionClient:
                 yield dialog
 
 
+@asynccontextmanager
+async def waiting_for_lease(lock: asyncio.Lock) -> AsyncIterator[None]:
+    """Take `lock`; time queued behind another holder is a planned wait, not a Telegram stall."""
+    progress = limits.telegram_progress.get()
+    if progress is not None and lock.locked():
+        progress(None)
+    async with lock:
+        if progress is not None:
+            progress(0)
+        yield
+
+
 class SavedSessionPool:
     """Own saved clients and their leases on the server's event loop."""
 
@@ -465,7 +477,7 @@ class SavedSessionPool:
     async def connect(self, path: Path, settings: Settings | None) -> tuple[SavedSessionClient, float]:
         self._check_loop()
         path = path.resolve()
-        async with self._lock:
+        async with waiting_for_lease(self._lock):
             storage_only = self.storage_only()
             saved = self._clients.get(path)
             if saved is not None:
