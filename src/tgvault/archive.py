@@ -75,6 +75,11 @@ CREATE TABLE IF NOT EXISTS abandoned_downloads (
     at              INTEGER NOT NULL,
     PRIMARY KEY (job_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS pending_verifications (
+    job_id          TEXT NOT NULL,
+    file_id         TEXT NOT NULL,
+    PRIMARY KEY (job_id, file_id)
+);
 """
 
 LimitWait = Callable[[limits_mod.OutsideWindow | limits_mod.QuotaExceeded], Awaitable[None]]
@@ -87,7 +92,16 @@ RESUME_ALIGN = 512 * 1024  # a resumed request must start on a part boundary
 
 
 class DownloadAbandoned(RuntimeError):
-    """A file's download kept ending with nothing gained; the run goes on without it."""
+    """A file's download kept ending with nothing gained; the run stops with its range open.
+
+    Like InfiDrive, which never serves a blob unless every chunk was read whole, a run never
+    calls itself done with a file missing."""
+    message_id: int | None = None
+
+
+def abandoned_reason(exc: "DownloadAbandoned") -> str:
+    return (f"הורדת הקובץ (הודעה {exc.message_id}) נתקעה שוב ושוב ללא התקדמות. "
+            "הגיבוי נעצר והטווח נשאר פתוח; ההמשך ינסה את הקובץ מחדש.")
 
 
 class ClaimLost(RuntimeError):
@@ -617,15 +631,31 @@ async def _quota_messages(conn, transport, settings, source_chat, start_id, end_
             yield message
 
 
-async def _verify_pending(conn, transport, settings, master_key, plan, progress):
-    if plan is None or plan.pending_verification is None:
+async def _verify_pending(conn, transport, settings, master_key, plan, progress, job_id=None):
+    if plan is None:
+        return
+    if plan.pending_verification is None and job_id is not None:
+        # A verification a stopped run never finished (or failed) is owed again: the file is
+        # already recorded, so nothing else would ever check it.
+        owed = conn.execute(
+            "SELECT f.* FROM pending_verifications v JOIN files f ON f.id = v.file_id "
+            "WHERE v.job_id = ? LIMIT 1", (job_id,)).fetchone()
+        if owed is not None:
+            plan.pending_verification = dict(owed)
+    if plan.pending_verification is None:
         return
     limits_mod.require_traffic(conn, settings)
+    row = plan.pending_verification
     plan.verified.append(await verify_stored_file(
-        conn, transport, master_key, plan.pending_verification,
+        conn, transport, master_key, row,
         on_chunk=progress.chunk if progress is not None else None,
     ))
     plan.pending_verification = None
+    if job_id is not None:
+        with conn:
+            conn.execute("DELETE FROM pending_verifications WHERE job_id = ? AND file_id = ?",
+                         (job_id, row["id"]))
+        await _verify_pending(conn, transport, settings, master_key, plan, progress, job_id)
 
 
 async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
@@ -639,7 +669,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           reconnect: Reconnect | None = None) -> int:
     """Process one range; returns how many messages were skipped as already archived."""
     limits_mod.close_overshoot(conn)  # one left open by a run that died is stale
-    await _verify_pending(conn, transport, settings, master_key, plan, progress)
+    await _verify_pending(conn, transport, settings, master_key, plan, progress, job_id)
     skipped = 0
     start_id, end_id = range_row["start_id"], range_row["end_id"]
     owner = range_row["claimed_by"]
@@ -728,9 +758,8 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                         with conn:
                             conn.execute("INSERT OR REPLACE INTO abandoned_downloads VALUES (?, ?, ?, ?)",
                                          (job_id, message.id, str(exc), int(time.time())))
-                        if progress is not None:
-                            progress.file_skipped()
-                        continue
+                        exc.message_id = message.id
+                        raise  # the file is missing: the range stays open and the run stops
                 if progress is not None:
                     progress.file_info(size)
 
@@ -779,7 +808,10 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 plan.files_done += 1
                 if plan.needs_verify:
                     plan.pending_verification = row
-                    await _verify_pending(conn, transport, settings, master_key, plan, progress)
+                    with conn:
+                        conn.execute("INSERT OR IGNORE INTO pending_verifications VALUES (?, ?)",
+                                     (job_id, row["id"]))
+                    await _verify_pending(conn, transport, settings, master_key, plan, progress, job_id)
             if progress is not None:
                 progress.file_done(size)
                 progress.step("manifest")
@@ -876,6 +908,10 @@ async def run_job(conn: sqlite3.Connection, transport, *, job_id: str, source_ch
             _requeue_stale_claims(conn, job_id, worker_id)
             _set_job_status(conn, job_id, "error")
             return {"job_id": job_id, "status": "error", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
+        except DownloadAbandoned as exc:
+            _requeue_stale_claims(conn, job_id, worker_id)
+            _set_job_status(conn, job_id, "error")
+            return {"job_id": job_id, "status": "error", "reason": abandoned_reason(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}
         except limits_mod.Blocked as exc:
             _set_job_status(conn, job_id, "blocked")
             return {"job_id": job_id, "status": "blocked", "reason": str(exc)}|_resumed(resumed_from)|{"skipped_archived": skipped_total}

@@ -590,6 +590,10 @@ class JobManager:
         except verify_mod.FileVerifyError as exc:
             logger.error("Job %s: %s", job.id, exc)
             status, reason = "error", f'אימות הקובץ "{exc.filename}" מערוץ האחסון נכשל. הגיבוי נעצר.'
+        except archive_mod.DownloadAbandoned as exc:
+            archive_mod._requeue_stale_claims(self._conn, job.id, "api")
+            logger.error("Job %s: %s", job.id, exc)
+            status, reason = "error", archive_mod.abandoned_reason(exc)
         except login_mod.SessionExpired as exc:
             archive_mod._requeue_stale_claims(self._conn, job.id, "api")
             status, reason = "session_expired", str(exc)

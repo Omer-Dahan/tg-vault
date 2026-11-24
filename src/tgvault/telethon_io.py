@@ -568,6 +568,8 @@ class TelethonTransport:
                  session_pool: SavedSessionPool | None = None, session_path: Path | None = None,
                  settings: Settings | None = None) -> None:
         self._client = client
+        self._partials: dict[int, tuple] = {}  # message id -> identity of the source of its partial bytes
+        self._charged: dict[int, dict[int, int]] = {}  # message id -> parts already charged
         self._session_guard = saved_session.guard if saved_session is not None else nullcontext
         self._channel = channel
         self._chat = chat
@@ -762,9 +764,22 @@ class TelethonTransport:
                 if check_size is not None and size is not None:
                     check_size(size)
                 strategy = choose_strategy(size, bool(getattr(message, "document", None)))
+                # A resume is only sound if the source is provably the same file as the one the
+                # first bytes came from; otherwise the prefix is dropped and the file starts over.
+                fingerprint = (getattr(getattr(message, "document", None), "id", None), size,
+                               getattr(message, "edit_date", None))
+                if offset and (None in fingerprint[:2] or self._partials.get(message_id) != fingerprint):
+                    ops_logger.warning("message_id=%s changed or unproven between attempts; restarting", message_id)
+                    offset = 0
+                    self._charged.pop(message_id, None)
+                    with path.open("r+b") as output:
+                        output.truncate(0)
+                self._partials[message_id] = fingerprint
                 if strategy == "parallel":
                     await download_ranges(self._segment_fetcher(message), size, path,
-                                          label=f"message_id={message_id}", start=offset)
+                                          label=f"message_id={message_id}", start=offset,
+                                          charged=self._charged.setdefault(message_id, {}))
+                    self._charged.pop(message_id, None)  # whole: nothing is owed again
                     return
                 if offset:
                     with path.open("r+b") as output:

@@ -30,6 +30,7 @@ async def test_download_leaves_bytes_on_scratch_path(tmp_path, kind):
     data = kind.encode() * 5000
     transport = object.__new__(TelethonTransport)
     transport._chat = 1
+    transport._partials, transport._charged = {}, {}
     transport._client = LiveLikeClient({7: data})
 
     async def noop(*a, **k):

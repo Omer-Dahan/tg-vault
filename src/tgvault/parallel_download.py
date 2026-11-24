@@ -63,13 +63,19 @@ FetchSegment = Callable[[int, int], AsyncIterator[bytes]]
 
 async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
                           part_size: int = PART_SIZE, parts_per_segment: int = PARTS_PER_SEGMENT,
-                          workers: int = WORKERS, label: str = "", start: int = 0) -> float:
+                          workers: int = WORKERS, label: str = "", start: int = 0,
+                          charged: dict[int, int] | None = None) -> float:
     """Write `size` bytes to `path` using concurrent segment fetches; return bytes/second.
 
     `start` (a part boundary) continues a cut download: the bytes before it are already in
     `path` and are neither fetched nor rewritten. When this raises, the file is cut back to the
     contiguous prefix that is whole, so the next call can resume from its size.
+
+    `charged` maps a part index to the absolute end of the bytes already counted against the
+    quota; pass the same dict to every attempt at one file so a part cut off and fetched again
+    is not charged twice.
     """
+    charged = {} if charged is None else charged
     segment_size = part_size * parts_per_segment
     start = start // part_size * part_size
     offsets = ([start] if start < size else []) + [o for o in range(0, size, segment_size) if o > start]
@@ -90,7 +96,7 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
             except asyncio.QueueEmpty:
                 return
             end = ends[offset]
-            position = high = offset
+            position = offset
             for _attempt in range(SEGMENT_ATTEMPTS):
                 # Ask again only for the parts still missing, from a part boundary.
                 start = offset + (position - offset) // part_size * part_size
@@ -102,8 +108,10 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
                         break
                     written = _write_all(fd, chunk, position)
                     position += written
-                    fresh = max(0, position - max(high, position - written))  # a rewrite is not new traffic
-                    high = max(high, position)
+                    index = (position - written) // part_size
+                    seen = charged.get(index, 0)  # a part fetched again is not new traffic
+                    fresh = max(0, position - max(position - written, seen))
+                    charged[index] = max(seen, position)
                     received += fresh
                     limits.note_written(fresh)
                 if position >= end:
