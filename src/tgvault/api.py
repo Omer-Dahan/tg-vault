@@ -425,8 +425,11 @@ class JobManager:
                 archive_mod._set_job_status(self._conn, job.id, "waiting")
                 job.status = "waiting"
             job.resume_at = (datetime.now().astimezone() + timedelta(seconds=delay)).isoformat(timespec="seconds")
-            job.wait_reason = (f"החיבור לטלגרם נותק ({type(exc).__name__}). "
-                               f"מתחבר מחדש, ניסיון {failures}.")
+            if isinstance(exc, login_mod.SessionBusy):
+                job.wait_reason = f"תהליך אחר משתמש בהתחברות לטלגרם. ממתין לשחרור, ניסיון {failures}."
+            else:
+                job.wait_reason = (f"החיבור לטלגרם נותק ({type(exc).__name__}). "
+                                   f"מתחבר מחדש, ניסיון {failures}.")
             self._publish()
 
         def recovered() -> None:
@@ -525,7 +528,8 @@ class JobManager:
                 # Once per job, metadata only, no quota charge. It stops quietly while the
                 # quota is spent (no `wait`), so it never holds the job.
                 with suppress(limits_mod.QuotaExceeded):
-                    await archive_mod.backfill_identities(self._conn, transport, settings=settings)
+                    await reconnect.call(transport, lambda: archive_mod.backfill_identities(
+                        self._conn, transport, settings=settings))
 
             if not await self._run_range(backfill):
                 self._finish_stopped(job)
@@ -588,7 +592,12 @@ class JobManager:
             status, reason = "blocked", str(exc)
         except TimeoutError:
             archive_mod._requeue_stale_claims(self._conn, job.id)
-            status, reason = "error", self._stall_message()
+            if self._reconnecting or job.status == "waiting":
+                # The watchdog fired while the run was only waiting (lease, reconnect, limit):
+                # that is not a Telegram stall, and the checkpoint is kept for a resume.
+                status, reason = "interrupted", None
+            else:
+                status, reason = "error", self._stall_message()
         except Exception as exc:  # noqa: BLE001 - surfaced to clients via job.error
             logger.exception("Job %s failed", job.id)
             archive_mod._requeue_stale_claims(self._conn, job.id)

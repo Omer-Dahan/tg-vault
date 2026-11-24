@@ -57,7 +57,7 @@ async def test_lost_reply_yields_one_message_one_charge_and_a_cut_download_charg
     before = conn.execute("SELECT COALESCE(SUM(bytes), 0) FROM download_daily").fetchone()[0]
     assert before == len(data)  # the archive run charged its one download
     size = 64 * 1024 * 1024
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ConnectionError):
         async with limits.source_download(conn, settings, size, scratch):
             await parallel_download.download_ranges(
                 fetch, size, scratch, part_size=32 * 1024 * 1024, parts_per_segment=1, workers=2)

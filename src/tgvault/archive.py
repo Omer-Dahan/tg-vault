@@ -35,6 +35,7 @@ from typing import Any, Awaitable, Callable, Iterator
 from . import chunker, crypto, oplog
 from . import limits as limits_mod
 from . import store as store_mod
+from .login import SessionBusy
 from .manifest import ManifestPublisher
 from .progress import ProgressTracker
 from .message_range import validate_scan_range
@@ -117,6 +118,8 @@ def is_transient(exc: BaseException) -> bool:
         return False
     if isinstance(exc, ValueError) and _RETRY_EXHAUSTED.match(str(exc)):
         return True  # Telethon gave up after N failed attempts: a transport fault, not a bad request
+    if isinstance(exc, SessionBusy):
+        return True  # another process holds the session lease; it clears, so wait and retry
     if isinstance(exc, (ConnectionError, TimeoutError, EOFError, socket.gaierror)):
         return True  # EOFError covers asyncio.IncompleteReadError
     if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:

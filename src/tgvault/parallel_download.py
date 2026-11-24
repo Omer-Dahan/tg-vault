@@ -50,6 +50,13 @@ def _write_all(fd: int, chunk: bytes, position: int) -> int:
     return done
 
 
+SEGMENT_ATTEMPTS = 3
+
+
+class ShortDownload(ConnectionError):
+    """A segment kept ending early; a new connection and a retry can cure it."""
+
+
 # (offset, parts) -> the consecutive parts starting at offset, one bytes object each
 FetchSegment = Callable[[int, int], AsyncIterator[bytes]]
 
@@ -75,18 +82,28 @@ async def download_ranges(fetch: FetchSegment, size: int, path: Path, *,
             except asyncio.QueueEmpty:
                 return
             end = min(offset + segment_size, size)
-            position = offset
-            parts = -(-(end - offset) // part_size)
-            async for chunk in fetch(offset, parts):
-                chunk = chunk[: end - position]
-                if not chunk:
+            position = high = offset
+            for _attempt in range(SEGMENT_ATTEMPTS):
+                # Ask again only for the parts still missing, from a part boundary.
+                start = offset + (position - offset) // part_size * part_size
+                position = start
+                parts = -(-(end - start) // part_size)
+                async for chunk in fetch(start, parts):
+                    chunk = chunk[: end - position]
+                    if not chunk:
+                        break
+                    written = _write_all(fd, chunk, position)
+                    position += written
+                    fresh = max(0, position - max(high, position - written))  # a rewrite is not new traffic
+                    high = max(high, position)
+                    received += fresh
+                    limits.note_written(fresh)
+                if position >= end:
                     break
-                written = _write_all(fd, chunk, position)
-                position += written
-                received += written
-                limits.note_written(written)
+                log.warning("download %s segment at %d ended at %d, expected %d; retrying the rest",
+                            label, offset, position, end)
             if position != end:
-                raise RuntimeError(f"short download: segment at {offset} ended at {position}, expected {end}")
+                raise ShortDownload(f"short download: segment at {offset} ended at {position}, expected {end}")
 
     try:
         tasks = [asyncio.create_task(worker()) for _ in range(max(1, min(workers, len(offsets))))]

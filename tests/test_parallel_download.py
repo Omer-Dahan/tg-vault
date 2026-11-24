@@ -43,7 +43,7 @@ async def test_workers_bound_concurrency(tmp_path):
 async def test_short_segment_fails(tmp_path):
     async def fetch(offset, parts):
         yield b"x" * 10
-    with pytest.raises(RuntimeError, match="short download"):
+    with pytest.raises(ConnectionError, match="short download"):
         await download_ranges(fetch, PART * 3, tmp_path / "f", part_size=PART, workers=2)
 
 
