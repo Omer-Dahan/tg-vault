@@ -479,7 +479,11 @@ class JobManager:
 
             async def wait_for_limit(exc):
                 if isinstance(exc, limits_mod.QuotaExceeded) and transport is not None:
-                    await store_mod.disconnect_transport(transport)
+                    try:
+                        async with asyncio.timeout(JOB_CLEANUP_TIMEOUT_SECONDS):
+                            await store_mod.disconnect_transport(transport)
+                    except Exception:  # noqa: BLE001 - a failed cleanup must not turn a quota stop into an error
+                        logger.warning("Closing the connection for the quota wait failed", exc_info=True)
                 await self._wait_for_limit(exc, settings)
 
             async def wait_for_quota():

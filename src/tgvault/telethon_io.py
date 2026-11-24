@@ -157,6 +157,7 @@ class _QuotaConnection(ConnectionTcpFull):
 
 
 class TelegramClient(BaseTelegramClient):
+    _sender_dropped = False
     def __init__(self, session: StringSession, api_id: int, api_hash: str, *,
                  settings: Settings | None = None) -> None:
         self.quota_check = None
@@ -170,6 +171,8 @@ class TelegramClient(BaseTelegramClient):
 
     async def _with_flood_policy(self, operation):
         async def request():
+            if self._sender_dropped:
+                await self._reconnect_sender()
             try:
                 return await operation()
             except PeerFloodError as exc:
@@ -182,6 +185,8 @@ class TelegramClient(BaseTelegramClient):
             except InvalidBufferError as exc:
                 if getattr(exc, "code", None) != 429:
                     raise
+                # Telethon drops the sender before it hands over a 429.
+                self._sender_dropped = True
                 raise limits.FloodWait(TRANSPORT_FLOOD_SECONDS) from exc
             except MultiError as exc:
                 # Some requests in a batch may already have succeeded.
@@ -190,6 +195,12 @@ class TelegramClient(BaseTelegramClient):
                 raise
 
         return await self.flood_policy.call(request)
+
+    async def _reconnect_sender(self):
+        self._sender_dropped = False
+        with suppress(Exception):
+            await _disconnect(self)
+        await BaseTelegramClient.connect(self)
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
         # Retry the same RPC, preserving upload IDs, pagination and download offsets.

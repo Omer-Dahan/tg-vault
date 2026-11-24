@@ -165,6 +165,7 @@ class FloodPolicy:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.wait_seconds = 0.0
+        self._waited = 0.0  # one flood budget, kept across retries that fail on the transport
         self._pacing_lock = Lock()
 
     async def pace(self) -> None:
@@ -177,14 +178,16 @@ class FloodPolicy:
                 await asyncio.sleep(delay)
 
     async def call(self, operation: Callable[[], Awaitable[T]]) -> T:
-        waited = 0.0
         while True:
             try:
-                return await operation()
+                result = await operation()
+                self._waited = 0.0
+                return result
             except FloodWait as exc:
                 seconds = max(1, exc.seconds)
                 ceiling = self.settings.flood_wait_max_s
-                if waited + seconds > ceiling:
+                if self._waited + seconds > ceiling:
+                    self._waited = 0.0
                     raise Blocked(
                         f"טלגרם דורשת המתנה של {seconds:g} שניות. "
                         f"סך ההמתנה לבקשה יחרוג מהמגבלה של {ceiling} שניות. "
@@ -196,13 +199,19 @@ class FloodPolicy:
                     if progress is not None:
                         progress(seconds)
                     await asyncio.sleep(seconds)
-                waited += seconds
+                self._waited += seconds
                 self.wait_seconds += seconds
             except PeerFloodError as exc:
+                self._waited = 0.0
                 raise Blocked(
                     "טלגרם הגבילה את הפעילות מול יעד (PeerFlood). "
                     "הריצה נעצרה. יש לבדוק את מצב החשבון לפני שמנסים להמשיך."
                 ) from exc
+            except (ConnectionError, TimeoutError, EOFError):
+                raise  # a transport fault: the caller reconnects and the same budget carries on
+            except BaseException:
+                self._waited = 0.0
+                raise
 
 
 def _parse_time(value: str) -> dt_time:
