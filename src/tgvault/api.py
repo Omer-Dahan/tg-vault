@@ -796,6 +796,8 @@ def create_app(
                     await app.state.login_manager.close()
 
     app = FastAPI(title="tgvault control API", lifespan=lifespan)
+    # Set when the server is told to stop; open SSE streams end on it so uvicorn can drain.
+    app.state.stopping = asyncio.Event()
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -1317,11 +1319,21 @@ def create_app(
     @app.get("/api/events")
     async def events(_: None = Depends(check_token)):
         queue = manager.subscribe()
+        stopping: asyncio.Event = app.state.stopping
 
         async def gen() -> Any:
             try:
-                while True:
-                    snap = await queue.get()
+                while not stopping.is_set():
+                    getter = asyncio.ensure_future(queue.get())
+                    stopper = asyncio.ensure_future(stopping.wait())
+                    try:
+                        await asyncio.wait({getter, stopper}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        getter.cancel()
+                        stopper.cancel()
+                    if not getter.done() or getter.cancelled():
+                        break
+                    snap = getter.result()
                     yield f"data: {json.dumps(snap)}\n\n"
             finally:
                 manager.unsubscribe(queue)
@@ -1338,4 +1350,9 @@ def serve(app: FastAPI, *, host: str = "0.0.0.0", port: int = 8765) -> None:
     """Run the API with uvicorn. Default host covers both 127.0.0.1 and the LAN."""
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port)
+    class StoppingServer(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            app.state.stopping.set()
+            super().handle_exit(sig, frame)
+
+    StoppingServer(uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=5)).run()
