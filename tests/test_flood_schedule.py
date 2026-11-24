@@ -83,3 +83,85 @@ async def test_peer_flood_still_blocks(tmp_path, monkeypatch):
         job = manager.snapshot()["job"]
         assert job["status"] == "blocked"
         assert job["resume_at"] is None
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_settings_save_before_resume_at_sends_nothing_and_keeps_deadline(tmp_path, monkeypatch):
+    start = datetime(2026, 1, 5, 2, 0)
+    clock = ArchiveClock(start)
+    with store.connect(tmp_path / "vault.db") as conn:
+        manager, sender = build(conn, [wait(900), []], clock, monkeypatch)
+        manager.start(source_chat=4, target_channel=5, min_id=1, max_id=1)
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        before = manager.snapshot()["job"]["resume_at"]
+        sent = len(sender.requests)
+
+        manager.settings_changed()  # a settings save wakes the sleeper
+        clock.advance(start + timedelta(seconds=10))
+        await _settle()
+        job = manager.snapshot()["job"]
+        assert len(sender.requests) == sent
+        assert job["status"] == "waiting" and job["resume_at"] == before
+        assert conn.execute("SELECT status FROM jobs").fetchone()["status"] == "waiting"
+
+        clock.advance(start + timedelta(seconds=901))
+        await asyncio.wait_for(manager._task, 3)
+        assert manager.snapshot()["job"]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_restart_restores_the_flood_deadline(tmp_path, monkeypatch):
+    start = datetime(2026, 1, 5, 2, 0)
+    clock = ArchiveClock(start)
+    with store.connect(tmp_path / "vault.db") as conn:
+        manager, sender = build(conn, [wait(900), []], clock, monkeypatch)
+        manager.start(source_chat=4, target_channel=5, min_id=1, max_id=1)
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        manager._task.cancel()  # the process dies mid-wait
+        await asyncio.gather(manager._task, return_exceptions=True)
+        manager.runs.release(4)
+
+        clock.waiting.clear()
+        clock.advance(start + timedelta(seconds=60))
+        clock.advanced.clear()
+        reborn, _ = build(conn, [[]], clock, monkeypatch)
+        sent = len(sender.requests)
+        reborn.recover_unlocked()
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        job = reborn.snapshot()["job"]
+        assert job["status"] == "waiting"
+        assert datetime.fromisoformat(job["resume_at"]).replace(tzinfo=None) == start + timedelta(seconds=900)
+        assert len(sender.requests) == sent
+
+        clock.advance(start + timedelta(seconds=901))
+        await asyncio.wait_for(reborn._task, 3)
+        assert reborn.snapshot()["job"]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_wake_after_the_window_closed_waits_for_the_next_opening(tmp_path, monkeypatch):
+    start = datetime(2026, 1, 5, 7, 50)
+    clock = ArchiveClock(start)
+    with store.connect(tmp_path / "vault.db") as conn:
+        manager, sender = build(conn, [wait(900), []], clock, monkeypatch)
+        manager.start(source_chat=4, target_channel=5, min_id=1, max_id=1)
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        sent = len(sender.requests)
+        opening = datetime(2026, 1, 6, 1, 0)
+        assert datetime.fromisoformat(manager.snapshot()["job"]["resume_at"]).replace(tzinfo=None) == opening
+
+        clock.waiting.clear()
+        clock.advance(datetime(2026, 1, 5, 12, 0))  # woken past the deadline, window closed
+        await asyncio.wait_for(clock.waiting.wait(), 3)
+        job = manager.snapshot()["job"]
+        assert job["status"] == "waiting"
+        assert datetime.fromisoformat(job["resume_at"]).replace(tzinfo=None) == opening
+        assert len(sender.requests) == sent
+        clock.advance(opening + timedelta(seconds=1))
+        await asyncio.wait_for(manager._task, 3)
+        assert manager.snapshot()["job"]["status"] == "done"

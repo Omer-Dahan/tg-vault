@@ -384,32 +384,42 @@ class JobManager:
         await self._pause_event.wait()
         # One source of truth: the gate reads the stored settings, so the wait does too.
         vars(settings).update(vars(limits_mod.Settings.load(self._conn)))
-        now = self._wall_clock()
-        quota_day = (exc.day or now.date()) if isinstance(exc, limits_mod.QuotaExceeded) else None
-        if isinstance(exc, limits_mod.FloodScheduled):
-            # The wait Telegram asked for, pushed to the next opening if it overruns the window.
-            until = limits_mod.resume_time(settings, now + timedelta(seconds=exc.seconds))
-        else:
-            until = limits_mod.resume_time(settings, now, quota_day=quota_day)
-        if until <= now:
-            return
-        archive_mod._set_job_status(self._conn, job.id, "waiting")
-        job.status = "waiting"
-        job.resume_at = until.astimezone().isoformat(timespec="seconds")
-        job.wait_reason = (str(exc) if isinstance(exc, (limits_mod.QuotaExceeded, limits_mod.FloodScheduled))
-                           else "מחוץ לחלון הפעולה המותר.")
-        self._publish()
-        if self._beat is not None:
-            self._beat(None)
+        flood = isinstance(exc, limits_mod.FloodScheduled)
+        key = f"flood.deadline.{job.id}"
+        deadline: datetime | None = None
+        if flood:
+            # The deadline is persisted: a restart keeps it, and no wake may undercut it.
+            deadline = getattr(exc, "deadline", None) or self._wall_clock() + timedelta(seconds=exc.seconds)
+            store_mod.meta_set(self._conn, key, deadline.isoformat())
+        waited = False
         try:
-            while not self._settings_changed.is_set():
-                seconds = until.timestamp() - self._wall_clock().timestamp()
-                if seconds <= 0:
+            while True:
+                self._settings_changed.clear()
+                vars(settings).update(vars(limits_mod.Settings.load(self._conn)))
+                now = self._wall_clock()
+                if flood:
+                    # The wait Telegram asked for, pushed to the next opening if it lands outside the window.
+                    until = limits_mod.resume_time(settings, max(now, deadline))
+                else:
+                    quota_day = (exc.day or now.date()) if isinstance(exc, limits_mod.QuotaExceeded) else None
+                    until = limits_mod.resume_time(settings, now, quota_day=quota_day)
+                if until <= now or self._stop_requested:
                     break
+                if not waited or job.status != "waiting":
+                    waited = True
+                    archive_mod._set_job_status(self._conn, job.id, "waiting")
+                    job.status = "waiting"
+                job.resume_at = until.astimezone().isoformat(timespec="seconds")
+                job.wait_reason = (str(exc) if isinstance(exc, (limits_mod.QuotaExceeded, limits_mod.FloodScheduled))
+                                   else "מחוץ לחלון הפעולה המותר.")
+                self._publish()
+                if self._beat is not None:
+                    self._beat(None)
                 # Recheck wall time so clock adjustments don't strand a waiting run.
-                await self._sleep_for_limit(min(seconds, 60))
-            self._settings_changed.clear()
-            vars(settings).update(vars(limits_mod.Settings.load(self._conn)))
+                await self._sleep_for_limit(min((until - now).total_seconds(), 60))
+            if flood and not self._stop_requested:
+                with self._conn:
+                    self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
             if not self._stop_requested:
                 archive_mod._set_job_status(self._conn, job.id, "running")
                 job.status = "running"
@@ -508,6 +518,13 @@ class JobManager:
                 plan.files_done = self._conn.execute(
                     "SELECT COUNT(*) FROM processed_messages WHERE job_id = ?", (job.id,),
                 ).fetchone()[0]
+            stored = store_mod.meta_get(self._conn, f"flood.deadline.{job.id}")
+            if stored is not None and not self._stop_requested:
+                restored = limits_mod.FloodScheduled(0, "טלגרם ביקשה להמתין. הריצה ממשיכה במועד שנקבע.")
+                restored.deadline = datetime.fromisoformat(stored)
+                if not await self._run_range(lambda: wait_for_limit(restored)):
+                    self._finish_stopped(job)
+                    return
             if self._stop_requested or (
                 not limits_mod.in_window(settings) and not await self._run_range(
                     lambda: archive_mod.wait_for_window(self._conn, settings, wait_for_limit)
