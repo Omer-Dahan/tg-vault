@@ -63,8 +63,6 @@ async def test_telethon_retries_two_waits_on_the_same_rpc(sleep):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcomes, expected_wait", [
-    ([wait(301)], 0),
-    ([wait(200), wait(101)], 200),
     ([errors.PeerFloodError(request=None)], 0),
 ])
 async def test_listing_blocks_job_and_retains_its_checkpoint(tmp_path, sleep, outcomes, expected_wait):

@@ -112,7 +112,7 @@ async def test_the_flood_budget_survives_a_connection_error_between_attempts(sle
     policy = client.flood_policy
     with pytest.raises(ConnectionError):  # the caller's reconnect policy would retry here
         await policy.call(operation)
-    with pytest.raises(limits.Blocked):  # 200 + 150 > 300: one budget, not a restart
+    with pytest.raises(limits.FloodScheduled):  # 200 + 150 > 300: one budget, not a restart; it is scheduled, not blocked
         await policy.call(operation)
     assert policy.wait_seconds == 200
 

@@ -384,13 +384,17 @@ class JobManager:
         await self._pause_event.wait()
         now = self._wall_clock()
         quota_day = (exc.day or now.date()) if isinstance(exc, limits_mod.QuotaExceeded) else None
-        until = limits_mod.resume_time(settings, now, quota_day=quota_day)
+        if isinstance(exc, limits_mod.FloodScheduled):
+            # The wait Telegram asked for, pushed to the next opening if it overruns the window.
+            until = limits_mod.resume_time(settings, now + timedelta(seconds=exc.seconds))
+        else:
+            until = limits_mod.resume_time(settings, now, quota_day=quota_day)
         if until <= now:
             return
         archive_mod._set_job_status(self._conn, job.id, "waiting")
         job.status = "waiting"
         job.resume_at = until.astimezone().isoformat(timespec="seconds")
-        job.wait_reason = (str(exc) if isinstance(exc, limits_mod.QuotaExceeded)
+        job.wait_reason = (str(exc) if isinstance(exc, (limits_mod.QuotaExceeded, limits_mod.FloodScheduled))
                            else "מחוץ לחלון הפעולה המותר.")
         self._publish()
         if self._beat is not None:

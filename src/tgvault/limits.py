@@ -90,6 +90,14 @@ class OutsideWindow(Exception):
     """Raised by the archive loop when the run window forbids work right now."""
 
 
+class FloodScheduled(OutsideWindow):
+    """A flood wait longer than the cap: the run waits it out on a schedule instead of dying."""
+
+    def __init__(self, seconds: float, message: str) -> None:
+        super().__init__(message)
+        self.seconds = seconds
+
+
 class QuotaExceeded(Exception):
     """Raised by the archive loop when today's byte or message cap is spent."""
 
@@ -195,10 +203,10 @@ class FloodPolicy:
                 ceiling = self.settings.flood_wait_max_s
                 if self._waited + seconds > ceiling:
                     self._waited = 0.0
-                    raise Blocked(
-                        f"טלגרם דורשת המתנה של {seconds:g} שניות. "
-                        f"סך ההמתנה לבקשה יחרוג מהמגבלה של {ceiling} שניות. "
-                        "הריצה נעצרה. אפשר לנסות להמשיך לאחר ההמתנה."
+                    raise FloodScheduled(
+                        seconds,
+                        f"טלגרם דורשת המתנה של {seconds:g} שניות, מעבר למגבלה של {ceiling} שניות. "
+                        "הריצה ממתינה וממשיכה מעצמה.",
                     ) from exc
                 async with self._pacing_lock:
                     logger.warning("Telegram FloodWait: waiting %s seconds before retrying", seconds)
