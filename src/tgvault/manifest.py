@@ -261,7 +261,7 @@ MANIFEST_CAPTION = "tgvault-manifest"
 async def _send_manifest(conn, transport, index_channel: int, payload: bytes,
                          settings: limits.Settings) -> int:
     limits.check_window(conn, settings)
-    limits.check_quota(conn, settings, nbytes=len(payload), messages=1)
+    limits.check_quota(conn, settings, nbytes=len(payload), messages=1, may_grant=False)
     message_id = await transport.send_file(
         payload, MANIFEST_FILENAME, MANIFEST_CAPTION, channel=index_channel,
     )

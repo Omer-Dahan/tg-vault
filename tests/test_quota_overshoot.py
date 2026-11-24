@@ -62,3 +62,56 @@ async def test_an_upload_larger_than_the_rest_of_the_day_is_sent_once(conn):
     assert scalar(conn, "SELECT COUNT(*) FROM files") == 1
     assert limits.usage_today(conn)[0] == sum(map(len, transport.sent_payloads))
     assert limits.overshoot_today(conn)["kind"] == "upload"
+
+
+def _scope(name):
+    return limits.current_file.set(name)
+
+
+def test_manifest_and_failed_upload_check_cannot_consume_the_permit(conn):  # (a)
+    settings = limits.Settings(bytes_per_day=100, messages_per_day=5, window_enabled=False)
+    conn.execute("INSERT OR REPLACE INTO usage_daily VALUES (?, 10, 0)",
+                 (limits.archive_clock.get()().date().isoformat(),))
+    conn.commit()
+    _scope(None)
+    with pytest.raises(limits.QuotaExceeded):  # a manifest has no file: it never gets the permit
+        limits.check_quota(conn, settings, nbytes=500, messages=1, may_grant=False)
+    assert limits.overshoot_today(conn) is None
+    _scope("1:7")
+    with pytest.raises(limits.QuotaExceeded):  # even inside a file, a manifest cannot grant
+        limits.check_quota(conn, settings, nbytes=500, messages=1, may_grant=False)
+    assert limits.overshoot_today(conn) is None
+    with pytest.raises(limits.QuotaExceeded):  # a check that fails on messages grants nothing
+        limits.check_quota(conn, settings, nbytes=500, messages=50)
+    assert limits.overshoot_today(conn) is None
+    conn.execute("DELETE FROM quota_wait")  # the refusals above only parked the day
+    limits.check_quota(conn, settings, nbytes=500, messages=1)  # the file itself still gets it
+    assert limits.overshoot_today(conn)["open"]
+
+
+def test_same_file_keeps_the_permit_and_a_second_file_waits(conn):  # (b) (c)
+    settings = limits.Settings(bytes_per_day=100, window_enabled=False)
+    _scope("1:7")
+    limits.check_quota(conn, settings, nbytes=500, messages=1)
+    limits.check_quota(conn, settings, nbytes=500, messages=1)  # a retry of the same file
+    assert limits.overshoot_today(conn)["open"]
+    _scope("1:8")
+    with pytest.raises(limits.QuotaExceeded):  # a different file, permit still open
+        limits.check_quota(conn, settings, nbytes=500, messages=1)
+    conn.execute("DELETE FROM quota_wait")
+    limits.close_overshoot(conn)
+    with pytest.raises(limits.QuotaExceeded):  # permit released, but the day has had its one file
+        limits.check_quota(conn, settings, nbytes=500, messages=1)
+    conn.execute("DELETE FROM quota_wait")
+    _scope("1:7")
+    with pytest.raises(limits.QuotaExceeded):  # and the finished file does not get it back
+        limits.check_quota(conn, settings, nbytes=500, messages=1)
+
+
+def test_over_by_is_the_bytes_that_really_moved(conn):  # (d)
+    settings = limits.Settings(bytes_per_day=100, window_enabled=False)
+    _scope("1:7")
+    limits.check_quota(conn, settings, nbytes=500, messages=1)
+    assert limits.overshoot_today(conn)["over_by"] == 0  # nothing moved yet
+    limits.charge(conn, nbytes=130)
+    assert limits.overshoot_today(conn)["over_by"] == 30

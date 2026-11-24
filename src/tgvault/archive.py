@@ -668,7 +668,6 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                           wait: LimitWait | None = None,
                           reconnect: Reconnect | None = None) -> int:
     """Process one range; returns how many messages were skipped as already archived."""
-    limits_mod.close_overshoot(conn)  # one left open by a run that died is stale
     await _verify_pending(conn, transport, settings, master_key, plan, progress, job_id)
     skipped = 0
     start_id, end_id = range_row["start_id"], range_row["end_id"]
@@ -726,6 +725,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                 raise TrialLimitReached()
             await wait_for_window(conn, settings, wait)
 
+            limits_mod.current_file.set(f"{source_chat}:{message.id}")  # the permit belongs to this file
             if progress is not None:
                 progress.step("download", message.id)
                 progress.file_info(announced_size(message))
@@ -759,6 +759,7 @@ async def _process_range(conn: sqlite3.Connection, transport, job_id: str,
                             conn.execute("INSERT OR REPLACE INTO abandoned_downloads VALUES (?, ?, ?, ?)",
                                          (job_id, message.id, str(exc), int(time.time())))
                         exc.message_id = message.id
+                        limits_mod.close_overshoot(conn)  # abandoned: the permit is released
                         raise  # the file is missing: the range stays open and the run stops
                 if progress is not None:
                     progress.file_info(size)

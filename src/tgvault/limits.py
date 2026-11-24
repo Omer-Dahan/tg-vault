@@ -37,6 +37,10 @@ def note_written(nbytes: int) -> None:
         counter[0] += nbytes
 
 
+# The file the current work belongs to; only it may hold the day's overshoot permit.
+current_file: ContextVar[str | None] = ContextVar("current_file", default=None)
+
+
 source_size_check: ContextVar[Callable[[int], None] | None] = ContextVar(
     "source_size_check", default=None,
 )
@@ -67,7 +71,9 @@ CREATE TABLE IF NOT EXISTS quota_overshoot (
     kind       TEXT NOT NULL,
     file_bytes INTEGER NOT NULL,
     remaining  INTEGER NOT NULL,
-    open       INTEGER NOT NULL DEFAULT 1
+    open       INTEGER NOT NULL DEFAULT 1,
+    owner      TEXT NOT NULL DEFAULT '',
+    base       INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -117,6 +123,10 @@ class Blocked(Exception):
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(quota_overshoot)")}
+    for column, ddl in (("owner", "TEXT NOT NULL DEFAULT ''"), ("base", "INTEGER NOT NULL DEFAULT 0")):
+        if column not in have:
+            conn.execute(f"ALTER TABLE quota_overshoot ADD COLUMN {column} {ddl}")
     conn.commit()
 
 
@@ -312,42 +322,57 @@ def _exhausted(conn: sqlite3.Connection, day: date, reason: str) -> None:
 
 def overshoot_today(conn: sqlite3.Connection, *, now: datetime | None = None) -> dict | None:
     """The day's one file that was let through over the daily cap, or None."""
-    day = (now or archive_clock.get()()).date().isoformat()
-    row = conn.execute("SELECT kind, file_bytes, remaining, open FROM quota_overshoot WHERE day = ?",
-                       (day,)).fetchone()
-    return None if row is None else {
+    day_date = (now or archive_clock.get()()).date()
+    row = conn.execute("SELECT kind, file_bytes, remaining, open, base FROM quota_overshoot WHERE day = ?",
+                       (day_date.isoformat(),)).fetchone()
+    if row is None:
+        return None
+    moved = max(0, _moved(conn, day_date, row["kind"]) - row["base"])  # what really went through
+    return {
         "kind": row["kind"], "file_bytes": row["file_bytes"],
         "remaining": row["remaining"], "open": bool(row["open"]),
-        "over_by": max(0, row["file_bytes"] - row["remaining"]),
+        "over_by": max(0, moved - row["remaining"]),
     }
 
 
+def _moved(conn: sqlite3.Connection, day: date, kind: str) -> int:
+    if kind == "download":
+        return _downloaded(conn, day)
+    return usage_today(conn, now=datetime.combine(day, datetime.min.time()))[0]
+
+
 def _overshoot_open(conn: sqlite3.Connection, day: date) -> bool:
-    return conn.execute("SELECT 1 FROM quota_overshoot WHERE day = ? AND open = 1",
-                        (day.isoformat(),)).fetchone() is not None
+    """True when the permit is open AND belongs to the file this work is for."""
+    scope = current_file.get()
+    if scope is None:
+        return False
+    return conn.execute("SELECT 1 FROM quota_overshoot WHERE day = ? AND open = 1 AND owner = ?",
+                        (day.isoformat(), scope)).fetchone() is not None
 
 
 def close_overshoot(conn: sqlite3.Connection) -> None:
-    """The overshooting file is finished: from here the caps are walls again."""
+    """The overshooting file is finished or abandoned: from here the caps are walls again."""
     with conn:
         conn.execute("UPDATE quota_overshoot SET open = 0 WHERE open = 1")
 
 
-def _try_overshoot(conn: sqlite3.Connection, day: date, kind: str, needed: int, remaining: int) -> bool:
-    """Let this one file finish over the cap. Once a day, and only while some budget is left."""
+def _try_overshoot(conn: sqlite3.Connection, day: date, kind: str, needed: int, remaining: int,
+                   *, may_grant: bool = True) -> bool:
+    """Let this one file finish over the cap. Once a day, to one file, and only while budget is left."""
     if _overshoot_open(conn, day):
-        return True  # the file already let through is still finishing
-    if remaining <= 0:
+        return True  # this very file already holds the permit (a retry)
+    scope = current_file.get()
+    if scope is None or not may_grant or remaining <= 0:
         return False
     with conn:
         granted = conn.execute(
-            "INSERT OR IGNORE INTO quota_overshoot (day, kind, file_bytes, remaining) VALUES (?, ?, ?, ?)",
-            (day.isoformat(), kind, needed, remaining)).rowcount == 1
+            "INSERT OR IGNORE INTO quota_overshoot (day, kind, file_bytes, remaining, owner, base) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (day.isoformat(), kind, needed, remaining, scope, _moved(conn, day, kind))).rowcount == 1
     if granted:
         from .oplog import ops_logger
-        ops_logger.warning("quota overshoot kind=%s file_bytes=%d remaining=%d over_by=%d: "
-                           "the one file allowed over today's cap", kind, needed, remaining,
-                           needed - remaining)
+        ops_logger.warning("quota overshoot kind=%s file_bytes=%d remaining=%d: "
+                           "the one file allowed over today's cap", kind, needed, remaining)
     return granted
 
 
@@ -412,7 +437,7 @@ async def source_download(conn: sqlite3.Connection, settings: Settings, size: in
 
 
 def check_quota(conn: sqlite3.Connection, settings: Settings, *,
-                nbytes: int, messages: int) -> None:
+                nbytes: int, messages: int, may_grant: bool = True) -> None:
     """Check whether the pending uploads fit in today's remaining budget."""
     if not messages:
         return
@@ -421,17 +446,18 @@ def check_quota(conn: sqlite3.Connection, settings: Settings, *,
     used_bytes, used_messages = usage_today(conn, now=now)
     bytes_left = max(0, settings.bytes_per_day - used_bytes)
     messages_left = max(0, settings.messages_per_day - used_messages)
-    if nbytes > bytes_left and not _try_overshoot(conn, now.date(), "upload", nbytes, bytes_left):
-        _exhausted(
-            conn, now.date(),
-            f"מכסת ההעלאה היומית אינה מספיקה לקובץ: נדרשים {nbytes:,} בתים, "
-            f"נותרו {bytes_left:,} בתים",
-        )
     if messages > messages_left:
         _exhausted(
             conn, now.date(),
             f"מכסת ההודעות היומית אינה מספיקה לקובץ: נדרשות {messages:,} הודעות, "
             f"נותרו {messages_left:,} הודעות",
+        )
+    if nbytes > bytes_left and not _try_overshoot(conn, now.date(), "upload", nbytes, bytes_left,
+                                                        may_grant=may_grant):
+        _exhausted(
+            conn, now.date(),
+            f"מכסת ההעלאה היומית אינה מספיקה לקובץ: נדרשים {nbytes:,} בתים, "
+            f"נותרו {bytes_left:,} בתים",
         )
 
 

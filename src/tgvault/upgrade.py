@@ -60,7 +60,7 @@ async def _rename_chunk(conn: sqlite3.Connection, transport, master_key: bytes, 
     if new_id is None:
         async with limits.upload_lock(conn):
             limits.check_window(conn, settings)
-            limits.check_quota(conn, settings, nbytes=len(payload), messages=1)
+            limits.check_quota(conn, settings, nbytes=len(payload), messages=1, may_grant=False)
             if not interrupted:
                 with conn:
                     conn.execute(
