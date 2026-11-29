@@ -145,7 +145,7 @@ async def test_spent_download_quota_keeps_transport_silent_for_a_day(
     limits.Settings(window_enabled=False, delay_min_s=0, delay_max_s=0).save(conn)
     with conn:
         conn.execute("INSERT INTO download_daily VALUES (?, ?)", (
-            start.date().isoformat(), limits.DOWNLOAD_BYTES_PER_DAY - len(SOURCE_BYTES),
+            start.date().isoformat(), limits.Settings().bytes_per_day - len(SOURCE_BYTES),
         ))
     telegram = Telegram(monkeypatch, tmp_path, conn)
     cache = dialogs.DialogsCache(telegram.transport, storage_path=tmp_path / "dialogs.json")
@@ -173,7 +173,7 @@ async def test_spent_download_quota_keeps_transport_silent_for_a_day(
         assert response.status_code == 200
         await asyncio.wait_for(clock.waiting.wait(), 3)
         assert (await current_job(client))["status"] == "waiting"
-        assert conn.execute("SELECT bytes FROM download_daily").fetchone()[0] == 10 * 1024 ** 3
+        assert conn.execute("SELECT bytes FROM download_daily").fetchone()[0] == limits.Settings().bytes_per_day
         assert telegram.calls.count(("download_media",)) == 1
         assert telegram.calls[-1] == ("download_media",)
         assert not any(session.connected for session in telegram.sessions)
@@ -222,7 +222,7 @@ async def test_explicit_play_and_download_during_quota_read_only_storage(
 
     with conn:
         conn.execute("INSERT INTO download_daily VALUES (?, ?)", (
-            datetime.now().date().isoformat(), limits.DOWNLOAD_BYTES_PER_DAY,
+            datetime.now().date().isoformat(), limits.Settings().bytes_per_day,
         ))
     telegram.calls.clear()
     app = create_app(conn=conn, token=TOKEN, master_key=MASTER_KEY, transport_factory=telegram.transport)

@@ -75,7 +75,6 @@ class SettingsBody(RequestBody):
     delay_min_s: Annotated[float, Field(ge=0.5, le=120)]
     delay_max_s: Annotated[float, Field(ge=0.5, le=120)]
     bytes_per_day: Annotated[int, Field(ge=1024**3, le=200 * 1024**3)]
-    download_bytes_per_day: Annotated[int, Field(ge=1024**3, le=200 * 1024**3)] = 10 * 1024**3
     messages_per_day: Annotated[int, Field(ge=50, le=20000)]
     window_enabled: bool = False
     window_start: ClockTime

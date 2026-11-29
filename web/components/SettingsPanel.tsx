@@ -18,7 +18,6 @@ function toForm(settings: SettingsResponse) {
     delay_min_s: String(settings.delay_min_s),
     delay_max_s: String(settings.delay_max_s),
     bytes_per_day_gib: String(Math.round((settings.bytes_per_day / GIB) * 100) / 100),
-    download_bytes_per_day_gib: String(Math.round((settings.download_bytes_per_day / GIB) * 100) / 100),
     messages_per_day: String(settings.messages_per_day),
     window_enabled: settings.window_enabled,
     window_start: settings.window_start,
@@ -96,7 +95,6 @@ export default function SettingsPanel({
         delay_min_s: Number(form.delay_min_s),
         delay_max_s: Number(form.delay_max_s),
         bytes_per_day: Math.round(Number(form.bytes_per_day_gib) * GIB),
-        download_bytes_per_day: Math.round(Number(form.download_bytes_per_day_gib) * GIB),
         messages_per_day: Number(form.messages_per_day),
         window_enabled: form.window_enabled,
         window_start: form.window_start,
@@ -148,7 +146,6 @@ export default function SettingsPanel({
             <NumberField label="השהיה מזערית (שניות)" value={form.delay_min_s} onChange={(v) => update("delay_min_s", v)} min={0.5} max={120} step={0.5} />
             <NumberField label="השהיה מרבית (שניות)" value={form.delay_max_s} onChange={(v) => update("delay_max_s", v)} min={0.5} max={120} step={0.5} />
             <NumberField label="מכסת נתונים יומית (GiB)" value={form.bytes_per_day_gib} onChange={(v) => update("bytes_per_day_gib", v)} min={1} max={200} step={1} />
-            <NumberField label="מכסת הורדות יומית (GiB)" value={form.download_bytes_per_day_gib} onChange={(v) => update("download_bytes_per_day_gib", v)} min={1} max={200} step={1} />
             <NumberField label="מכסת הודעות יומית" value={form.messages_per_day} onChange={(v) => update("messages_per_day", v)} min={50} max={20000} step={1} />
             <NumberField label="המתנה מרבית לחסימת קצב (שניות)" value={form.flood_wait_max_s} onChange={(v) => update("flood_wait_max_s", v)} min={10} max={3600} step={1} />
           </div>

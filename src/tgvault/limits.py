@@ -56,8 +56,6 @@ class PeerFloodError(Exception):
     pass
 
 
-DOWNLOAD_BYTES_PER_DAY = 10 * 1024 ** 3  # the default of `Settings.download_bytes_per_day`, never the live cap
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_daily (
     day         TEXT PRIMARY KEY,
@@ -81,7 +79,6 @@ _DEFAULTS: dict[str, Any] = {
     "delay_min_s": 3.0,
     "delay_max_s": 8.0,
     "bytes_per_day": 20 * 1024 ** 3,
-    "download_bytes_per_day": DOWNLOAD_BYTES_PER_DAY,
     "messages_per_day": 2000,
     "window_enabled": True,
     "window_start": "01:00",
@@ -153,7 +150,6 @@ class Settings:
     delay_min_s: float = 3.0
     delay_max_s: float = 8.0
     bytes_per_day: int = 20 * 1024 ** 3
-    download_bytes_per_day: int = DOWNLOAD_BYTES_PER_DAY
     messages_per_day: int = 2000
     window_enabled: bool = True
     window_start: str = "01:00"
@@ -388,7 +384,7 @@ def require_telegram(conn: sqlite3.Connection, settings: Settings | None = None,
     settings = settings if settings is not None else Settings.load(conn)
     used_bytes, used_messages = usage_today(conn, now=now)
     finishing = _overshoot_open(conn, day)  # the day's one file may still complete
-    if not finishing and _downloaded(conn, day) >= settings.download_bytes_per_day:
+    if not finishing and _downloaded(conn, day) >= settings.bytes_per_day:
         _exhausted(conn, day, "מכסת ההורדה היומית נוצלה")
     if not finishing and used_bytes >= settings.bytes_per_day:
         _exhausted(conn, day, "מכסת ההעלאה היומית נוצלה")
@@ -412,7 +408,7 @@ async def source_download(conn: sqlite3.Connection, settings: Settings, size: in
         now = archive_clock.get()()
         require_traffic(conn, settings, now=now)
         day = now.date()
-        remaining = settings.download_bytes_per_day - _downloaded(conn, day)
+        remaining = settings.bytes_per_day - _downloaded(conn, day)
 
         def check_size(needed: int) -> None:
             if needed > remaining and not _try_overshoot(conn, day, "download", needed, remaining):

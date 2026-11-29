@@ -120,19 +120,3 @@ async def test_usage_today_reflects_limits_charge(conn, client_factory):
 
         resp = await client.get("/api/settings", headers=auth_headers())
         assert resp.json()["usage_today"] == {"bytes": 1024, "messages": 3}
-
-
-@pytest.mark.asyncio
-async def test_download_cap_is_a_settings_field(conn, client_factory):
-    from tgvault import limits
-    default = limits.Settings.load(conn).download_bytes_per_day
-    high = default * 3
-    app = make_app(conn)
-    async with client_factory(app) as client:
-        resp = await client.put("/api/settings", headers=auth_headers(),
-                                json={**DEFAULT_BODY, "download_bytes_per_day": high})
-        assert resp.status_code == 200
-        assert resp.json()["download_bytes_per_day"] == high
-        resp = await client.get("/api/settings", headers=auth_headers())
-        assert resp.json()["download_bytes_per_day"] == high
-    assert limits.Settings.load(conn).download_bytes_per_day == high > default

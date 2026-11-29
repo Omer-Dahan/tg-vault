@@ -15,7 +15,7 @@ FILE = CHUNK + 10
 
 @pytest.mark.asyncio
 async def test_one_file_finishes_over_the_cap_then_the_run_waits(conn, monkeypatch):
-    store.meta_set(conn, "settings.download_bytes_per_day", str(FILE + FILE // 2))  # file 2 does not fit
+    store.meta_set(conn, "settings.bytes_per_day", str(FILE + FILE // 2))  # file 2 does not fit
     transport = FlakyTransport(documents(3))
     manager = JobManager(conn, transport_factory=lambda chat=None: transport, master_key=MASTER_KEY)
     manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=3)
@@ -38,7 +38,7 @@ async def test_one_file_finishes_over_the_cap_then_the_run_waits(conn, monkeypat
 
 
 def test_nothing_left_means_no_overshoot(conn, monkeypatch):
-    store.meta_set(conn, "settings.download_bytes_per_day", "100")
+    store.meta_set(conn, "settings.bytes_per_day", "100")
     day = limits.archive_clock.get()().date()
     conn.execute("INSERT INTO download_daily VALUES (?, 100)", (day.isoformat(),))
     with pytest.raises(limits.QuotaExceeded):
@@ -53,14 +53,15 @@ async def test_an_upload_larger_than_the_rest_of_the_day_is_sent_once(conn):
     chunk = __import__("os").urandom(store.pinned_chunk_size(conn))
     transport = FakeTransport([FakeMessage(1, data=chunk + b"x"), FakeMessage(2, data=chunk + b"y"),
                                FakeMessage(3, data=b"z" * 50)])
-    settings = limits.Settings(bytes_per_day=4097, window_enabled=False, delay_min_s=0, delay_max_s=0)
+    settings = limits.Settings(bytes_per_day=10_000, window_enabled=False, delay_min_s=0, delay_max_s=0)
+    limits.charge(conn, nbytes=9_900)  # the quota also caps downloads: leave them room, upload only 100
     job_id = archive.create_job(conn, source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL)
     result = await archive.run_job(conn, transport, job_id=job_id, source_chat=SOURCE_CHAT,
                                    target_channel=TARGET_CHANNEL, master_key=MASTER_KEY,
                                    min_id=1, max_id=3, settings=settings)
     assert result["status"] == "quota", result
     assert scalar(conn, "SELECT COUNT(*) FROM files") == 1
-    assert limits.usage_today(conn)[0] == sum(map(len, transport.sent_payloads))
+    assert limits.usage_today(conn)[0] == 9_900 + sum(map(len, transport.sent_payloads))
     assert limits.overshoot_today(conn)["kind"] == "upload"
 
 
