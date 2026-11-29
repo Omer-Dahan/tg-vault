@@ -4,7 +4,7 @@ import contextlib
 
 import pytest
 
-from tgvault import limits
+from tgvault import limits, store
 from tgvault.api import JobManager
 from test_reconnect import (  # noqa: F401
     CHUNK, MASTER_KEY, SOURCE_CHAT, TARGET_CHANNEL, FlakyTransport, conn, documents, scalar,
@@ -15,7 +15,7 @@ FILE = CHUNK + 10
 
 @pytest.mark.asyncio
 async def test_one_file_finishes_over_the_cap_then_the_run_waits(conn, monkeypatch):
-    monkeypatch.setattr(limits, "DOWNLOAD_BYTES_PER_DAY", FILE + FILE // 2)  # file 2 does not fit
+    store.meta_set(conn, "settings.download_bytes_per_day", str(FILE + FILE // 2))  # file 2 does not fit
     transport = FlakyTransport(documents(3))
     manager = JobManager(conn, transport_factory=lambda chat=None: transport, master_key=MASTER_KEY)
     manager.start(source_chat=SOURCE_CHAT, target_channel=TARGET_CHANNEL, min_id=1, max_id=3)
@@ -38,7 +38,7 @@ async def test_one_file_finishes_over_the_cap_then_the_run_waits(conn, monkeypat
 
 
 def test_nothing_left_means_no_overshoot(conn, monkeypatch):
-    monkeypatch.setattr(limits, "DOWNLOAD_BYTES_PER_DAY", 100)
+    store.meta_set(conn, "settings.download_bytes_per_day", "100")
     day = limits.archive_clock.get()().date()
     conn.execute("INSERT INTO download_daily VALUES (?, 100)", (day.isoformat(),))
     with pytest.raises(limits.QuotaExceeded):

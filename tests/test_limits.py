@@ -256,3 +256,19 @@ async def test_concurrent_jobs_share_file_admission_budget(conn):
         assert limits.usage_today(conn)[1] == limits.usage_today(other_conn)[1] == 2
     finally:
         other_conn.close()
+
+
+def test_download_cap_follows_the_setting(conn):
+    default = limits.Settings.load(conn).download_bytes_per_day
+    day = limits.archive_clock.get()().date()
+    conn.execute("INSERT INTO download_daily VALUES (?, ?)", (day.isoformat(), default))
+    with pytest.raises(limits.QuotaExceeded):
+        limits.require_telegram(conn)  # the default cap is spent
+    conn.execute("DELETE FROM quota_wait")
+    store.meta_set(conn, "settings.download_bytes_per_day", str(default * 3))
+    raised = limits.Settings.load(conn)
+    assert raised.download_bytes_per_day == default * 3
+    limits.require_telegram(conn, raised)  # same day, the raised setting lifts the ceiling
+    conn.execute("UPDATE download_daily SET bytes = ?", (default * 3,))
+    with pytest.raises(limits.QuotaExceeded):
+        limits.require_telegram(conn, raised)  # and the new ceiling is the one that binds
