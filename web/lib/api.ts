@@ -309,6 +309,7 @@ export interface SettingsResponse {
   delay_min_s: number;
   delay_max_s: number;
   bytes_per_day: number;
+  download_bytes_per_day: number;
   messages_per_day: number;
   window_enabled: boolean;
   window_start: string;

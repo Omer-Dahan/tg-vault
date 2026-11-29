@@ -82,6 +82,7 @@ _FIELD_LABELS = {
     "min_id": "ID מזערי",
     "max_id": "ID מרבי",
     "bytes_per_day": "מכסת הנתונים היומית",
+    "download_bytes_per_day": "מכסת ההורדות היומית",
     "messages_per_day": "מכסת ההודעות היומית",
 }
 
