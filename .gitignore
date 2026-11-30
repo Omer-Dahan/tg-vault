@@ -1,5 +1,50 @@
+# Python & virtual environments
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+telegram.env
+!telegram.env.example
+
+# Telegram sessions & locks
+*.session
+*.session.*
+
+# Keys & certificates
+*.key
+*.pem
+
+# Vault databases, locks & exported manifests/archives
+*.db
+*.db-*
+*.sqlite
+*.sqlite*
+*.upload.lock
+*.part
+*.enc
+manifest.json
+manifest.bin
+dialogs.json
+.tgvault/
+thumbnails/
+restored/
+export/
+exports/
+vault_data/
+
+# Logs
+*.log
+*.log.*
+
+# Local agent scratch
+.agent-progress.md
